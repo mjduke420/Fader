@@ -19,12 +19,17 @@ use std::path::PathBuf;
 fn main() -> eframe::Result {
     // `--screenshot <file.png>` saves a picture of the window and exits; used
     // to check the interface without a person at the screen.
+    // `--midi-log <file.txt>` writes every MIDI message received to a file,
+    // to find out what a controller's buttons send.
     let args: Vec<String> = std::env::args().collect();
-    let screenshot = args
-        .iter()
-        .position(|a| a == "--screenshot")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
+    let path_after = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .and_then(|i| args.get(i + 1))
+            .map(PathBuf::from)
+    };
+    let screenshot = path_after("--screenshot");
+    let midi_log = path_after("--midi-log");
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -35,6 +40,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Fader",
         options,
-        Box::new(move |cc| Ok(Box::new(app::FaderApp::new(cc, screenshot)))),
+        Box::new(move |cc| Ok(Box::new(app::FaderApp::new(cc, screenshot, midi_log)))),
     )
 }

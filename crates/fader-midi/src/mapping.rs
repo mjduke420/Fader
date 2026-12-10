@@ -107,6 +107,25 @@ impl MidiMap {
     }
 }
 
+/// What a control does when nothing has been learned for it, following the
+/// layout Novation's keyboards use: knobs 1 to 8 are control changes 21 to
+/// 28 and set the volume of mixer inserts 1 to 8; on MIDI channel 16 the
+/// play, record and up/down buttons send their own control changes.
+pub fn controller_default(message: [u8; 3]) -> Option<(Target, u8)> {
+    const KNOBS: std::ops::RangeInclusive<u8> = 21..=28;
+    const BUTTON_CHANNEL: u8 = 15;
+    let (source, value) = MidiMap::control_change(message)?;
+    let target = match source.cc {
+        cc if KNOBS.contains(&cc) => Target::MixerVolume(usize::from(cc - KNOBS.start() + 1)),
+        104 if source.channel == BUTTON_CHANNEL => Target::PrevChannel,
+        105 if source.channel == BUTTON_CHANNEL => Target::NextChannel,
+        115 if source.channel == BUTTON_CHANNEL => Target::TogglePlay,
+        117 if source.channel == BUTTON_CHANNEL => Target::ToggleRecord,
+        _ => return None,
+    };
+    Some((target, value))
+}
+
 /// MIDI realtime transport messages, which controllers send from their
 /// play and stop buttons when no DAW integration is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +184,33 @@ mod tests {
         map.bind(KNOB, Target::MixerVolume(3));
         map.unbind(Target::MixerVolume(3));
         assert!(map.bindings.is_empty());
+    }
+
+    #[test]
+    fn knobs_default_to_the_first_eight_mixer_inserts() {
+        assert_eq!(
+            controller_default([0xB0, 21, 64]),
+            Some((Target::MixerVolume(1), 64))
+        );
+        assert_eq!(
+            controller_default([0xBF, 28, 127]),
+            Some((Target::MixerVolume(8), 127))
+        );
+        assert_eq!(controller_default([0xB0, 29, 64]), None);
+        assert_eq!(controller_default([0x90, 21, 64]), None);
+    }
+
+    #[test]
+    fn transport_and_channel_buttons_default_on_channel_sixteen_only() {
+        assert_eq!(
+            controller_default([0xBF, 115, 127]),
+            Some((Target::TogglePlay, 127))
+        );
+        assert_eq!(
+            controller_default([0xBF, 104, 127]),
+            Some((Target::PrevChannel, 127))
+        );
+        assert_eq!(controller_default([0xB0, 115, 127]), None);
     }
 
     #[test]

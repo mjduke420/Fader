@@ -1,12 +1,15 @@
-//! The mixer: a master strip, eight inserts, and the selected track's effects.
+//! The mixer: a master strip, the inserts (eight to start with, up to a
+//! hundred), and the selected track's effects and output routing.
 
 use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText, Slider};
-use fader_core::{TrackFx, MIXER_TRACKS};
+use fader_core::{TrackFx, MAX_MIXER_TRACKS};
 
 const FADER_HEIGHT: f32 = 110.0;
 const STRIP_WIDTH: f32 = 46.0;
+/// Width of the scrolling row of inserts: room for eight and the Add button.
+const INSERTS_WIDTH: f32 = 480.0;
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     let mut open = app.view.show_mixer;
@@ -16,12 +19,18 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
         .resizable(false)
         .show(ctx, |ui| {
             ui.horizontal_top(|ui| {
-                for track in 0..MIXER_TRACKS {
-                    ui.vertical(|ui| strip(app, ui, track));
-                    if track == 0 {
-                        ui.separator();
-                    }
-                }
+                ui.vertical(|ui| strip(app, ui, 0));
+                ui.separator();
+                egui::ScrollArea::horizontal()
+                    .max_width(INSERTS_WIDTH)
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            for track in 1..app.project.mixer.len() {
+                                ui.vertical(|ui| strip(app, ui, track));
+                            }
+                            add_track(app, ui);
+                        });
+                    });
                 ui.separator();
                 ui.vertical(|ui| effects(app, ui));
             });
@@ -29,9 +38,63 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     app.view.show_mixer = open;
 }
 
+fn add_track(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let inserts = app.project.mixer.len() - 1;
+    let room = app.project.mixer.len() < MAX_MIXER_TRACKS;
+    let hint = format!("{inserts} of {} inserts", MAX_MIXER_TRACKS - 1);
+    let add = ui
+        .add_enabled(room, Button::new("+ Add"))
+        .on_hover_text(hint)
+        .on_disabled_hover_text("The mixer is full");
+    if add.clicked() {
+        if let Some(track) = app.project.add_mixer_track() {
+            app.view.mixer_selected = track;
+        }
+    }
+}
+
+/// Where a track's sound goes: the master or another insert.
+fn output_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let track = app.view.mixer_selected;
+    if track == 0 {
+        ui.label(RichText::new("The master plays to the speakers.").color(theme::TEXT_DIM));
+        return;
+    }
+    let Some(current) = app.project.mixer.get(track).map(|t| t.output) else {
+        return;
+    };
+    let name = |index: usize| app.project.mixer[index].name.clone();
+    let mut chosen = current;
+    ui.horizontal(|ui| {
+        ui.label("Output");
+        egui::ComboBox::from_id_salt("mixer_output")
+            .selected_text(name(current))
+            .width(130.0)
+            .show_ui(ui, |ui| {
+                for target in 0..app.project.mixer.len() {
+                    if app.project.can_route(track, target) {
+                        ui.selectable_value(&mut chosen, target, name(target));
+                    }
+                }
+            });
+    })
+    .response
+    .on_hover_text("Play this track into another one to share its effects");
+    if chosen != current {
+        app.project.route_track(track, chosen);
+    }
+}
+
 fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
     ui.set_width(STRIP_WIDTH);
-    let peak = app.peaks[track];
+    let peak = app.peaks.get(track).copied().unwrap_or(0.0);
+    let output = app.project.mixer.get(track).map_or(0, |t| t.output);
+    let plays_into = app
+        .project
+        .mixer
+        .get(output)
+        .map(|t| format!("Plays into {}", t.name))
+        .unwrap_or_default();
     let selected = app.view.mixer_selected == track;
     let Some(settings) = app.project.mixer.get_mut(track) else {
         return;
@@ -39,7 +102,13 @@ fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
     let name = Button::new(RichText::new(settings.name.as_str()).small())
         .selected(selected)
         .truncate();
-    if ui.add_sized([STRIP_WIDTH, 18.0], name).clicked() {
+    let name = ui.add_sized([STRIP_WIDTH, 18.0], name);
+    let name = if track == 0 {
+        name
+    } else {
+        name.on_hover_text(plays_into)
+    };
+    if name.clicked() {
         app.view.mixer_selected = track;
     }
     ui.horizontal(|ui| {
@@ -62,6 +131,7 @@ fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
 
 fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
     ui.set_width(210.0);
+    output_picker(app, ui);
     let Some(settings) = app.project.mixer.get_mut(app.view.mixer_selected) else {
         return;
     };

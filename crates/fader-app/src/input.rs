@@ -1,10 +1,10 @@
 //! Keyboard shortcuts, the typing keyboard, MIDI controls and note recording.
 
-use crate::app::{FaderApp, HeldNote};
+use crate::app::{FaderApp, HeldNote, MidiEvent};
 use eframe::egui::{self, Key};
-use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, MIXER_TRACKS, TICKS_PER_STEP};
+use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
 use fader_engine::{midi_note_target, Command};
-use fader_midi::{realtime, MidiMap, Realtime, Target};
+use fader_midi::{controller_default, realtime, MidiMap, Realtime, Target};
 use std::sync::atomic::Ordering;
 
 /// The pitch of the typing keyboard's Z key.
@@ -123,30 +123,47 @@ fn plain_shortcut(app: &mut FaderApp, key: Key) {
 }
 
 pub fn handle_midi(app: &mut FaderApp) {
-    while let Ok(message) = app.midi_rx.try_recv() {
-        if let Some(transport) = realtime(message) {
-            match transport {
-                Realtime::Start => app.play(),
-                Realtime::Stop => app.stop(),
+    while let Ok(event) = app.midi_rx.try_recv() {
+        match event {
+            MidiEvent::Seen { daw, message } => app.midi_seen(daw, message),
+            MidiEvent::Message { daw, message } => midi_message(app, daw, message),
+            MidiEvent::PadMode(mode) => app.set_pad_mode(mode),
+            MidiEvent::Step(pad) => {
+                let (pattern, channel) = (app.view.pattern, app.view.selected);
+                if channel < app.project.channels.len() {
+                    app.project.toggle_step(pattern, channel, pad as u32);
+                }
             }
-        } else if let Some((source, value)) = MidiMap::control_change(message) {
-            if let Some(target) = app.learn.take() {
-                app.config.midi_map.bind(source, target);
-                app.view.status = format!(
-                    "{} is now on CC {} (channel {})",
-                    target.label(),
-                    source.cc,
-                    source.channel + 1
-                );
-                app.save_config();
-            } else if let Some((target, value)) = app.config.midi_map.lookup(message) {
-                apply_target(app, target, value);
-            } else {
-                let _ = value;
-            }
-        } else {
-            midi_note(app, message);
         }
+    }
+}
+
+fn midi_message(app: &mut FaderApp, daw: bool, message: [u8; 3]) {
+    if let Some(transport) = realtime(message) {
+        match transport {
+            Realtime::Start => app.play(),
+            Realtime::Stop => app.stop(),
+        }
+    } else if let Some((source, _)) = MidiMap::control_change(message) {
+        if let Some(target) = app.learn.take() {
+            app.config.midi_map.bind(source, target);
+            app.view.status = format!(
+                "{} is now on CC {} (channel {})",
+                target.label(),
+                source.cc,
+                source.channel + 1
+            );
+            app.save_config();
+        } else if let Some((target, value)) = app
+            .config
+            .midi_map
+            .lookup(message)
+            .or_else(|| controller_default(message))
+        {
+            apply_target(app, target, value);
+        }
+    } else if !daw {
+        midi_note(app, message);
     }
 }
 
@@ -233,7 +250,7 @@ fn apply_target(app: &mut FaderApp, target: Target, value: u8) {
     match target {
         Target::Tempo => app.project.bpm = (MIN_BPM + amount * (MAX_BPM - MIN_BPM)).round(),
         Target::MasterVolume => app.project.mixer[0].volume = amount * 1.25,
-        Target::MixerVolume(track) if track < MIXER_TRACKS => {
+        Target::MixerVolume(track) if track < app.project.mixer.len() => {
             app.project.mixer[track].volume = amount * 1.25
         }
         Target::SelectedVolume => {

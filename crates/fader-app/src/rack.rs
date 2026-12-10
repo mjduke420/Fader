@@ -3,7 +3,7 @@
 use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, Sense};
-use fader_core::{Channel, MAX_PATTERN_BARS, MIXER_TRACKS, STEPS_PER_BAR, TICKS_PER_STEP};
+use fader_core::{Channel, MAX_PATTERN_BARS, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
 const STEP_SIZE: egui::Vec2 = vec2(15.0, 22.0);
@@ -84,6 +84,7 @@ fn row(
     playing_step: Option<u32>,
     action: &mut Option<RowAction>,
 ) {
+    let last_mixer_track = app.project.mixer.len().saturating_sub(1);
     let channel = &mut app.project.channels[index];
     let mut on = !channel.mute;
     widgets::led(ui, &mut on, "Mute");
@@ -96,7 +97,7 @@ fn row(
     let response = ui.add_sized([NAME_WIDTH, STEP_SIZE.y], name);
     ui.add(
         egui::DragValue::new(&mut channel.mixer_track)
-            .range(0..=MIXER_TRACKS - 1)
+            .range(0..=last_mixer_track)
             .prefix("Mix "),
     )
     .on_hover_text("Mixer track (0 is the master)");

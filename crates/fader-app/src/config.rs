@@ -5,12 +5,29 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub library_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub midi_map: MidiMap,
+    /// Ask an FLkey to report its Shift, pad and transport buttons.
+    #[serde(default = "enabled")]
+    pub flkey_daw_mode: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            library_dirs: Vec::new(),
+            midi_map: MidiMap::default(),
+            flkey_daw_mode: true,
+        }
+    }
 }
 
 impl Config {

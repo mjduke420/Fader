@@ -10,4 +10,5 @@ mod voice;
 pub use engine::{
     midi_note_target, render_offline, Command, Engine, EngineHandle, Garbage, Shared, Snapshot,
 };
+pub use fx::FxState;
 pub use sample::{write_wav, Sample};

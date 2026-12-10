@@ -30,6 +30,61 @@ impl Project {
         }
     }
 
+    /// Adds a mixer insert, up to the limit. Returns its index.
+    pub fn add_mixer_track(&mut self) -> Option<usize> {
+        if self.mixer.len() >= MAX_MIXER_TRACKS {
+            return None;
+        }
+        self.mixer
+            .push(MixTrack::new(mix_track_name(self.mixer.len())));
+        Some(self.mixer.len() - 1)
+    }
+
+    /// Sends a mixer track's output to another track. Refused if it would
+    /// make a loop, or for the master, which only plays to the speakers.
+    pub fn route_track(&mut self, track: usize, output: usize) -> bool {
+        let allowed = self.can_route(track, output);
+        if allowed {
+            self.mixer[track].output = output;
+        }
+        allowed
+    }
+
+    /// Whether `track` may play into `output` without making a loop.
+    pub fn can_route(&self, track: usize, output: usize) -> bool {
+        if track == 0 || track >= self.mixer.len() || output >= self.mixer.len() {
+            return false;
+        }
+        let mut hop = output;
+        for _ in 0..self.mixer.len() {
+            if hop == track {
+                return false;
+            }
+            if hop == 0 {
+                return true;
+            }
+            hop = self.mixer[hop].output;
+        }
+        false
+    }
+
+    /// The inserts in the order they must be mixed: every track before the
+    /// track it plays into. The master, always last, is not included.
+    pub fn mixer_order(&self) -> Vec<usize> {
+        let depth = |track: usize| {
+            let mut hop = track;
+            let mut depth = 0;
+            while hop != 0 && depth <= self.mixer.len() {
+                hop = self.mixer.get(hop).map_or(0, |t| t.output);
+                depth += 1;
+            }
+            depth
+        };
+        let mut order: Vec<usize> = (1..self.mixer.len()).collect();
+        order.sort_by_key(|&track| std::cmp::Reverse(depth(track)));
+        order
+    }
+
     pub fn add_channel(&mut self, channel: Channel) -> usize {
         self.channels.push(channel);
         self.channels.len() - 1
@@ -131,11 +186,12 @@ impl Project {
     /// files are external data, so nothing in them is trusted.
     pub fn sanitize(&mut self) {
         self.bpm = finite_or(self.bpm, 130.0).clamp(MIN_BPM, MAX_BPM);
-        self.mixer.truncate(MIXER_TRACKS);
+        self.mixer.truncate(MAX_MIXER_TRACKS);
         while self.mixer.len() < MIXER_TRACKS {
             self.mixer
                 .push(MixTrack::new(mix_track_name(self.mixer.len())));
         }
+        self.sanitize_routing();
         for track in &mut self.mixer {
             track.volume = finite_or(track.volume, 0.8).clamp(0.0, 1.25);
             track.pan = finite_or(track.pan, 0.0).clamp(-1.0, 1.0);
@@ -165,7 +221,7 @@ impl Project {
         for channel in &mut self.channels {
             channel.volume = finite_or(channel.volume, 0.8).clamp(0.0, 1.25);
             channel.pan = finite_or(channel.pan, 0.0).clamp(-1.0, 1.0);
-            channel.mixer_track = channel.mixer_track.min(MIXER_TRACKS - 1);
+            channel.mixer_track = channel.mixer_track.min(self.mixer.len() - 1);
             if let Instrument::Synth(s) = &mut channel.instrument {
                 sanitize_synth(s);
             }
@@ -173,6 +229,24 @@ impl Project {
         let pattern_count = self.patterns.len();
         self.clips
             .retain(|c| c.pattern < pattern_count && c.track < PLAYLIST_TRACKS && c.bar < 10_000);
+    }
+
+    /// Sends any track whose output is missing, itself or part of a loop
+    /// back to the master.
+    fn sanitize_routing(&mut self) {
+        let count = self.mixer.len();
+        self.mixer[0].output = 0;
+        for track in 1..count {
+            let mut hop = self.mixer[track].output;
+            let mut hops = 0;
+            while hop != 0 && hop < count && hop != track && hops < count {
+                hop = self.mixer[hop].output;
+                hops += 1;
+            }
+            if hop != 0 {
+                self.mixer[track].output = 0;
+            }
+        }
     }
 
     pub fn to_json(&self) -> Result<String, String> {
@@ -388,5 +462,59 @@ mod tests {
         assert_eq!(notes[0].vel, 1);
         // The sum the piano roll and engine compute can no longer overflow.
         assert!(notes[0].start.checked_add(notes[0].len).is_some());
+    }
+
+    #[test]
+    fn mixer_grows_one_insert_at_a_time_up_to_the_limit() {
+        let mut p = Project::new();
+        assert_eq!(p.add_mixer_track(), Some(MIXER_TRACKS));
+        assert_eq!(p.mixer[MIXER_TRACKS].name, format!("Insert {MIXER_TRACKS}"));
+        while p.add_mixer_track().is_some() {}
+        assert_eq!(p.mixer.len(), MAX_MIXER_TRACKS);
+        p.sanitize();
+        assert_eq!(p.mixer.len(), MAX_MIXER_TRACKS);
+    }
+
+    #[test]
+    fn routing_refuses_loops_and_the_master() {
+        let mut p = Project::new();
+        assert!(p.route_track(1, 2));
+        assert!(p.route_track(2, 3));
+        assert!(!p.route_track(3, 1), "3 -> 1 -> 2 -> 3 is a loop");
+        assert!(!p.route_track(2, 2));
+        assert!(!p.route_track(0, 1));
+        assert!(!p.route_track(1, 99));
+        assert_eq!(p.mixer[3].output, 0);
+    }
+
+    #[test]
+    fn mixer_order_puts_a_track_before_the_one_it_plays_into() {
+        let mut p = Project::new();
+        p.route_track(5, 2);
+        p.route_track(2, 7);
+        let order = p.mixer_order();
+        let place = |track: usize| order.iter().position(|&t| t == track).unwrap();
+        assert_eq!(order.len(), MIXER_TRACKS - 1);
+        assert!(place(5) < place(2));
+        assert!(place(2) < place(7));
+    }
+
+    #[test]
+    fn sanitize_breaks_routing_loops_from_a_loaded_file() {
+        let mut p = Project::new();
+        p.mixer[1].output = 2;
+        p.mixer[2].output = 1;
+        p.mixer[3].output = 3;
+        p.mixer[4].output = 500;
+        p.mixer[0].output = 4;
+        p.sanitize();
+        let order = p.mixer_order();
+        assert_eq!(order.len(), MIXER_TRACKS - 1);
+        for track in 0..p.mixer.len() {
+            assert!(track == 0 || p.can_route(track, p.mixer[track].output));
+        }
+        assert_eq!(p.mixer[0].output, 0);
+        assert_eq!(p.mixer[3].output, 0);
+        assert_eq!(p.mixer[4].output, 0);
     }
 }

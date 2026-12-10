@@ -9,11 +9,18 @@ use crate::playlist::PlaylistState;
 use crate::{browser, input, mixer, panels, piano_roll, playlist, rack, theme, toolbar};
 use eframe::egui;
 use fader_core::library;
-use fader_core::{Channel, Clip, Instrument, Note, Project, MIXER_TRACKS, PPQ, TICKS_PER_STEP};
-use fader_engine::{render_offline, write_wav, Command, Garbage, Sample, Shared, Snapshot};
-use fader_midi::{MidiHub, Target};
+use fader_core::{
+    Channel, Clip, Instrument, Note, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
+};
+use fader_engine::{
+    render_offline, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
+};
+use fader_midi::{
+    pad_action, pad_hit, shift_message, DawLink, MidiHub, PadAction, PadMode, PadState, Target,
+};
 use rtrb::{Consumer, Producer};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -30,6 +37,25 @@ const EXPORT_TAIL_SECONDS: f32 = 2.0;
 const EXPORT_MAX_SECONDS: f64 = 30.0 * 60.0;
 /// Frames to wait before taking a `--screenshot`, so the layout has settled.
 const SCREENSHOT_AFTER_FRAMES: u32 = 30;
+/// Recent MIDI messages kept for the MIDI window.
+const MONITOR_LINES: usize = 10;
+
+/// What the MIDI thread tells the interface.
+pub enum MidiEvent {
+    /// Every message as it arrived, for the monitor and the log.
+    Seen {
+        daw: bool,
+        message: [u8; 3],
+    },
+    /// A message to act on: a key, a knob, a button, or a note a pad plays.
+    Message {
+        daw: bool,
+        message: [u8; 3],
+    },
+    PadMode(PadMode),
+    /// A pad asked to toggle a step of the selected channel.
+    Step(usize),
+}
 
 /// What the interface is showing; not part of the saved project.
 pub struct View {
@@ -72,10 +98,20 @@ pub struct FaderApp {
     pub browser: BrowserState,
     pub piano: PianoState,
     pub playlist: PlaylistState,
-    pub peaks: [f32; MIXER_TRACKS],
+    pub peaks: Vec<f32>,
     pub held: HashMap<u8, HeldNote>,
-    pub midi_rx: Receiver<[u8; 3]>,
-    midi_tx: Sender<[u8; 3]>,
+    pub midi_rx: Receiver<MidiEvent>,
+    pub pads: Arc<PadState>,
+    /// The FLkey's DAW port, when DAW mode is on. Dropping it turns it off.
+    pub daw_link: Option<DawLink>,
+    /// The latest MIDI messages, newest last.
+    pub monitor: VecDeque<String>,
+    midi_log: Option<std::fs::File>,
+    midi_tx: Sender<MidiEvent>,
+    /// The engine's sample rate, and how many mixer tracks it has effect
+    /// state for; more is sent as the mixer grows.
+    fx_rate: f32,
+    fx_sent: usize,
     midi_ring: Arc<Mutex<Producer<[u8; 3]>>>,
     commands: Producer<Command>,
     garbage: Consumer<Garbage>,
@@ -90,7 +126,11 @@ pub struct FaderApp {
 }
 
 impl FaderApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        screenshot: Option<PathBuf>,
+        midi_log: Option<PathBuf>,
+    ) -> Self {
         theme::apply(&cc.egui_ctx);
         let config = Config::load();
         let shared = Arc::new(Shared::new());
@@ -103,6 +143,11 @@ impl FaderApp {
             Err(e) => (None, format!("No audio: {e}")),
         };
         let (midi_tx, midi_rx) = channel();
+        let (midi_log, log_error) = match midi_log.map(std::fs::File::create) {
+            Some(Ok(file)) => (Some(file), None),
+            Some(Err(e)) => (None, Some(format!("could not write the MIDI log: {e}"))),
+            None => (None, None),
+        };
         let project = starter_project(&config.library_dirs);
         let status = if config.library_dirs.is_empty() {
             "No sample library found. Use File > Add sample folder.".to_string()
@@ -135,10 +180,16 @@ impl FaderApp {
             browser: BrowserState::default(),
             piano: PianoState::default(),
             playlist: PlaylistState::default(),
-            peaks: [0.0; MIXER_TRACKS],
+            peaks: vec![0.0; MAX_MIXER_TRACKS],
             held: HashMap::new(),
             midi_rx,
+            pads: Arc::new(PadState::default()),
+            daw_link: None,
+            monitor: VecDeque::new(),
+            midi_log,
             midi_tx,
+            fx_rate: handle.rate,
+            fx_sent: MIXER_TRACKS,
             midi_ring: Arc::new(Mutex::new(handle.midi)),
             commands: handle.commands,
             garbage: handle.garbage,
@@ -151,6 +202,9 @@ impl FaderApp {
             screenshot: screenshot.map(|path| Screenshot { path, frames: 0 }),
         };
         app.connect_midi();
+        if let Some(error) = log_error {
+            app.view.status = error;
+        }
         app
     }
 
@@ -159,16 +213,90 @@ impl FaderApp {
     pub fn connect_midi(&mut self) {
         let ring = self.midi_ring.clone();
         let to_ui = self.midi_tx.clone();
+        let pads = self.pads.clone();
         self.midi = MidiHub::empty();
-        self.midi = MidiHub::connect_all(move |message| {
-            if let Ok(mut ring) = ring.lock() {
-                let _ = ring.push(message);
+        self.daw_link = None;
+        self.midi = MidiHub::connect_all(move |daw, message| {
+            let play = |message: [u8; 3]| {
+                if let Ok(mut ring) = ring.lock() {
+                    let _ = ring.push(message);
+                }
+            };
+            let _ = to_ui.send(MidiEvent::Seen { daw, message });
+            if let Some(held) = shift_message(message) {
+                pads.set_shift(held);
+            } else if let Some((pad, velocity)) = pad_hit(daw, message) {
+                match pad_action(pads.mode(), pads.shift(), pad, velocity) {
+                    PadAction::Play(message) => {
+                        play(message);
+                        let _ = to_ui.send(MidiEvent::Message {
+                            daw: false,
+                            message,
+                        });
+                    }
+                    PadAction::SwitchMode(mode) => {
+                        pads.set_mode(mode);
+                        let _ = to_ui.send(MidiEvent::PadMode(mode));
+                    }
+                    PadAction::Step(pad) => {
+                        let _ = to_ui.send(MidiEvent::Step(pad));
+                    }
+                    PadAction::Nothing => {}
+                }
+            } else {
+                // The DAW port carries buttons, never notes to play.
+                if !daw {
+                    play(message);
+                }
+                let _ = to_ui.send(MidiEvent::Message { daw, message });
             }
-            let _ = to_ui.send(message);
         });
         if let Some(error) = self.midi.errors.first() {
             self.view.status = error.clone();
         }
+        if self.config.flkey_daw_mode {
+            match DawLink::open() {
+                Ok(link) => self.daw_link = link,
+                Err(e) => self.view.status = format!("FLkey DAW mode failed: {e}"),
+            }
+        }
+        let ports = format!("ports: {}", self.midi.ports.join(" | "));
+        self.log_midi(&ports);
+    }
+
+    /// Adds a line to the MIDI monitor and, when asked for, the log file.
+    fn log_midi(&mut self, line: &str) {
+        if let Some(file) = &mut self.midi_log {
+            let _ = writeln!(file, "{line}");
+        }
+        self.monitor.push_back(line.to_string());
+        while self.monitor.len() > MONITOR_LINES {
+            self.monitor.pop_front();
+        }
+    }
+
+    pub fn midi_seen(&mut self, daw: bool, message: [u8; 3]) {
+        let port = if daw { "DAW " } else { "MIDI" };
+        let [status, first, second] = message;
+        self.log_midi(&format!(
+            "{port}  {status:02X} {first:02X} {second:02X}   ch {:<2} {first:>3} {second:>3}",
+            (status & 0x0F) + 1
+        ));
+    }
+
+    /// Switches what the pads do, and brings up the window they then work on.
+    pub fn set_pad_mode(&mut self, mode: PadMode) {
+        self.pads.set_mode(mode);
+        match mode {
+            PadMode::Rack | PadMode::Sequencer => self.view.show_rack = true,
+            PadMode::Instrument => self.view.show_channel = true,
+        }
+        self.view.status = match mode {
+            PadMode::Rack => "Pads: channel rack. Each pad plays a channel.",
+            PadMode::Instrument => "Pads: instrument. The pads play the selected channel.",
+            PadMode::Sequencer => "Pads: sequencer. The pads switch the selected channel's steps.",
+        }
+        .to_string();
     }
 
     pub fn send(&mut self, command: Command) {
@@ -439,7 +567,10 @@ impl FaderApp {
             .view
             .pattern
             .min(self.project.patterns.len().saturating_sub(1));
-        self.view.mixer_selected = self.view.mixer_selected.min(MIXER_TRACKS - 1);
+        self.view.mixer_selected = self
+            .view
+            .mixer_selected
+            .min(self.project.mixer.len().saturating_sub(1));
     }
 
     fn poll_engine(&mut self) {
@@ -460,6 +591,14 @@ impl FaderApp {
             self.send(Command::SetSongMode(transport.0));
             self.send(Command::SetPattern(transport.1));
             self.sent_transport = Some(transport);
+        }
+        // Effect state for new mixer tracks is built here, off the audio thread.
+        while self.fx_sent < self.project.mixer.len().min(MAX_MIXER_TRACKS) {
+            let fx = Box::new(FxState::new(self.fx_rate));
+            if self.commands.push(Command::AddFx(fx)).is_err() {
+                return;
+            }
+            self.fx_sent += 1;
         }
         if self.sent_project.as_ref() != Some(&self.project) {
             let snapshot = Box::new(self.snapshot());

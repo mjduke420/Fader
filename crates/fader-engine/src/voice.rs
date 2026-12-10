@@ -114,6 +114,7 @@ impl Voice {
         channel: &Channel,
         sample: Option<&Sample>,
         rate: f32,
+        pitch_ratio: f32,
         out: &mut [f32],
     ) {
         let volume = if channel.mute {
@@ -125,10 +126,12 @@ impl Voice {
         let gains = (volume * left, volume * right);
         match (&channel.instrument, sample) {
             (Instrument::Sampler(params), Some(sample)) => {
-                self.render_sampler(params, sample, rate, gains, out)
+                self.render_sampler(params, sample, rate / pitch_ratio, gains, out)
             }
             (Instrument::Sampler(_), None) => self.active = false,
-            (Instrument::Synth(params), _) => self.render_synth(params, rate, gains, out),
+            (Instrument::Synth(params), _) => {
+                self.render_synth(params, rate, pitch_ratio, gains, out)
+            }
         }
     }
 
@@ -190,14 +193,21 @@ impl Voice {
         }
     }
 
-    fn render_synth(&mut self, p: &SynthParams, rate: f32, gains: (f32, f32), out: &mut [f32]) {
+    fn render_synth(
+        &mut self,
+        p: &SynthParams,
+        rate: f32,
+        pitch_ratio: f32,
+        gains: (f32, f32),
+        out: &mut [f32],
+    ) {
         let attack = 1.0 / (p.attack.max(0.001) * rate);
         let decay = 1.0 - (-1.0 / (p.decay.max(0.001) * rate)).exp();
         let release = 1.0 - (-1.0 / (p.release.max(0.001) * rate)).exp();
         let mut incs = [0.0f32; 3];
         for (inc, osc) in incs.iter_mut().zip(&p.osc) {
             let note = self.pitch as f32 + osc.coarse as f32 + osc.fine / 100.0;
-            *inc = (440.0 * 2f32.powf((note - 69.0) / 12.0) / rate).min(0.49);
+            *inc = (440.0 * 2f32.powf((note - 69.0) / 12.0) * pitch_ratio / rate).min(0.49);
         }
         // Trapezoidal state-variable low-pass (stable at any cutoff).
         let g = (PI * p.cutoff.clamp(20.0, rate * 0.45) / rate).tan();

@@ -9,10 +9,10 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern.
 - **Piano roll** per channel: click to add, drag to move, drag the right edge to resize, right-click to delete.
 - **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist.
-- **Mixer**: master plus 8 inserts, each with a low-pass filter, tempo-synced delay and reverb, and level meters.
+- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
 - **Instruments**: a sampler (WAV, FLAC, OGG, MP3) and a three-oscillator synth.
 - **Browser** over your sample folders with search; click to preview, double-click to add as a channel.
-- **MIDI**: keys play the selected channel, pads on MIDI channel 10 play rack channels, MIDI learn for knobs and buttons, and recording of played notes into the pattern.
+- **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording of played notes into the pattern.
 - Save / open `.fader` projects (JSON), undo / redo, export to WAV.
 
 ## Keys
@@ -48,14 +48,32 @@ Fader finds each sample again by its folder and file name under the library.
 
 ## FLkey Mini
 
-Fader uses the FLkey as a standard MIDI device: keys, pitch and the pads work
-straight away. For the knobs and buttons, open **MIDI**, press **Learn** next
-to a function, then move the control. The Play button sends MIDI start/stop
-and works without setup.
+Keys, the pitch strip and the modulation strip work straight away. The
+modulation strip adds vibrato; the pitch strip bends up to two semitones.
 
-The FLkey's deeper DAW integration (pad lights, the Channel Rack and
-Sequencer pad modes) is a private protocol that Novation has not published,
-so Fader does not use it.
+**Pads.** Hold Shift and press one of the first three pads (top row, from the
+left) to pick what the pads do. The toolbar's **Pads** buttons do the same.
+
+| Shift + pad | Mode | The pads then |
+| --- | --- | --- |
+| 1 | Channel rack | each play one rack channel, top-left first |
+| 2 | Instrument | play notes on the selected channel, low notes on the bottom row |
+| 3 | Sequencer | switch steps 1 to 16 of the selected channel on and off |
+
+**Knobs.** Knobs 1 to 8 set the volume of mixer inserts 1 to 8. To use a knob
+for something else, open **MIDI**, press **Learn** next to a function and move
+the knob; learned controls win over the defaults.
+
+**Buttons.** Play and Record drive the transport, and the Channel Rack up and
+down buttons move the selected channel.
+
+Shift and the buttons need the FLkey's DAW mode, which Fader switches on over
+the keyboard's second MIDI port when it starts (untick it in the **MIDI**
+window to leave the keyboard alone). Novation has not published the FLkey's
+messages, so Fader uses the ones from their published Launchkey guides, which
+the FLkey answers to. The MIDI window shows the last messages received, and
+`fader --midi-log file.txt` writes them all to a file, to check what a control
+sends. Pad lights are not driven.
 
 ## Not built yet
 

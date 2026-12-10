@@ -7,7 +7,10 @@ pub const TICKS_PER_STEP: u32 = PPQ / 4;
 pub const STEPS_PER_BAR: u32 = 16;
 pub const TICKS_PER_BAR: u32 = TICKS_PER_STEP * STEPS_PER_BAR;
 /// Master (index 0) plus eight insert tracks.
+/// Mixer tracks a new project starts with: the master and eight inserts.
 pub const MIXER_TRACKS: usize = 9;
+/// The most a mixer can grow to: the master and a hundred inserts.
+pub const MAX_MIXER_TRACKS: usize = 101;
 pub const PLAYLIST_TRACKS: usize = 12;
 /// The pitch a channel-rack step plays (C5 in Fader's note names).
 pub const ROOT_NOTE: u8 = 60;
@@ -291,6 +294,10 @@ pub struct MixTrack {
     pub pan: f32,
     pub mute: bool,
     pub fx: TrackFx,
+    /// The mixer track this one plays into: the master (0) or another
+    /// insert, whose effects it then shares.
+    #[serde(default)]
+    pub output: usize,
 }
 
 impl MixTrack {
@@ -301,6 +308,7 @@ impl MixTrack {
             pan: 0.0,
             mute: false,
             fx: TrackFx::default(),
+            output: 0,
         }
     }
 }

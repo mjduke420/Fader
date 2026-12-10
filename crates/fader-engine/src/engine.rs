@@ -5,7 +5,7 @@
 use crate::fx::FxState;
 use crate::sample::Sample;
 use crate::voice::{pan_gains, NoteStart, Voice};
-use fader_core::{Project, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR};
+use fader_core::{Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,11 +20,20 @@ const DRUM_BASE_NOTE: u8 = 36;
 const QUEUE_SIZE: usize = 256;
 /// Level above which the master output is soft-clipped.
 const CLIP_KNEE: f32 = 0.8;
+/// How far the pitch wheel bends a played note, in semitones each way.
+const BEND_RANGE: f32 = 2.0;
+/// Vibrato from the modulation wheel: its rate, and its depth in semitones
+/// with the wheel fully up.
+const VIBRATO_HZ: f32 = 5.5;
+const VIBRATO_DEPTH: f32 = 0.4;
+const MIDI_MOD_WHEEL: u8 = 1;
 
 /// Everything the audio thread needs to play a project.
 pub struct Snapshot {
     project: Project,
     samples: Vec<Option<Arc<Sample>>>,
+    /// Inserts in mixing order: each before the track it plays into.
+    order: Vec<usize>,
 }
 
 impl Snapshot {
@@ -32,7 +41,12 @@ impl Snapshot {
     pub fn new(mut project: Project, mut samples: Vec<Option<Arc<Sample>>>) -> Self {
         project.sanitize();
         samples.resize(project.channels.len(), None);
-        Self { project, samples }
+        let order = project.mixer_order();
+        Self {
+            project,
+            samples,
+            order,
+        }
     }
 
     pub fn project(&self) -> &Project {
@@ -66,12 +80,15 @@ pub enum Command {
     },
     Preview(Arc<Sample>),
     StopPreview,
+    /// Effect state for one more mixer track, built off the audio thread.
+    AddFx(Box<FxState>),
 }
 
 /// Things the audio thread hands back so they are freed off the audio thread.
 pub enum Garbage {
     Snapshot(Box<Snapshot>),
     Sample(Arc<Sample>),
+    Fx(Box<FxState>),
 }
 
 /// State shared with the UI through atomics.
@@ -81,7 +98,7 @@ pub struct Shared {
     pub tick: AtomicU32,
     /// The rack channel that live MIDI notes play.
     pub selected_channel: AtomicUsize,
-    peaks: [AtomicU32; MIXER_TRACKS],
+    peaks: [AtomicU32; MAX_MIXER_TRACKS],
 }
 
 impl Shared {
@@ -119,6 +136,8 @@ pub struct EngineHandle {
     /// Raw three-byte MIDI messages, for the lowest-latency path from a keyboard.
     pub midi: Producer<[u8; 3]>,
     pub garbage: Consumer<Garbage>,
+    /// The sample rate the engine runs at, for building [`FxState`]s.
+    pub rate: f32,
 }
 
 struct Preview {
@@ -142,7 +161,15 @@ pub struct Engine {
     age: u64,
     preview: Option<Preview>,
     bus: Vec<[f32; BLOCK * 2]>,
-    fx: Vec<FxState>,
+    /// One per mixer track that can sound; grows with `Command::AddFx`.
+    /// Boxed so a new one arrives ready-made and is not copied or freed here.
+    #[allow(clippy::vec_box)]
+    fx: Vec<Box<FxState>>,
+    /// Pitch wheel position, in semitones.
+    bend: f32,
+    /// Modulation wheel position, 0 to 1.
+    modulation: f32,
+    vibrato_phase: f32,
 }
 
 impl Engine {
@@ -151,7 +178,7 @@ impl Engine {
         let (midi_tx, midi_rx) = RingBuffer::new(QUEUE_SIZE);
         let (garbage_tx, garbage_rx) = RingBuffer::new(QUEUE_SIZE);
         let rate = rate.max(8000) as f32;
-        let engine = Engine {
+        let mut engine = Engine {
             rate,
             snap: Box::new(Snapshot::new(Project::new(), Vec::new())),
             commands: command_rx,
@@ -165,17 +192,30 @@ impl Engine {
             voices: vec![Voice::idle(); MAX_VOICES],
             age: 0,
             preview: None,
-            bus: vec![[0.0; BLOCK * 2]; MIXER_TRACKS],
-            fx: (0..MIXER_TRACKS).map(|_| FxState::new(rate)).collect(),
+            bus: vec![[0.0; BLOCK * 2]; MAX_MIXER_TRACKS],
+            fx: Vec::with_capacity(MAX_MIXER_TRACKS),
+            bend: 0.0,
+            modulation: 0.0,
+            vibrato_phase: 0.0,
         };
+        engine.grow_fx(MIXER_TRACKS);
         (
             engine,
             EngineHandle {
                 commands: command_tx,
                 midi: midi_tx,
                 garbage: garbage_rx,
+                rate,
             },
         )
+    }
+
+    /// Allocates effect state until `tracks` mixer tracks have it. Not for
+    /// the audio thread: a running engine is grown with `Command::AddFx`.
+    pub fn grow_fx(&mut self, tracks: usize) {
+        while self.fx.len() < tracks.min(MAX_MIXER_TRACKS) {
+            self.fx.push(Box::new(FxState::new(self.rate)));
+        }
     }
 
     /// Fills `out` (interleaved stereo) with the next frames of audio.
@@ -265,6 +305,14 @@ impl Engine {
                     self.discard(Garbage::Sample(old.sample));
                 }
             }
+            Command::AddFx(fx) => {
+                // The vector was allocated at full size, so this never reallocates.
+                if self.fx.len() < MAX_MIXER_TRACKS {
+                    self.fx.push(fx);
+                } else {
+                    self.discard(Garbage::Fx(fx));
+                }
+            }
         }
     }
 
@@ -291,6 +339,11 @@ impl Engine {
                 start_voice(&mut self.voices, &mut self.age, &note);
             }
             0x80 | 0x90 => self.note_off(key),
+            0xE0 => {
+                let position = (u16::from(vel & 0x7F) << 7) | u16::from(key & 0x7F);
+                self.bend = (f32::from(position) - 8192.0) / 8192.0 * BEND_RANGE;
+            }
+            0xB0 if key == MIDI_MOD_WHEEL => self.modulation = f32::from(vel & 0x7F) / 127.0,
             _ => {}
         }
     }
@@ -399,14 +452,26 @@ impl Engine {
 
     fn render_voices(&mut self, frames: usize) {
         let snap = &*self.snap;
+        // The wheels move the notes being played by hand, not the sequence.
+        self.vibrato_phase = (self.vibrato_phase + VIBRATO_HZ * frames as f32 / self.rate).fract();
+        let vibrato = (self.vibrato_phase * std::f32::consts::TAU).sin() * VIBRATO_DEPTH;
+        let live_ratio = 2f32.powf((self.bend + self.modulation * vibrato) / 12.0);
+        let tracks = self.fx.len().min(snap.project.mixer.len());
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let Some(channel) = snap.project.channels.get(voice.channel) else {
                 voice.active = false;
                 continue;
             };
             let sample = snap.samples.get(voice.channel).and_then(|s| s.as_deref());
-            let bus = &mut self.bus[channel.mixer_track.min(MIXER_TRACKS - 1)];
-            voice.render(channel, sample, self.rate, &mut bus[..frames * 2]);
+            // A track whose effect state has not arrived yet plays to the master.
+            let track = if channel.mixer_track < tracks {
+                channel.mixer_track
+            } else {
+                0
+            };
+            let ratio = if voice.live { live_ratio } else { 1.0 };
+            let bus = &mut self.bus[track];
+            voice.render(channel, sample, self.rate, ratio, &mut bus[..frames * 2]);
         }
     }
 
@@ -435,21 +500,26 @@ impl Engine {
         }
     }
 
-    /// Runs each insert through its effects into the master, then the master to `out`.
+    /// Runs each insert through its effects into the track it plays into
+    /// (sources before destinations), then the master to `out`.
     fn mix(&mut self, out: &mut [f32]) {
         let frames = out.len() / 2;
         let project = &self.snap.project;
-        let (master, inserts) = self.bus.split_at_mut(1);
-        let master = &mut master[0][..frames * 2];
-        for (index, bus) in inserts.iter_mut().enumerate() {
-            let track = index + 1;
+        let tracks = self.fx.len().min(project.mixer.len());
+        for &track in self.snap.order.iter().filter(|&&t| t < tracks) {
             let settings = &project.mixer[track];
-            let bus = &mut bus[..frames * 2];
+            let output = if settings.output < tracks && settings.output != track {
+                settings.output
+            } else {
+                0
+            };
+            let (bus, target) = pair_mut(&mut self.bus, track, output);
+            let (bus, target) = (&mut bus[..frames * 2], &mut target[..frames * 2]);
             self.fx[track].process(&settings.fx, project.bpm, self.rate, bus);
             let (left, right) = pan_gains(settings.pan);
             let volume = if settings.mute { 0.0 } else { settings.volume };
             let mut peak = 0.0f32;
-            for (dst, src) in master.chunks_exact_mut(2).zip(bus.chunks_exact(2)) {
+            for (dst, src) in target.chunks_exact_mut(2).zip(bus.chunks_exact(2)) {
                 let (l, r) = (src[0] * volume * left, src[1] * volume * right);
                 peak = peak.max(l.abs()).max(r.abs());
                 dst[0] += l;
@@ -457,6 +527,7 @@ impl Engine {
             }
             self.shared.raise_peak(track, peak);
         }
+        let master = &mut self.bus[0][..frames * 2];
         let settings = &project.mixer[0];
         self.fx[0].process(&settings.fx, project.bpm, self.rate, master);
         let (left, right) = pan_gains(settings.pan);
@@ -468,6 +539,18 @@ impl Engine {
             peak = peak.max(dst[0].abs()).max(dst[1].abs());
         }
         self.shared.raise_peak(0, peak);
+    }
+}
+
+/// Two different elements of a slice, both mutable.
+fn pair_mut<T>(items: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
+    debug_assert_ne!(a, b);
+    if a < b {
+        let (low, high) = items.split_at_mut(b);
+        (&mut low[a], &mut high[0])
+    } else {
+        let (low, high) = items.split_at_mut(a);
+        (&mut high[0], &mut low[b])
     }
 }
 
@@ -533,6 +616,7 @@ pub fn render_offline(
     // One frame short, so the loop does not wrap and retrigger the first notes.
     let body = ((seconds * rate as f64) as usize).saturating_sub(1);
     let tail = (tail_seconds.max(0.0) * rate as f32) as usize;
+    engine.grow_fx(project.mixer.len());
     *engine.snap = snapshot;
     engine.song_mode = song_mode;
     engine.pattern = pattern;
@@ -789,5 +873,90 @@ mod tests {
         assert_eq!(soft_clip(0.5), 0.5);
         assert!(soft_clip(10.0) <= 1.0);
         assert!(soft_clip(-10.0) >= -1.0);
+    }
+
+    fn render_peak(project: Project) -> f32 {
+        let snap = Snapshot::new(project, vec![Some(click_sample())]);
+        peak(&render_offline(snap, RATE, false, 0, 0.0))
+    }
+
+    #[test]
+    fn a_track_routed_into_another_is_heard_through_it() {
+        let mut project = drum_project(&[0]);
+        project.channels[0].mixer_track = 1;
+        assert!(project.route_track(1, 2));
+        assert!(render_peak(project.clone()) > 0.1);
+        project.mixer[2].mute = true;
+        assert_eq!(render_peak(project), 0.0);
+    }
+
+    #[test]
+    fn routing_works_whichever_track_comes_first() {
+        let mut project = drum_project(&[0]);
+        project.channels[0].mixer_track = 6;
+        assert!(project.route_track(6, 3));
+        assert!(project.route_track(3, 8));
+        assert!(render_peak(project.clone()) > 0.1);
+        project.mixer[8].mute = true;
+        assert_eq!(render_peak(project), 0.0);
+    }
+
+    #[test]
+    fn the_hundredth_insert_sounds() {
+        let mut project = drum_project(&[0]);
+        while project.add_mixer_track().is_some() {}
+        project.channels[0].mixer_track = MAX_MIXER_TRACKS - 1;
+        assert!(render_peak(project) > 0.1);
+    }
+
+    #[test]
+    fn a_new_track_plays_to_the_master_until_its_effects_arrive() {
+        let mut project = drum_project(&[0]);
+        let track = project.add_mixer_track().unwrap();
+        project.channels[0].mixer_track = track;
+        let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
+        handle.commands.push(Command::Play).ok().unwrap();
+        let mut out = vec![0.0; 1024];
+        engine.process(&mut out);
+        assert!(peak(&out) > 0.1);
+        let fx = Box::new(FxState::new(handle.rate));
+        handle.commands.push(Command::AddFx(fx)).ok().unwrap();
+        engine.process(&mut out);
+        assert_eq!(engine.fx.len(), MIXER_TRACKS + 1);
+    }
+
+    #[test]
+    fn pitch_and_modulation_wheels_are_read_from_midi() {
+        let (mut engine, mut handle) = engine_with(Project::new(), vec![]);
+        handle.midi.push([0xE0, 0x7F, 0x7F]).unwrap();
+        handle.midi.push([0xB0, MIDI_MOD_WHEEL, 127]).unwrap();
+        engine.process(&mut [0.0; 2]);
+        assert!((engine.bend - BEND_RANGE).abs() < 0.01);
+        assert_eq!(engine.modulation, 1.0);
+        handle.midi.push([0xE0, 0x00, 0x40]).unwrap();
+        engine.process(&mut [0.0; 2]);
+        assert_eq!(engine.bend, 0.0);
+    }
+
+    #[test]
+    fn pitch_wheel_bends_a_held_note_but_not_the_sequence() {
+        let mut project = Project::new();
+        project.add_channel(Channel::synth("Synth"));
+        let crossings = |bend: Option<[u8; 3]>| {
+            let (mut engine, mut handle) = engine_with(project.clone(), vec![]);
+            if let Some(bend) = bend {
+                handle.midi.push(bend).unwrap();
+            }
+            handle.midi.push([0x90, 69, 100]).unwrap();
+            let mut out = vec![0.0; RATE as usize];
+            engine.process(&mut out);
+            out.chunks_exact(2)
+                .zip(out.chunks_exact(2).skip(1))
+                .filter(|(a, b)| a[0] <= 0.0 && b[0] > 0.0)
+                .count()
+        };
+        let plain = crossings(None);
+        let bent = crossings(Some([0xE0, 0x7F, 0x7F]));
+        assert!(bent > plain, "bent {bent} crossings, plain {plain}");
     }
 }

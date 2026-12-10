@@ -5,6 +5,7 @@ use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText};
 use fader_core::{Channel, MAX_BPM, MIN_BPM};
+use fader_midi::PadMode;
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -24,6 +25,8 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                 .on_hover_text("F9");
             ui.toggle_value(&mut app.view.show_channel, "Channel");
             ui.toggle_value(&mut app.view.show_midi, "MIDI");
+            ui.separator();
+            pad_modes(app, ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 widgets::meter(ui, app.peaks[0], vec2(10.0, 22.0));
                 ui.label(RichText::new("Master").color(theme::TEXT_DIM));
@@ -41,6 +44,23 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             });
         });
     });
+}
+
+/// What the controller's pads do. Shift with pads 1 to 3 picks it too.
+fn pad_modes(app: &mut FaderApp, ui: &mut egui::Ui) {
+    const SHORT: [&str; 3] = ["Rack", "Inst", "Seq"];
+    ui.label(RichText::new("Pads").color(theme::TEXT_DIM));
+    let current = app.pads.mode();
+    for (index, (mode, short)) in PadMode::ALL.into_iter().zip(SHORT).enumerate() {
+        let hint = format!("{} pads (Shift + pad {})", mode.label(), index + 1);
+        if ui
+            .selectable_label(current == mode, short)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            app.set_pad_mode(mode);
+        }
+    }
 }
 
 fn midi_summary(app: &FaderApp) -> String {
