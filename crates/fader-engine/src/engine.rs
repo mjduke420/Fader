@@ -316,10 +316,13 @@ impl Engine {
         }
     }
 
-    /// Sends something back to the UI thread to be freed. If the queue is
-    /// full the value is freed here, which is slow but never wrong.
+    /// Sends something back to the UI thread to be freed.
     fn discard(&mut self, garbage: Garbage) {
-        let _ = self.garbage.push(garbage);
+        if let Err(rtrb::PushError::Full(garbage)) = self.garbage.push(garbage) {
+            // The interface has stalled. Leaking is better than freeing on
+            // the audio thread, which could make the sound stutter.
+            std::mem::forget(garbage);
+        }
     }
 
     fn midi_message(&mut self, message: [u8; 3]) {
