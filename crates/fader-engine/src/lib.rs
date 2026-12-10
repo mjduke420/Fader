@@ -1,0 +1,13 @@
+//! Fader's realtime audio engine: sequencer, sampler and synth voices, and
+//! the mixer. `Engine::process` never allocates, locks or does I/O, so it is
+//! safe to call from an audio callback.
+
+mod engine;
+mod fx;
+mod sample;
+mod voice;
+
+pub use engine::{
+    midi_note_target, render_offline, Command, Engine, EngineHandle, Garbage, Shared, Snapshot,
+};
+pub use sample::{write_wav, Sample};

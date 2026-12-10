@@ -1,0 +1,15 @@
+[package]
+name = "fader-midi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+midir = "0.10"
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

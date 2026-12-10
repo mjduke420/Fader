@@ -1,0 +1,13 @@
+[package]
+name = "fader-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fader-core.workspace = true
+rtrb.workspace = true
+symphonia = { version = "0.5", features = ["mp3"] }
+
+[lints]
+workspace = true

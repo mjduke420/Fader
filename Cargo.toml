@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rtrb = "0.3"
+fader-core = { path = "crates/fader-core" }
+fader-engine = { path = "crates/fader-engine" }
+fader-midi = { path = "crates/fader-midi" }
+
+# Audio code is unusable unoptimised, so keep some optimisation in dev builds.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
+[workspace.lints.clippy]
+# Audio buffers are interleaved stereo; `chunks_exact(2)` reads as "per frame".
+chunks_exact_to_as_chunks = "allow"

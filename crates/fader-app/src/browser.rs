@@ -1,0 +1,139 @@
+//! The sample browser: library folders on the left, with search.
+
+use crate::app::FaderApp;
+use crate::theme;
+use eframe::egui::{self, RichText};
+use fader_core::library::{self, Entry};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+const SEARCH_LIMIT: usize = 300;
+
+#[derive(Default)]
+pub struct BrowserState {
+    query: String,
+    searched: String,
+    results: Vec<PathBuf>,
+    /// Folder listings, read once when a folder is first opened.
+    folders: HashMap<PathBuf, Rc<Vec<Entry>>>,
+}
+
+enum Action {
+    Preview(PathBuf),
+    AddChannel(PathBuf),
+    LoadIntoSelected(PathBuf),
+}
+
+pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
+    let mut state = std::mem::take(&mut app.browser);
+    let mut actions = Vec::new();
+    egui::SidePanel::left("browser")
+        .default_width(230.0)
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.label(RichText::new("BROWSER").color(theme::TEXT_DIM).small());
+            ui.add(
+                egui::TextEdit::singleline(&mut state.query)
+                    .hint_text("Search samples")
+                    .desired_width(f32::INFINITY),
+            );
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if app.config.library_dirs.is_empty() {
+                        ui.label("No sample folders yet.");
+                        ui.label("Use File > Add sample folder.");
+                    } else if state.query.trim().is_empty() {
+                        for root in &app.config.library_dirs {
+                            let name = root
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            folder(ui, &name, root, &mut state.folders, &mut actions);
+                        }
+                    } else {
+                        if state.searched != state.query {
+                            state.results = library::search(
+                                &app.config.library_dirs,
+                                &state.query,
+                                SEARCH_LIMIT,
+                            );
+                            state.searched = state.query.clone();
+                        }
+                        if state.results.is_empty() {
+                            ui.label("No samples match.");
+                        }
+                        for path in &state.results {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            file(ui, &name, path, &mut actions);
+                        }
+                    }
+                });
+        });
+    app.browser = state;
+    for action in actions {
+        match action {
+            Action::Preview(path) => app.preview(&path),
+            Action::AddChannel(path) => app.add_sampler_channel(&path),
+            Action::LoadIntoSelected(path) => app.load_into_selected(&path),
+        }
+    }
+}
+
+fn folder(
+    ui: &mut egui::Ui,
+    name: &str,
+    path: &Path,
+    cache: &mut HashMap<PathBuf, Rc<Vec<Entry>>>,
+    actions: &mut Vec<Action>,
+) {
+    egui::CollapsingHeader::new(name)
+        .id_salt(path)
+        .show(ui, |ui| {
+            let entries = cache
+                .entry(path.to_path_buf())
+                .or_insert_with(|| Rc::new(library::list_dir(path)))
+                .clone();
+            if entries.is_empty() {
+                ui.label(RichText::new("(no samples)").color(theme::TEXT_DIM));
+            }
+            for entry in entries.iter() {
+                if entry.is_dir {
+                    folder(ui, &entry.name, &entry.path, cache, actions);
+                } else {
+                    file(ui, &entry.name, &entry.path, actions);
+                }
+            }
+        });
+}
+
+/// A sample: click to hear it, double-click to add it as a channel.
+fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
+    let response = ui
+        .add(
+            egui::Label::new(name)
+                .truncate()
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text("Click to preview · double-click to add as a channel");
+    if response.double_clicked() {
+        actions.push(Action::AddChannel(path.to_path_buf()));
+    } else if response.clicked() {
+        actions.push(Action::Preview(path.to_path_buf()));
+    }
+    response.context_menu(|ui| {
+        if ui.button("Add as new channel").clicked() {
+            actions.push(Action::AddChannel(path.to_path_buf()));
+            ui.close_menu();
+        }
+        if ui.button("Load into selected channel").clicked() {
+            actions.push(Action::LoadIntoSelected(path.to_path_buf()));
+            ui.close_menu();
+        }
+    });
+}

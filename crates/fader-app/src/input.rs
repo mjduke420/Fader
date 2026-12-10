@@ -1,0 +1,323 @@
+//! Keyboard shortcuts, the typing keyboard, MIDI controls and note recording.
+
+use crate::app::{FaderApp, HeldNote};
+use eframe::egui::{self, Key};
+use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, MIXER_TRACKS, TICKS_PER_STEP};
+use fader_engine::{midi_note_target, Command};
+use fader_midi::{realtime, MidiMap, Realtime, Target};
+use std::sync::atomic::Ordering;
+
+/// The pitch of the typing keyboard's Z key.
+const TYPING_BASE: u8 = 48;
+const TYPING_VELOCITY: u8 = 100;
+const CUTOFF_RANGE: (f32, f32) = (40.0, 18_000.0);
+
+/// The semitone a computer key plays, laid out like a piano over two rows.
+fn typing_semitone(key: Key) -> Option<u8> {
+    const LOWER: [Key; 13] = [
+        Key::Z,
+        Key::S,
+        Key::X,
+        Key::D,
+        Key::C,
+        Key::V,
+        Key::G,
+        Key::B,
+        Key::H,
+        Key::N,
+        Key::J,
+        Key::M,
+        Key::Comma,
+    ];
+    const UPPER: [Key; 13] = [
+        Key::Q,
+        Key::Num2,
+        Key::W,
+        Key::Num3,
+        Key::E,
+        Key::R,
+        Key::Num5,
+        Key::T,
+        Key::Num6,
+        Key::Y,
+        Key::Num7,
+        Key::U,
+        Key::I,
+    ];
+    let lower = LOWER.iter().position(|k| *k == key).map(|i| i as u8);
+    let upper = UPPER.iter().position(|k| *k == key).map(|i| i as u8 + 12);
+    lower.or(upper)
+}
+
+pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
+    let typing_text = ctx.wants_keyboard_input();
+    let events = ctx.input(|i| i.events.clone());
+    for event in events {
+        let egui::Event::Key {
+            key,
+            pressed,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if repeat {
+            continue;
+        }
+        // A key release always ends its note, even if Ctrl went down or a
+        // text field took focus while it was held: otherwise the note hangs.
+        if !pressed {
+            if let Some(semitone) = typing_semitone(key) {
+                let pitch = TYPING_BASE + semitone;
+                app.send(Command::NoteOff { pitch });
+                note_ended(app, pitch);
+            }
+            continue;
+        }
+        if typing_text {
+            continue;
+        }
+        if modifiers.command {
+            command_shortcut(app, key, modifiers.shift);
+        } else if let Some(semitone) = typing_semitone(key) {
+            let pitch = TYPING_BASE + semitone;
+            let channel = app.view.selected;
+            app.send(Command::NoteOn {
+                channel,
+                pitch,
+                vel: TYPING_VELOCITY,
+            });
+            note_started(app, channel, pitch, pitch, TYPING_VELOCITY);
+        } else {
+            plain_shortcut(app, key);
+        }
+    }
+}
+
+fn command_shortcut(app: &mut FaderApp, key: Key, shift: bool) {
+    match key {
+        Key::Z if shift => app.redo(),
+        Key::Z => app.undo(),
+        Key::Y => app.redo(),
+        Key::S if shift => app.save_as(),
+        Key::S => app.save(),
+        Key::O => app.open(),
+        Key::N => app.new_project(),
+        _ => {}
+    }
+}
+
+/// Plain keys: space plays, L switches pattern/song, F6/F7/F9 show
+/// the channel rack, piano roll and mixer.
+fn plain_shortcut(app: &mut FaderApp, key: Key) {
+    match key {
+        Key::Space => app.toggle_play(),
+        Key::L => app.view.song_mode = !app.view.song_mode,
+        Key::F6 => app.view.show_rack = !app.view.show_rack,
+        Key::F7 => app.view.show_piano = !app.view.show_piano,
+        Key::F9 => app.view.show_mixer = !app.view.show_mixer,
+        _ => {}
+    }
+}
+
+pub fn handle_midi(app: &mut FaderApp) {
+    while let Ok(message) = app.midi_rx.try_recv() {
+        if let Some(transport) = realtime(message) {
+            match transport {
+                Realtime::Start => app.play(),
+                Realtime::Stop => app.stop(),
+            }
+        } else if let Some((source, value)) = MidiMap::control_change(message) {
+            if let Some(target) = app.learn.take() {
+                app.config.midi_map.bind(source, target);
+                app.view.status = format!(
+                    "{} is now on CC {} (channel {})",
+                    target.label(),
+                    source.cc,
+                    source.channel + 1
+                );
+                app.save_config();
+            } else if let Some((target, value)) = app.config.midi_map.lookup(message) {
+                apply_target(app, target, value);
+            } else {
+                let _ = value;
+            }
+        } else {
+            midi_note(app, message);
+        }
+    }
+}
+
+/// Notes already sound through the engine; here they are only recorded.
+fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
+    let [status, key, vel] = message;
+    match status & 0xF0 {
+        0x90 if vel > 0 => {
+            let (channel, pitch) = midi_note_target(
+                status & 0x0F,
+                key,
+                app.project.channels.len(),
+                app.view.selected,
+            );
+            note_started(app, channel, pitch, key, vel);
+        }
+        0x80 | 0x90 => note_ended(app, key),
+        _ => {}
+    }
+}
+
+fn can_record(app: &FaderApp) -> bool {
+    app.view.recording && !app.view.song_mode && app.is_playing()
+}
+
+fn note_started(app: &mut FaderApp, channel: usize, pitch: u8, key: u8, vel: u8) {
+    if can_record(app) {
+        let start = app.shared.tick.load(Ordering::Relaxed);
+        app.held.insert(
+            key,
+            HeldNote {
+                channel,
+                pitch,
+                vel,
+                start,
+            },
+        );
+    }
+}
+
+fn note_ended(app: &mut FaderApp, key: u8) {
+    let Some(held) = app.held.remove(&key) else {
+        return;
+    };
+    if held.channel >= app.project.channels.len() {
+        return;
+    }
+    let now = app.shared.tick.load(Ordering::Relaxed);
+    let total = app.project.pattern_ticks(app.view.pattern);
+    let (start, len) = recorded_span(held.start, now, total);
+    if let Some(pattern) = app.project.patterns.get_mut(app.view.pattern) {
+        pattern.notes_mut(held.channel).push(Note {
+            start,
+            len,
+            pitch: held.pitch,
+            vel: held.vel.clamp(1, 127),
+        });
+    }
+}
+
+/// Where a played note lands in a looping pattern: start and length snapped
+/// to the step grid, at least one step long. `now` may have wrapped past the
+/// end of the pattern since `start`.
+fn recorded_span(start: u32, now: u32, total: u32) -> (u32, u32) {
+    let snap = |ticks: u32| (ticks + TICKS_PER_STEP / 2) / TICKS_PER_STEP * TICKS_PER_STEP;
+    let total = total.max(TICKS_PER_STEP);
+    let played = if now >= start {
+        now - start
+    } else {
+        now + total - start.min(total)
+    };
+    (snap(start) % total, snap(played).max(TICKS_PER_STEP))
+}
+
+fn apply_target(app: &mut FaderApp, target: Target, value: u8) {
+    if target.is_button() {
+        if value > 0 {
+            press(app, target);
+        }
+        return;
+    }
+    let amount = value as f32 / 127.0;
+    let channel = app.project.channels.get_mut(app.view.selected);
+    match target {
+        Target::Tempo => app.project.bpm = (MIN_BPM + amount * (MAX_BPM - MIN_BPM)).round(),
+        Target::MasterVolume => app.project.mixer[0].volume = amount * 1.25,
+        Target::MixerVolume(track) if track < MIXER_TRACKS => {
+            app.project.mixer[track].volume = amount * 1.25
+        }
+        Target::SelectedVolume => {
+            if let Some(channel) = channel {
+                channel.volume = amount * 1.25;
+            }
+        }
+        Target::SelectedPan => {
+            if let Some(channel) = channel {
+                channel.pan = amount * 2.0 - 1.0;
+            }
+        }
+        Target::SelectedCutoff => {
+            if let Some(Instrument::Synth(synth)) = channel.map(|c| &mut c.instrument) {
+                synth.cutoff = CUTOFF_RANGE.0 * (CUTOFF_RANGE.1 / CUTOFF_RANGE.0).powf(amount);
+            }
+        }
+        Target::SelectedResonance => {
+            if let Some(Instrument::Synth(synth)) = channel.map(|c| &mut c.instrument) {
+                synth.resonance = amount;
+            }
+        }
+        Target::MixerVolume(_)
+        | Target::TogglePlay
+        | Target::ToggleRecord
+        | Target::PrevChannel
+        | Target::NextChannel => {}
+    }
+}
+
+fn press(app: &mut FaderApp, target: Target) {
+    let last = app.project.channels.len().saturating_sub(1);
+    match target {
+        Target::TogglePlay => app.toggle_play(),
+        Target::ToggleRecord => app.view.recording = !app.view.recording,
+        Target::PrevChannel => app.view.selected = app.view.selected.saturating_sub(1),
+        Target::NextChannel => app.view.selected = (app.view.selected + 1).min(last),
+        Target::Tempo
+        | Target::MasterVolume
+        | Target::SelectedVolume
+        | Target::SelectedPan
+        | Target::SelectedCutoff
+        | Target::SelectedResonance
+        | Target::MixerVolume(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fader_core::TICKS_PER_BAR;
+
+    #[test]
+    fn typing_keys_form_two_octaves() {
+        assert_eq!(typing_semitone(Key::Z), Some(0));
+        assert_eq!(typing_semitone(Key::S), Some(1));
+        assert_eq!(typing_semitone(Key::Comma), Some(12));
+        assert_eq!(typing_semitone(Key::Q), Some(12));
+        assert_eq!(typing_semitone(Key::I), Some(24));
+        assert_eq!(typing_semitone(Key::Space), None);
+    }
+
+    #[test]
+    fn recorded_notes_snap_to_the_step_grid() {
+        let step = TICKS_PER_STEP;
+        assert_eq!(
+            recorded_span(step + 3, 3 * step + 2, TICKS_PER_BAR),
+            (step, 2 * step)
+        );
+        assert_eq!(
+            recorded_span(step - 2, step + 1, TICKS_PER_BAR),
+            (step, step)
+        );
+    }
+
+    #[test]
+    fn recorded_note_that_wraps_the_loop_keeps_its_length() {
+        let step = TICKS_PER_STEP;
+        let start = TICKS_PER_BAR - step;
+        assert_eq!(recorded_span(start, step, TICKS_PER_BAR), (start, 2 * step));
+    }
+
+    #[test]
+    fn recorded_note_started_on_the_last_half_step_wraps_to_the_top() {
+        assert_eq!(recorded_span(TICKS_PER_BAR - 2, 10, TICKS_PER_BAR).0, 0);
+    }
+}

@@ -1,0 +1,8 @@
+//! Fader's project model: channels, patterns, playlist and mixer.
+//! Pure data and logic; no audio or UI code lives here.
+
+pub mod library;
+pub mod model;
+pub mod project;
+
+pub use model::*;

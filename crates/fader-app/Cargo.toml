@@ -1,0 +1,24 @@
+[package]
+name = "fader-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fader"
+path = "src/main.rs"
+
+[dependencies]
+fader-core.workspace = true
+fader-engine.workspace = true
+fader-midi.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rtrb.workspace = true
+cpal = "0.15"
+eframe = "0.29"
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints]
+workspace = true

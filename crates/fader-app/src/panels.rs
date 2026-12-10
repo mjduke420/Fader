@@ -1,0 +1,201 @@
+//! The channel settings window (sampler or synth controls) and the MIDI
+//! window (connected devices and MIDI learn).
+
+use crate::app::FaderApp;
+use crate::{theme, widgets};
+use eframe::egui::{self, RichText, Slider};
+use fader_core::library::AUDIO_EXTENSIONS;
+use fader_core::{Instrument, SamplerParams, SynthParams, Wave};
+use fader_midi::Target;
+
+pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
+    let mut open = app.view.show_channel;
+    egui::Window::new("Channel settings")
+        .open(&mut open)
+        .default_pos([840.0, 64.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            let mut browse = false;
+            let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
+                ui.label("No channel selected.");
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut channel.name);
+            });
+            ui.separator();
+            match &mut channel.instrument {
+                Instrument::Sampler(params) => browse = sampler(ui, params),
+                Instrument::Synth(params) => synth(ui, params),
+            }
+            if browse {
+                let dialog = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS);
+                if let Some(path) = dialog.pick_file() {
+                    app.load_into_selected(&path);
+                }
+            }
+        });
+    app.view.show_channel = open;
+}
+
+/// Returns true when the user asked to browse for a sample.
+fn sampler(ui: &mut egui::Ui, params: &mut SamplerParams) -> bool {
+    let file = params
+        .path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "(no sample)".to_string());
+    let mut browse = false;
+    ui.horizontal(|ui| {
+        ui.label("Sample");
+        ui.label(RichText::new(file).color(theme::ACCENT));
+        browse = ui.button("Browse…").clicked();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Root note");
+        ui.add(egui::DragValue::new(&mut params.root).range(0..=127));
+        ui.label(RichText::new(widgets::note_name(params.root)).color(theme::TEXT_DIM));
+    });
+    ui.checkbox(
+        &mut params.one_shot,
+        "One-shot (play to the end, ignore note length)",
+    );
+    ui.label(
+        RichText::new("Double-click a sample in the browser to add it as a new channel.")
+            .color(theme::TEXT_DIM)
+            .small(),
+    );
+    browse
+}
+
+fn synth(ui: &mut egui::Ui, params: &mut SynthParams) {
+    for (index, osc) in params.osc.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(format!("Osc {}", index + 1));
+            egui::ComboBox::from_id_salt(("wave", index))
+                .selected_text(osc.wave.label())
+                .width(80.0)
+                .show_ui(ui, |ui| {
+                    for wave in Wave::ALL {
+                        ui.selectable_value(&mut osc.wave, wave, wave.label());
+                    }
+                });
+            ui.add(
+                egui::DragValue::new(&mut osc.coarse)
+                    .range(-48..=48)
+                    .suffix(" st"),
+            )
+            .on_hover_text("Semitones");
+            ui.add(
+                egui::DragValue::new(&mut osc.fine)
+                    .range(-100.0..=100.0)
+                    .suffix(" ct"),
+            )
+            .on_hover_text("Cents");
+            widgets::knob(ui, &mut osc.level, 0.0..=1.0, 0.5, "Level");
+        });
+    }
+    ui.separator();
+    ui.add(
+        Slider::new(&mut params.attack, 0.001..=5.0)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Attack"),
+    );
+    ui.add(
+        Slider::new(&mut params.decay, 0.001..=5.0)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Decay"),
+    );
+    ui.add(Slider::new(&mut params.sustain, 0.0..=1.0).text("Sustain"));
+    ui.add(
+        Slider::new(&mut params.release, 0.001..=5.0)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Release"),
+    );
+    ui.separator();
+    ui.add(
+        Slider::new(&mut params.cutoff, 40.0..=18_000.0)
+            .logarithmic(true)
+            .suffix(" Hz")
+            .text("Cutoff"),
+    );
+    ui.add(Slider::new(&mut params.resonance, 0.0..=1.0).text("Resonance"));
+}
+
+fn learn_targets() -> Vec<Target> {
+    let mut targets = vec![
+        Target::TogglePlay,
+        Target::ToggleRecord,
+        Target::PrevChannel,
+        Target::NextChannel,
+        Target::Tempo,
+        Target::MasterVolume,
+        Target::SelectedVolume,
+        Target::SelectedPan,
+        Target::SelectedCutoff,
+        Target::SelectedResonance,
+    ];
+    targets.extend((1..fader_core::MIXER_TRACKS).map(Target::MixerVolume));
+    targets
+}
+
+pub fn midi_settings(app: &mut FaderApp, ctx: &egui::Context) {
+    let mut open = app.view.show_midi;
+    egui::Window::new("MIDI").open(&mut open).default_pos([900.0, 100.0]).resizable(false).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("DEVICES").color(theme::TEXT_DIM).small());
+            if ui.button("Rescan").clicked() {
+                app.connect_midi();
+            }
+        });
+        if app.midi.ports.is_empty() {
+            ui.label("No MIDI devices found. Plug one in and press Rescan.");
+        }
+        for port in &app.midi.ports {
+            ui.label(format!("• {port}"));
+        }
+        for error in &app.midi.errors {
+            ui.label(RichText::new(error).color(theme::RECORD));
+        }
+        ui.label(
+            RichText::new("Keys play the selected channel. Pads on MIDI channel 10 play rack channels in order.")
+                .color(theme::TEXT_DIM)
+                .small(),
+        );
+        ui.separator();
+        ui.label(RichText::new("CONTROLS · press Learn, then move a knob or press a button").color(theme::TEXT_DIM).small());
+        egui::Grid::new("midi_learn").num_columns(4).striped(true).show(ui, |ui| {
+            for target in learn_targets() {
+                learn_row(app, ui, target);
+                ui.end_row();
+            }
+        });
+    });
+    app.view.show_midi = open;
+}
+
+fn learn_row(app: &mut FaderApp, ui: &mut egui::Ui, target: Target) {
+    ui.label(target.label());
+    match app.config.midi_map.source_of(target) {
+        Some(source) => ui.label(format!("CC {} · ch {}", source.cc, source.channel + 1)),
+        None => ui.label(RichText::new("not set").color(theme::TEXT_DIM)),
+    };
+    let waiting = app.learn == Some(target);
+    let label = if waiting {
+        "Move a control…"
+    } else {
+        "Learn"
+    };
+    if ui.add(egui::Button::new(label).selected(waiting)).clicked() {
+        app.learn = if waiting { None } else { Some(target) };
+    }
+    if ui.button("Clear").clicked() {
+        app.config.midi_map.unbind(target);
+        app.save_config();
+    }
+}
