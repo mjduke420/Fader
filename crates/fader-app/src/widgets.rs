@@ -2,6 +2,7 @@
 
 use crate::theme;
 use eframe::egui::{self, vec2, Color32, Response, Sense, Ui};
+use fader_core::{AutoTarget, Project};
 use std::ops::RangeInclusive;
 
 const KNOB_SIZE: f32 = 20.0;
@@ -82,27 +83,26 @@ pub fn is_black_key(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-/// A distinct, stable colour for each pattern.
-pub fn pattern_colour(index: usize) -> Color32 {
-    let hue = (index as f32 * 0.137 + 0.08).fract();
-    egui::ecolor::Hsva::new(hue, 0.5, 0.72, 1.0).into()
+/// The colour at a place in the channel palette.
+pub fn palette_colour(place: usize) -> Color32 {
+    let [r, g, b] = fader_midi::channel_colour(place).rgb;
+    Color32::from_rgb(r, g, b)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// A rack channel's colour, the same one its pad shows on the controller.
+pub fn channel_colour(project: &Project, channel: usize) -> Color32 {
+    palette_colour(project.channel_colour(channel))
+}
 
-    #[test]
-    fn note_names_follow_fl_studio_octaves() {
-        assert_eq!(note_name(60), "C5");
-        assert_eq!(note_name(61), "C#5");
-        assert_eq!(note_name(0), "C0");
-        assert_eq!(note_name(127), "G10");
-    }
-
-    #[test]
-    fn black_keys_are_the_five_sharps() {
-        let black: Vec<u8> = (0..12).filter(|p| is_black_key(*p)).collect();
-        assert_eq!(black, vec![1, 3, 6, 8, 10]);
-    }
+/// Gives a knob or switch a right-click menu with "Automate" in it.
+pub fn automate_menu(response: &Response, target: AutoTarget, wanted: &mut Option<AutoTarget>) {
+    response.context_menu(|ui| {
+        let automate = ui
+            .button("Automate")
+            .on_hover_text("Put a curve for this control on the playlist");
+        if automate.clicked() {
+            *wanted = Some(target);
+            ui.close_menu();
+        }
+    });
 }

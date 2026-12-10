@@ -3,13 +3,16 @@
 use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, Sense};
-use fader_core::{Channel, MAX_PATTERN_BARS, STEPS_PER_BAR, TICKS_PER_STEP};
+use fader_core::{AutoTarget, Channel, MAX_PATTERN_BARS, STEPS_PER_BAR, TICKS_PER_STEP};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 const STEP_SIZE: egui::Vec2 = vec2(15.0, 22.0);
 const NAME_WIDTH: f32 = 120.0;
 /// Room taken by the mute light, knobs, name and mixer-track box of a row.
-const CONTROLS_WIDTH: f32 = 290.0;
+const CONTROLS_WIDTH: f32 = 310.0;
+const SWATCH_WIDTH: f32 = 12.0;
+const PALETTE_SWATCH: f32 = 18.0;
 const MAX_RACK_WIDTH: f32 = 900.0;
 
 enum RowAction {
@@ -19,12 +22,37 @@ enum RowAction {
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     let mut open = app.view.show_rack;
-    egui::Window::new("Channel rack")
+    let window = egui::Window::new("Channel rack")
         .open(&mut open)
         .default_pos([250.0, 64.0])
         .resizable(false)
         .show(ctx, |ui| body(app, ui));
     app.view.show_rack = open;
+    if let Some(window) = window {
+        accept_dropped_sample(app, ctx, window.response.rect);
+    }
+}
+
+/// A sample dragged from the browser and let go over the rack becomes a new
+/// channel. The rack is outlined while a sample is held over it.
+fn accept_dropped_sample(app: &mut FaderApp, ctx: &egui::Context, rack: egui::Rect) {
+    if !egui::DragAndDrop::has_payload_of_type::<PathBuf>(ctx) {
+        return;
+    }
+    let (pointer, released) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+    if !pointer.is_some_and(|p| rack.contains(p)) {
+        return;
+    }
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("rack_drop"),
+    ))
+    .rect_stroke(rack, 4.0, theme::stroke(2.0, theme::ACCENT));
+    if released {
+        if let Some(path) = egui::DragAndDrop::take_payload::<PathBuf>(ctx) {
+            app.add_sampler_channel(&path);
+        }
+    }
 }
 
 fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
@@ -57,15 +85,25 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
             }
         });
     ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button("+ Sampler").clicked() {
+    ui.menu_button("+", |ui| {
+        if ui.button("Sample from the packs…").clicked() {
+            ui.close_menu();
+            app.add_channel_from_file();
+        }
+        if ui.button("Empty sampler").clicked() {
+            ui.close_menu();
             app.view.selected = app.project.add_channel(Channel::sampler("Sampler", None));
             app.view.show_channel = true;
         }
-        if ui.button("+ Synth").clicked() {
+        if ui.button("Synth").clicked() {
+            ui.close_menu();
             app.view.selected = app.project.add_channel(Channel::synth("Synth"));
         }
-    });
+        ui.add_enabled(false, Button::new("VST plugin…"))
+            .on_disabled_hover_text("Plugin hosting is not built yet");
+    })
+    .response
+    .on_hover_text("Add a channel");
     match action {
         Some(RowAction::Delete(index)) => app.project.remove_channel(index),
         Some(RowAction::Clone(index)) => {
@@ -85,15 +123,37 @@ fn row(
     action: &mut Option<RowAction>,
 ) {
     let last_mixer_track = app.project.mixer.len().saturating_sub(1);
+    let colour = widgets::channel_colour(&app.project, index);
+    let lit = app.recently_played(index);
+    // The channel's colour; it turns white for a moment when the channel is played.
+    let (swatch, swatch_response) =
+        ui.allocate_exact_size(vec2(SWATCH_WIDTH, STEP_SIZE.y), Sense::click());
+    ui.painter()
+        .rect_filled(swatch, 2.0, if lit { egui::Color32::WHITE } else { colour });
+    colour_picker(
+        app,
+        ui,
+        index,
+        &swatch_response.on_hover_text("Channel colour"),
+    );
+    let mut automate = None;
     let channel = &mut app.project.channels[index];
     let mut on = !channel.mute;
-    widgets::led(ui, &mut on, "Mute");
+    let led = widgets::led(ui, &mut on, "Mute");
+    widgets::automate_menu(&led, AutoTarget::ChannelOn(index), &mut automate);
     channel.mute = !on;
-    widgets::knob(ui, &mut channel.pan, -1.0..=1.0, 0.0, "Pan");
-    widgets::knob(ui, &mut channel.volume, 0.0..=1.25, 0.8, "Volume");
+    let pan = widgets::knob(ui, &mut channel.pan, -1.0..=1.0, 0.0, "Pan");
+    widgets::automate_menu(&pan, AutoTarget::ChannelPan(index), &mut automate);
+    let volume = widgets::knob(ui, &mut channel.volume, 0.0..=1.25, 0.8, "Volume");
+    widgets::automate_menu(&volume, AutoTarget::ChannelVolume(index), &mut automate);
     let name = Button::new(channel.name.as_str())
         .selected(app.view.selected == index)
         .truncate();
+    let name = if lit {
+        name.fill(colour.gamma_multiply(0.75))
+    } else {
+        name
+    };
     let response = ui.add_sized([NAME_WIDTH, STEP_SIZE.y], name);
     ui.add(
         egui::DragValue::new(&mut channel.mixer_track)
@@ -101,6 +161,9 @@ fn row(
             .prefix("Mix "),
     )
     .on_hover_text("Mixer track (0 is the master)");
+    if let Some(target) = automate {
+        app.automate(target);
+    }
     if response.clicked() {
         app.view.selected = index;
     }
@@ -129,6 +192,31 @@ fn row(
     steps(app, ui, index, playing_step);
 }
 
+/// Clicking a channel's colour opens the palette to pick another.
+fn colour_picker(app: &mut FaderApp, ui: &mut egui::Ui, index: usize, swatch: &egui::Response) {
+    let popup = ui.make_persistent_id(("channel_colour", index));
+    if swatch.clicked() {
+        ui.memory_mut(|memory| memory.toggle_popup(popup));
+    }
+    let close = egui::PopupCloseBehavior::CloseOnClick;
+    egui::popup_below_widget(ui, popup, swatch, close, |ui| {
+        ui.set_min_width(fader_midi::CHANNEL_COLOUR_COUNT as f32 * (PALETTE_SWATCH + 4.0));
+        ui.horizontal(|ui| {
+            for place in 0..fader_midi::CHANNEL_COLOUR_COUNT {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(PALETTE_SWATCH, PALETTE_SWATCH), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 2.0, widgets::palette_colour(place));
+                if response.clicked() {
+                    if let Some(channel) = app.project.channels.get_mut(index) {
+                        channel.colour = Some(place);
+                    }
+                }
+            }
+        });
+    });
+}
+
 fn steps(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, playing_step: Option<u32>) {
     let pattern = app.view.pattern;
     let count = app.project.patterns.get(pattern).map_or(1, |p| p.bars) * STEPS_PER_BAR;
@@ -141,7 +229,7 @@ fn steps(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, playing_step: Op
         let (rect, response) = ui.allocate_exact_size(STEP_SIZE, Sense::click());
         let beat_group = (step / 4 % 2) as usize;
         let colour = if on {
-            theme::STEP_ON[beat_group]
+            widgets::channel_colour(&app.project, channel).gamma_multiply([1.0, 0.8][beat_group])
         } else {
             theme::STEP_OFF[beat_group]
         };

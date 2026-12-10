@@ -27,7 +27,120 @@ impl Project {
             mixer: (0..MIXER_TRACKS)
                 .map(|i| MixTrack::new(mix_track_name(i)))
                 .collect(),
+            automation: Vec::new(),
+            track_names: Vec::new(),
         }
+    }
+
+    pub fn track_name(&self, track: usize) -> String {
+        self.track_names
+            .get(track)
+            .filter(|name| !name.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| format!("Track {}", track + 1))
+    }
+
+    pub fn set_track_name(&mut self, track: usize, name: &str) {
+        if track >= PLAYLIST_TRACKS {
+            return;
+        }
+        if self.track_names.len() <= track {
+            self.track_names.resize(track + 1, String::new());
+        }
+        self.track_names[track] = name.chars().take(MAX_NAME_LEN).collect();
+    }
+
+    /// Whether nothing sits on a playlist track over a run of bars.
+    fn track_free(&self, track: usize, bar: u32, bars: u32) -> bool {
+        let overlaps = |start: u32, len: u32| start < bar + bars && bar < start + len;
+        let patterns = self.clips.iter().any(|c| {
+            c.track == track && overlaps(c.bar, self.pattern_ticks(c.pattern) / TICKS_PER_BAR)
+        });
+        let curves = self
+            .automation
+            .iter()
+            .any(|c| c.track == track && overlaps(c.bar, c.bars));
+        !patterns && !curves
+    }
+
+    /// Breaks a playlist clip into one clip per channel that plays in it,
+    /// each a new pattern on its own track at the same bar. Returns how many
+    /// clips it became; 0 if it was left alone (fewer than two channels).
+    pub fn split_clip(&mut self, index: usize) -> usize {
+        let Some(clip) = self.clips.get(index).cloned() else {
+            return 0;
+        };
+        let Some(source) = self.patterns.get(clip.pattern).cloned() else {
+            return 0;
+        };
+        let channels: Vec<usize> = (0..self.channels.len())
+            .filter(|&c| !source.notes(c).is_empty())
+            .collect();
+        if channels.len() < 2
+            || self.patterns.len() + channels.len() > MAX_PATTERNS
+            || self.clips.len() + channels.len() > MAX_CLIPS
+        {
+            return 0;
+        }
+        self.clips.remove(index);
+        let bars = source.ticks() / TICKS_PER_BAR;
+        let mut track = clip.track;
+        for &channel in &channels {
+            let name = format!("{} - {}", source.name, self.channels[channel].name);
+            let mut pattern = Pattern::new(name);
+            pattern.bars = source.bars;
+            *pattern.notes_mut(channel) = source.notes(channel).to_vec();
+            self.patterns.push(pattern);
+            while track < PLAYLIST_TRACKS - 1 && !self.track_free(track, clip.bar, bars) {
+                track += 1;
+            }
+            self.clips.push(Clip {
+                pattern: self.patterns.len() - 1,
+                track,
+                bar: clip.bar,
+            });
+        }
+        channels.len()
+    }
+
+    /// Records a played hit as a one-step note on the step nearest to
+    /// `tick`, so it sits in time. A step that already has the note is kept.
+    pub fn record_hit(&mut self, pattern: usize, channel: usize, pitch: u8, vel: u8, tick: u32) {
+        if channel >= self.channels.len() {
+            return;
+        }
+        let total = self.pattern_ticks(pattern);
+        let Some(pattern) = self.patterns.get_mut(pattern) else {
+            return;
+        };
+        let start = (tick + TICKS_PER_STEP / 2) / TICKS_PER_STEP * TICKS_PER_STEP % total;
+        let notes = pattern.notes_mut(channel);
+        let taken = notes.iter().any(|n| n.start == start && n.pitch == pitch);
+        if taken || notes.len() >= MAX_NOTES_PER_CHANNEL {
+            return;
+        }
+        notes.push(Note {
+            start,
+            len: TICKS_PER_STEP,
+            pitch: pitch.min(127),
+            vel: vel.clamp(1, 127),
+        });
+    }
+
+    /// The place in the colour palette a channel takes: the one picked for
+    /// it, or else its position in the rack.
+    pub fn channel_colour(&self, channel: usize) -> usize {
+        self.channels
+            .get(channel)
+            .and_then(|c| c.colour)
+            .unwrap_or(channel)
+    }
+
+    /// The channel a pattern is coloured after on the playlist: the first
+    /// one with notes in it.
+    pub fn pattern_channel(&self, pattern: usize) -> Option<usize> {
+        let pattern = self.patterns.get(pattern)?;
+        (0..self.channels.len()).find(|&c| !pattern.notes(c).is_empty())
     }
 
     /// Adds a mixer insert, up to the limit. Returns its index.
@@ -96,6 +209,7 @@ impl Project {
             return;
         }
         self.channels.remove(index);
+        self.shift_automation(index, false);
         for pattern in &mut self.patterns {
             if index < pattern.notes.len() {
                 pattern.notes.remove(index);
@@ -108,6 +222,7 @@ impl Project {
         let mut copy = self.channels.get(index)?.clone();
         copy.name = format!("{} #2", copy.name);
         self.channels.insert(index + 1, copy);
+        self.shift_automation(index + 1, true);
         for pattern in &mut self.patterns {
             let notes = pattern.notes(index).to_vec();
             pattern.notes_mut(index);
@@ -142,14 +257,18 @@ impl Project {
             .map_or(TICKS_PER_BAR, Pattern::ticks)
     }
 
-    /// Length of the arrangement: the end of the last clip, or four bars when
-    /// the playlist is empty.
+    /// Length of the arrangement: the end of the last pattern or automation
+    /// clip, or four bars when the playlist is empty.
     pub fn song_ticks(&self) -> u32 {
-        self.clips
+        let patterns = self
+            .clips
             .iter()
-            .map(|c| c.bar * TICKS_PER_BAR + self.pattern_ticks(c.pattern))
-            .max()
-            .unwrap_or(4 * TICKS_PER_BAR)
+            .map(|c| c.bar * TICKS_PER_BAR + self.pattern_ticks(c.pattern));
+        let curves = self
+            .automation
+            .iter()
+            .map(|c| c.bar * TICKS_PER_BAR + c.ticks());
+        patterns.chain(curves).max().unwrap_or(4 * TICKS_PER_BAR)
     }
 
     pub fn step_on(&self, pattern: usize, channel: usize, step: u32) -> bool {
@@ -192,6 +311,18 @@ impl Project {
                 .push(MixTrack::new(mix_track_name(self.mixer.len())));
         }
         self.sanitize_routing();
+        self.track_names.truncate(PLAYLIST_TRACKS);
+        let names = self
+            .track_names
+            .iter_mut()
+            .chain(self.patterns.iter_mut().map(|p| &mut p.name))
+            .chain(self.channels.iter_mut().map(|c| &mut c.name))
+            .chain(self.mixer.iter_mut().map(|t| &mut t.name));
+        for name in names {
+            if name.chars().count() > MAX_NAME_LEN {
+                *name = name.chars().take(MAX_NAME_LEN).collect();
+            }
+        }
         for track in &mut self.mixer {
             track.volume = finite_or(track.volume, 0.8).clamp(0.0, 1.25);
             track.pan = finite_or(track.pan, 0.0).clamp(-1.0, 1.0);
@@ -229,6 +360,7 @@ impl Project {
         let pattern_count = self.patterns.len();
         self.clips
             .retain(|c| c.pattern < pattern_count && c.track < PLAYLIST_TRACKS && c.bar < 10_000);
+        self.sanitize_automation();
     }
 
     /// Sends any track whose output is missing, itself or part of a loop
@@ -516,5 +648,97 @@ mod tests {
         assert_eq!(p.mixer[0].output, 0);
         assert_eq!(p.mixer[3].output, 0);
         assert_eq!(p.mixer[4].output, 0);
+    }
+
+    #[test]
+    fn split_clip_gives_each_channel_its_own_pattern_and_track() {
+        let mut p = two_channel_project();
+        p.toggle_step(0, 0, 0);
+        p.toggle_step(0, 1, 4);
+        p.clips.push(Clip {
+            pattern: 0,
+            track: 0,
+            bar: 2,
+        });
+        p.clips.push(Clip {
+            pattern: 0,
+            track: 1,
+            bar: 2,
+        });
+        assert_eq!(p.split_clip(0), 2);
+        assert_eq!(p.patterns.len(), 3);
+        assert_eq!(p.clips.len(), 3);
+        let tracks: Vec<usize> = p.clips[1..].iter().map(|c| c.track).collect();
+        assert_eq!(tracks, [0, 2], "the taken track is skipped");
+        assert!(p.clips[1..].iter().all(|c| c.bar == 2));
+        assert_eq!(p.patterns[1].notes(0).len(), 1);
+        assert!(p.patterns[1].notes(1).is_empty());
+        assert_eq!(p.patterns[2].notes(1).len(), 1);
+        assert_eq!(p.pattern_channel(2), Some(1));
+    }
+
+    #[test]
+    fn split_clip_leaves_a_one_channel_pattern_alone() {
+        let mut p = two_channel_project();
+        p.toggle_step(0, 0, 0);
+        p.clips.push(Clip {
+            pattern: 0,
+            track: 0,
+            bar: 0,
+        });
+        assert_eq!(p.split_clip(0), 0);
+        assert_eq!(p.split_clip(9), 0);
+        assert_eq!((p.clips.len(), p.patterns.len()), (1, 1));
+    }
+
+    #[test]
+    fn recorded_hits_land_on_the_nearest_step_once() {
+        let mut p = two_channel_project();
+        p.record_hit(0, 0, 60, 100, TICKS_PER_STEP * 3 + TICKS_PER_STEP / 2 + 1);
+        p.record_hit(0, 0, 60, 90, TICKS_PER_STEP * 4 - 1);
+        p.record_hit(0, 0, 60, 90, TICKS_PER_BAR - 1);
+        p.record_hit(0, 7, 60, 90, 0);
+        assert!(p.step_on(0, 0, 4));
+        assert!(p.step_on(0, 0, 0), "a hit just before the loop point wraps");
+        assert_eq!(p.patterns[0].notes(0).len(), 2);
+    }
+
+    #[test]
+    fn tracks_and_channel_colours_have_defaults_until_set() {
+        let mut p = two_channel_project();
+        assert_eq!(p.track_name(2), "Track 3");
+        p.set_track_name(2, "Drums");
+        p.set_track_name(PLAYLIST_TRACKS, "nowhere");
+        assert_eq!(p.track_name(2), "Drums");
+        p.set_track_name(2, "  ");
+        assert_eq!(p.track_name(2), "Track 3");
+        assert_eq!(p.channel_colour(1), 1);
+        p.channels[1].colour = Some(5);
+        assert_eq!(p.channel_colour(1), 5);
+    }
+
+    #[test]
+    fn sanitize_shortens_names_from_a_loaded_file() {
+        let mut p = two_channel_project();
+        let long = "x".repeat(5_000);
+        p.set_track_name(0, "ok");
+        p.track_names.push(long.clone());
+        p.patterns[0].name = long.clone();
+        p.channels[0].name = long.clone();
+        p.mixer[1].name = long;
+        p.sanitize();
+        assert_eq!(p.track_names[1].len(), MAX_NAME_LEN);
+        assert_eq!(p.patterns[0].name.len(), MAX_NAME_LEN);
+        assert_eq!(p.channels[0].name.len(), MAX_NAME_LEN);
+        assert_eq!(p.mixer[1].name.len(), MAX_NAME_LEN);
+        assert_eq!(p.track_names[0], "ok");
+    }
+
+    #[test]
+    fn the_song_runs_to_the_end_of_its_last_automation_clip() {
+        let mut p = two_channel_project();
+        p.automate(crate::AutoTarget::ChannelVolume(0));
+        p.automation[0].bar = 6;
+        assert_eq!(p.song_ticks(), 10 * TICKS_PER_BAR);
     }
 }

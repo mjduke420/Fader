@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod automation_clips;
 mod browser;
 mod config;
 mod input;

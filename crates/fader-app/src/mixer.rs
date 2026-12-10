@@ -4,7 +4,7 @@
 use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText, Slider};
-use fader_core::{TrackFx, MAX_MIXER_TRACKS};
+use fader_core::{AutoTarget, TrackFx, MAX_MIXER_TRACKS};
 
 const FADER_HEIGHT: f32 = 110.0;
 const STRIP_WIDTH: f32 = 46.0;
@@ -96,6 +96,7 @@ fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
         .map(|t| format!("Plays into {}", t.name))
         .unwrap_or_default();
     let selected = app.view.mixer_selected == track;
+    let mut automate = None;
     let Some(settings) = app.project.mixer.get_mut(track) else {
         return;
     };
@@ -114,19 +115,26 @@ fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
     ui.horizontal(|ui| {
         widgets::meter(ui, peak, vec2(8.0, FADER_HEIGHT));
         ui.spacing_mut().slider_width = FADER_HEIGHT;
-        ui.add(
-            Slider::new(&mut settings.volume, 0.0..=1.25)
-                .vertical()
-                .show_value(false),
-        )
-        .on_hover_text(format!("Volume: {:.2}", settings.volume));
+        let volume = ui
+            .add(
+                Slider::new(&mut settings.volume, 0.0..=1.25)
+                    .vertical()
+                    .show_value(false),
+            )
+            .on_hover_text(format!("Volume: {:.2}", settings.volume));
+        widgets::automate_menu(&volume, AutoTarget::MixerVolume(track), &mut automate);
     });
     ui.horizontal(|ui| {
-        widgets::knob(ui, &mut settings.pan, -1.0..=1.0, 0.0, "Pan");
+        let pan = widgets::knob(ui, &mut settings.pan, -1.0..=1.0, 0.0, "Pan");
+        widgets::automate_menu(&pan, AutoTarget::MixerPan(track), &mut automate);
         let mut on = !settings.mute;
-        widgets::led(ui, &mut on, "Mute");
+        let led = widgets::led(ui, &mut on, "Mute");
+        widgets::automate_menu(&led, AutoTarget::MixerOn(track), &mut automate);
         settings.mute = !on;
     });
+    if let Some(target) = automate {
+        app.automate(target);
+    }
 }
 
 fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {

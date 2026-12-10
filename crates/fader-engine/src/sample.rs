@@ -163,6 +163,43 @@ fn finite(sample: f32) -> f32 {
     }
 }
 
+/// Bit depth of exported FLAC files.
+const FLAC_BITS: usize = 24;
+/// Where a FLAC file's stream header holds its smallest and largest block
+/// sizes: straight after the "fLaC" marker and the first block header.
+const FLAC_MIN_BLOCK: usize = 8;
+const FLAC_MAX_BLOCK: std::ops::Range<usize> = 10..12;
+
+/// Writes interleaved stereo samples as a 24-bit FLAC file.
+pub fn write_flac(path: &Path, samples: &[f32], rate: u32) -> Result<(), String> {
+    use flacenc::component::BitRepr;
+    use flacenc::error::Verify;
+
+    let full_scale = ((1i32 << (FLAC_BITS - 1)) - 1) as f32;
+    let pcm: Vec<i32> = samples
+        .iter()
+        .map(|s| (finite(*s).clamp(-1.0, 1.0) * full_scale).round() as i32)
+        .collect();
+    let config = flacenc::config::Encoder::default()
+        .into_verified()
+        .map_err(|(_, e)| format!("could not set up the FLAC encoder: {e:?}"))?;
+    let source = flacenc::source::MemSource::from_samples(&pcm, 2, FLAC_BITS, rate as usize);
+    let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        .map_err(|e| format!("could not encode FLAC: {e:?}"))?;
+    let mut sink = flacenc::bitsink::ByteSink::new();
+    stream
+        .write(&mut sink)
+        .map_err(|e| format!("could not encode FLAC: {e:?}"))?;
+    let mut bytes = sink.as_slice().to_vec();
+    // The encoder counts the short final block in the header's smallest
+    // block size. FLAC excludes it, and decoders (Fader's own included) take
+    // unequal sizes to mean a variable-block file and reject the frames.
+    if bytes.len() > FLAC_MAX_BLOCK.end {
+        bytes.copy_within(FLAC_MAX_BLOCK, FLAC_MIN_BLOCK);
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
 /// Writes interleaved stereo samples as a 16-bit PCM WAV file.
 pub fn write_wav(path: &Path, samples: &[f32], rate: u32) -> Result<(), String> {
     let data_len =
@@ -293,5 +330,32 @@ mod tests {
         let result = Sample::load(&path);
         let _ = std::fs::remove_file(&path);
         assert!(result.unwrap_err().contains("could not load"));
+    }
+
+    #[test]
+    fn flac_round_trip_keeps_length_rate_and_shape() {
+        let path = std::env::temp_dir().join(format!("fader-flac-{}.flac", std::process::id()));
+        // A sine with some noise, long enough to span many FLAC blocks.
+        let mut seed = 1u32;
+        let samples: Vec<f32> = (0..200_000)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((i / 2) as f32 * 0.05).sin() * 0.5 + (seed >> 16) as f32 / 65_536.0 * 0.02
+            })
+            .collect();
+        write_flac(&path, &samples, 44_100).unwrap();
+        let loaded = Sample::load(&path);
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        std::fs::remove_file(&path).ok();
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.rate, 44_100);
+        assert_eq!(loaded.data.len(), samples.len());
+        for (a, b) in loaded.data.iter().zip(&samples) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        assert!(
+            size < samples.len() as u64 * 3,
+            "FLAC should be smaller than raw 24-bit"
+        );
     }
 }

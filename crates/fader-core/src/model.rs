@@ -19,6 +19,7 @@ pub const MAX_PATTERN_BARS: u32 = 8;
 pub const MAX_CHANNELS: usize = 256;
 pub const MAX_PATTERNS: usize = 999;
 pub const MAX_CLIPS: usize = 10_000;
+pub const MAX_NAME_LEN: usize = 64;
 pub const MAX_NOTES_PER_CHANNEL: usize = 10_000;
 pub const MIN_BPM: f32 = 40.0;
 pub const MAX_BPM: f32 = 300.0;
@@ -157,6 +158,10 @@ pub struct Channel {
     pub mute: bool,
     /// Index into `Project::mixer`; 0 is the master.
     pub mixer_track: usize,
+    /// A colour picked for the channel, as a place in the colour palette.
+    /// Without one the channel takes a colour from its position in the rack.
+    #[serde(default)]
+    pub colour: Option<usize>,
 }
 
 impl Channel {
@@ -171,6 +176,7 @@ impl Channel {
             pan: 0.0,
             mute: false,
             mixer_track: 0,
+            colour: None,
         }
     }
 
@@ -182,6 +188,7 @@ impl Channel {
             pan: 0.0,
             mute: false,
             mixer_track: 0,
+            colour: None,
         }
     }
 }
@@ -320,4 +327,10 @@ pub struct Project {
     pub patterns: Vec<Pattern>,
     pub clips: Vec<Clip>,
     pub mixer: Vec<MixTrack>,
+    /// Curves on the playlist that move knobs and switches as the song plays.
+    #[serde(default)]
+    pub automation: Vec<crate::automation::AutomationClip>,
+    /// Names given to playlist tracks; a missing or blank one is "Track N".
+    #[serde(default)]
+    pub track_names: Vec<String>,
 }

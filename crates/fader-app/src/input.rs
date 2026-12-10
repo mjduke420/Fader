@@ -128,6 +128,11 @@ pub fn handle_midi(app: &mut FaderApp) {
             MidiEvent::Seen { daw, message } => app.midi_seen(daw, message),
             MidiEvent::Message { daw, message } => midi_message(app, daw, message),
             MidiEvent::PadMode(mode) => app.set_pad_mode(mode),
+            MidiEvent::Pad { pad, pressed } => {
+                if let Some(held) = app.pad_held.get_mut(pad) {
+                    *held = pressed;
+                }
+            }
             MidiEvent::Step(pad) => {
                 let (pattern, channel) = (app.view.pattern, app.view.selected);
                 if channel < app.project.channels.len() {
@@ -178,6 +183,7 @@ fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
                 app.project.channels.len(),
                 app.view.selected,
             );
+            app.played.insert(channel, std::time::Instant::now());
             note_started(app, channel, pitch, key, vel);
         }
         0x80 | 0x90 => note_ended(app, key),
@@ -192,6 +198,16 @@ fn can_record(app: &FaderApp) -> bool {
 fn note_started(app: &mut FaderApp, channel: usize, pitch: u8, key: u8, vel: u8) {
     if can_record(app) {
         let start = app.shared.tick.load(Ordering::Relaxed);
+        // Drum hits go straight onto a step; held notes wait for the release.
+        let one_shot = matches!(
+            app.project.channels.get(channel).map(|c| &c.instrument),
+            Some(Instrument::Sampler(sampler)) if sampler.one_shot
+        );
+        if one_shot {
+            app.project
+                .record_hit(app.view.pattern, channel, pitch, vel, start);
+            return;
+        }
         app.held.insert(
             key,
             HeldNote {
@@ -285,7 +301,7 @@ fn press(app: &mut FaderApp, target: Target) {
     let last = app.project.channels.len().saturating_sub(1);
     match target {
         Target::TogglePlay => app.toggle_play(),
-        Target::ToggleRecord => app.view.recording = !app.view.recording,
+        Target::ToggleRecord => app.toggle_record(),
         Target::PrevChannel => app.view.selected = app.view.selected.saturating_sub(1),
         Target::NextChannel => app.view.selected = (app.view.selected + 1).min(last),
         Target::Tempo

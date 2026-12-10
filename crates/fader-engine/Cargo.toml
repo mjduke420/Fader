@@ -8,6 +8,7 @@ license.workspace = true
 fader-core.workspace = true
 rtrb.workspace = true
 symphonia = { version = "0.5", features = ["mp3"] }
+flacenc = "0.5"
 
 [lints]
 workspace = true

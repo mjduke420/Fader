@@ -34,6 +34,8 @@ pub struct Snapshot {
     samples: Vec<Option<Arc<Sample>>>,
     /// Inserts in mixing order: each before the track it plays into.
     order: Vec<usize>,
+    /// Where every automated control sits when no curve is moving it.
+    base: Vec<(fader_core::AutoTarget, f32)>,
 }
 
 impl Snapshot {
@@ -42,10 +44,24 @@ impl Snapshot {
         project.sanitize();
         samples.resize(project.channels.len(), None);
         let order = project.mixer_order();
+        let base = project
+            .automation
+            .iter()
+            .filter_map(|clip| Some((clip.target, project.auto_value(clip.target)?)))
+            .collect();
         Self {
             project,
             samples,
             order,
+            base,
+        }
+    }
+
+    /// Puts every automated control back where the user left it.
+    fn restore_base(&mut self) {
+        for index in 0..self.base.len() {
+            let (target, value) = self.base[index];
+            self.project.set_auto_value(target, value);
         }
     }
 
@@ -148,6 +164,8 @@ struct Preview {
 pub struct Engine {
     rate: f32,
     snap: Box<Snapshot>,
+    /// True while automation has moved controls away from the user's settings.
+    automated: bool,
     commands: Consumer<Command>,
     midi: Consumer<[u8; 3]>,
     garbage: Producer<Garbage>,
@@ -181,6 +199,7 @@ impl Engine {
         let mut engine = Engine {
             rate,
             snap: Box::new(Snapshot::new(Project::new(), Vec::new())),
+            automated: false,
             commands: command_rx,
             midi: midi_rx,
             garbage: garbage_tx,
@@ -371,7 +390,19 @@ impl Engine {
 
     fn process_block(&mut self, out: &mut [f32]) {
         let frames = out.len() / 2;
+        let automating = self.playing && self.song_mode;
+        if automating || self.automated {
+            // Automation only moves this thread's own copy of the project.
+            // Starting from the user's settings each block keeps a control at
+            // rest before its curve begins, on every pass of the song, and
+            // puts it back when the song stops.
+            self.snap.restore_base();
+            self.automated = automating;
+        }
         if self.playing {
+            if automating {
+                self.snap.project.apply_automation(self.pos);
+            }
             self.sequence(frames);
         }
         for bus in &mut self.bus {
@@ -961,5 +992,82 @@ mod tests {
         let plain = crossings(None);
         let bent = crossings(Some([0xE0, 0x7F, 0x7F]));
         assert!(bent > plain, "bent {bent} crossings, plain {plain}");
+    }
+
+    #[test]
+    fn automation_moves_a_control_as_the_song_plays() {
+        use fader_core::{AutoPoint, AutoTarget, AutomationClip};
+        let mut project = drum_project(&[0, 8]);
+        project.clips.push(Clip {
+            pattern: 0,
+            track: 0,
+            bar: 0,
+        });
+        let silence = |tick| AutoPoint { tick, value: 0.0 };
+        project.automation.push(AutomationClip {
+            target: AutoTarget::ChannelVolume(0),
+            track: 1,
+            bar: 0,
+            bars: 1,
+            points: vec![
+                AutoPoint {
+                    tick: 0,
+                    value: 0.8,
+                },
+                silence(4 * TICKS_PER_STEP),
+            ],
+        });
+        let snapshot =
+            |project: &Project| Snapshot::new(project.clone(), vec![Some(click_sample())]);
+        let song = render_offline(snapshot(&project), RATE, true, 0, 0.0);
+        let half = song.len() / 2;
+        assert!(
+            peak(&song[..half]) > 0.1,
+            "the first hit plays at full volume"
+        );
+        assert_eq!(peak(&song[half..]), 0.0, "the second is faded out");
+        let pattern = render_offline(snapshot(&project), RATE, false, 0, 0.0);
+        assert!(
+            peak(&pattern[half..]) > 0.1,
+            "pattern mode ignores the song's curves"
+        );
+    }
+
+    #[test]
+    fn automated_controls_go_back_to_their_setting_when_the_song_stops() {
+        use fader_core::{AutoPoint, AutoTarget, AutomationClip};
+        let mut project = drum_project(&[0]);
+        project.clips.push(Clip {
+            pattern: 0,
+            track: 0,
+            bar: 0,
+        });
+        project.automation.push(AutomationClip {
+            target: AutoTarget::ChannelVolume(0),
+            track: 1,
+            bar: 0,
+            bars: 1,
+            points: vec![AutoPoint {
+                tick: 0,
+                value: 0.0,
+            }],
+        });
+        let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
+        let mut send = |command| handle.commands.push(command).ok().unwrap();
+        send(Command::SetSongMode(true));
+        send(Command::Play);
+        let mut out = vec![0.0; 4_800];
+        engine.process(&mut out);
+        assert_eq!(peak(&out), 0.0, "the curve holds the channel silent");
+        send(Command::Stop);
+        send(Command::SetSongMode(false));
+        send(Command::Seek(0));
+        send(Command::Play);
+        let mut out = vec![0.0; 4_800];
+        engine.process(&mut out);
+        assert!(
+            peak(&out) > 0.1,
+            "the pattern plays at the channel's own volume"
+        );
     }
 }

@@ -82,6 +82,103 @@ impl PadState {
     }
 }
 
+/// A colour a channel can have: its number in the palette Novation's pad
+/// lights use, and how it looks on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadColour {
+    pub led: u8,
+    pub rgb: [u8; 3],
+}
+
+/// The colours rack channels take in turn.
+/// How many colours a channel can pick from.
+pub const CHANNEL_COLOUR_COUNT: usize = 8;
+const CHANNEL_COLOURS: [PadColour; CHANNEL_COLOUR_COUNT] = [
+    PadColour {
+        led: 5,
+        rgb: [240, 70, 70],
+    },
+    PadColour {
+        led: 9,
+        rgb: [250, 150, 50],
+    },
+    PadColour {
+        led: 13,
+        rgb: [240, 215, 60],
+    },
+    PadColour {
+        led: 21,
+        rgb: [80, 215, 90],
+    },
+    PadColour {
+        led: 33,
+        rgb: [70, 215, 205],
+    },
+    PadColour {
+        led: 45,
+        rgb: [85, 125, 250],
+    },
+    PadColour {
+        led: 49,
+        rgb: [160, 105, 250],
+    },
+    PadColour {
+        led: 57,
+        rgb: [250, 105, 180],
+    },
+];
+const LED_OFF: u8 = 0;
+const LED_DIM_WHITE: u8 = 1;
+const LED_WHITE: u8 = 3;
+/// Instrument mode lights every pad blue.
+const LED_INSTRUMENT: u8 = 45;
+/// In the pad palette each colour's dim shade is two places after it.
+const DIM_OFFSET: u8 = 2;
+
+/// The colour at a place in the palette; places past the end wrap round.
+pub fn channel_colour(place: usize) -> PadColour {
+    CHANNEL_COLOURS[place % CHANNEL_COLOURS.len()]
+}
+
+/// What the pad lights depend on.
+pub struct PadView {
+    pub mode: PadMode,
+    /// The palette place of the rack channel each pad plays, if there is one.
+    pub colours: [Option<usize>; PAD_COUNT],
+    /// The palette place of the selected channel.
+    pub selected_colour: usize,
+    /// Which of the selected channel's first sixteen steps are on.
+    pub steps: [bool; PAD_COUNT],
+    /// The step under the playhead, while the pattern plays.
+    pub playhead: Option<usize>,
+    pub held: [bool; PAD_COUNT],
+}
+
+/// The palette colour each pad should show. A held pad is white. Otherwise
+/// rack mode shows each channel's colour, instrument mode is blue, and
+/// sequencer mode shows the selected channel's steps in its colour.
+pub fn pad_lights(view: &PadView) -> [u8; PAD_COUNT] {
+    std::array::from_fn(|pad| {
+        if view.held[pad] {
+            return LED_WHITE;
+        }
+        match view.mode {
+            PadMode::Rack => {
+                view.colours[pad].map_or(LED_OFF, |place| channel_colour(place).led + DIM_OFFSET)
+            }
+            PadMode::Instrument => LED_INSTRUMENT + DIM_OFFSET,
+            PadMode::Sequencer if view.playhead == Some(pad) => LED_WHITE,
+            PadMode::Sequencer if view.steps[pad] => channel_colour(view.selected_colour).led,
+            PadMode::Sequencer => LED_DIM_WHITE,
+        }
+    })
+}
+
+/// The message that sets one pad's light, for the controller's DAW port.
+pub fn light_message(pad: usize, colour: u8) -> [u8; 3] {
+    [0x90, DAW_LAYOUT[pad % PAD_COUNT], colour & 0x7F]
+}
+
 /// Whether a message is the Shift button, and if so whether it is held.
 pub fn shift_message(message: [u8; 3]) -> Option<bool> {
     (message[0] == SHIFT_STATUS && message[1] == SHIFT_CC).then_some(message[2] > 0)
@@ -225,5 +322,61 @@ mod tests {
         state.set_shift(true);
         assert_eq!(state.mode(), PadMode::Sequencer);
         assert!(state.shift());
+    }
+
+    fn view(mode: PadMode) -> PadView {
+        PadView {
+            mode,
+            colours: std::array::from_fn(|pad| (pad < 3).then_some(pad)),
+            selected_colour: 1,
+            steps: [false; PAD_COUNT],
+            playhead: None,
+            held: [false; PAD_COUNT],
+        }
+    }
+
+    #[test]
+    fn rack_mode_lights_one_pad_per_channel_in_its_colour() {
+        let lights = pad_lights(&view(PadMode::Rack));
+        assert_eq!(lights[0], channel_colour(0).led + DIM_OFFSET);
+        assert_eq!(lights[2], channel_colour(2).led + DIM_OFFSET);
+        assert_eq!(lights[3], LED_OFF);
+        assert_ne!(lights[0], lights[1]);
+    }
+
+    #[test]
+    fn a_held_pad_is_white_in_every_mode() {
+        for mode in PadMode::ALL {
+            let mut view = view(mode);
+            view.held[9] = true;
+            assert_eq!(pad_lights(&view)[9], LED_WHITE);
+        }
+    }
+
+    #[test]
+    fn each_mode_lights_the_pads_differently() {
+        let rack = pad_lights(&view(PadMode::Rack));
+        let instrument = pad_lights(&view(PadMode::Instrument));
+        let sequencer = pad_lights(&view(PadMode::Sequencer));
+        assert!(instrument.iter().all(|&l| l == LED_INSTRUMENT + DIM_OFFSET));
+        assert_ne!(rack, instrument);
+        assert_ne!(instrument, sequencer);
+    }
+
+    #[test]
+    fn sequencer_mode_shows_steps_in_the_channel_colour_and_the_playhead() {
+        let mut view = view(PadMode::Sequencer);
+        view.steps[4] = true;
+        view.playhead = Some(6);
+        let lights = pad_lights(&view);
+        assert_eq!(lights[4], channel_colour(1).led);
+        assert_eq!(lights[6], LED_WHITE);
+        assert_eq!(lights[0], LED_DIM_WHITE);
+    }
+
+    #[test]
+    fn light_messages_address_pads_by_their_daw_port_note() {
+        assert_eq!(light_message(0, 5), [0x90, 96, 5]);
+        assert_eq!(light_message(15, 21), [0x90, 119, 21]);
     }
 }

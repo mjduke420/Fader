@@ -6,7 +6,10 @@ mod mapping;
 mod pads;
 
 pub use mapping::{controller_default, realtime, Binding, MidiMap, Realtime, Source, Target};
-pub use pads::{pad_action, pad_hit, shift_message, PadAction, PadMode, PadState, PAD_COUNT};
+pub use pads::{
+    channel_colour, light_message, pad_action, pad_hit, pad_lights, shift_message, PadAction,
+    PadColour, PadMode, PadState, PadView, CHANNEL_COLOUR_COUNT, PAD_COUNT,
+};
 
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
@@ -60,6 +63,15 @@ impl DawLink {
             connection,
             port: name,
         }))
+    }
+}
+
+impl DawLink {
+    /// Sends a message to the controller, such as one that sets a pad light.
+    pub fn send(&mut self, message: [u8; 3]) -> Result<(), String> {
+        self.connection
+            .send(&message)
+            .map_err(|e| format!("{}: {e}", self.port))
     }
 }
 

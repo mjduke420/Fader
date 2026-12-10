@@ -84,7 +84,7 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
             ("Open…", FaderApp::open),
             ("Save", FaderApp::save),
             ("Save as…", FaderApp::save_as),
-            ("Export WAV…", FaderApp::export_wav),
+            ("Export WAV or FLAC…", FaderApp::export_audio),
             ("Add sample folder…", FaderApp::add_library_folder),
         ];
         for (label, run) in items {
@@ -148,10 +148,10 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
         Button::new(RichText::new("Rec").color(colour).strong()).selected(app.view.recording);
     if ui
         .add(record)
-        .on_hover_text("Record played notes into the pattern while it plays")
+        .on_hover_text("Record: plays the pattern and puts pads and keys on the nearest step")
         .clicked()
     {
-        app.view.recording = !app.view.recording;
+        app.toggle_record();
     }
     ui.add(
         egui::DragValue::new(&mut app.project.bpm)

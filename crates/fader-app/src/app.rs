@@ -13,10 +13,11 @@ use fader_core::{
     Channel, Clip, Instrument, Note, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
 };
 use fader_engine::{
-    render_offline, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
+    render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
-    pad_action, pad_hit, shift_message, DawLink, MidiHub, PadAction, PadMode, PadState, Target,
+    light_message, pad_action, pad_hit, pad_lights, shift_message, DawLink, MidiHub, PadAction,
+    PadMode, PadState, PadView, Target, PAD_COUNT,
 };
 use rtrb::{Consumer, Producer};
 use std::collections::{HashMap, VecDeque};
@@ -25,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UNDO_LIMIT: usize = 100;
 const PROJECT_EXTENSION: &str = "fader";
@@ -39,6 +40,8 @@ const EXPORT_MAX_SECONDS: f64 = 30.0 * 60.0;
 const SCREENSHOT_AFTER_FRAMES: u32 = 30;
 /// Recent MIDI messages kept for the MIDI window.
 const MONITOR_LINES: usize = 10;
+/// How long a rack channel stays lit after it is played.
+pub const FLASH_TIME: Duration = Duration::from_millis(180);
 
 /// What the MIDI thread tells the interface.
 pub enum MidiEvent {
@@ -53,6 +56,11 @@ pub enum MidiEvent {
         message: [u8; 3],
     },
     PadMode(PadMode),
+    /// A pad went down or came up.
+    Pad {
+        pad: usize,
+        pressed: bool,
+    },
     /// A pad asked to toggle a step of the selected channel.
     Step(usize),
 }
@@ -106,6 +114,12 @@ pub struct FaderApp {
     pub daw_link: Option<DawLink>,
     /// The latest MIDI messages, newest last.
     pub monitor: VecDeque<String>,
+    /// Which pads are held down, for their lights.
+    pub pad_held: [bool; PAD_COUNT],
+    /// When each rack channel was last played by hand.
+    pub played: HashMap<usize, Instant>,
+    /// The pad lights as last sent to the controller.
+    lights_sent: Option<[u8; PAD_COUNT]>,
     midi_log: Option<std::fs::File>,
     midi_tx: Sender<MidiEvent>,
     /// The engine's sample rate, and how many mixer tracks it has effect
@@ -124,6 +138,8 @@ pub struct FaderApp {
     redo: Vec<Project>,
     screenshot: Option<Screenshot>,
 }
+
+mod midi;
 
 impl FaderApp {
     pub fn new(
@@ -186,6 +202,9 @@ impl FaderApp {
             pads: Arc::new(PadState::default()),
             daw_link: None,
             monitor: VecDeque::new(),
+            pad_held: [false; PAD_COUNT],
+            played: HashMap::new(),
+            lights_sent: None,
             midi_log,
             midi_tx,
             fx_rate: handle.rate,
@@ -208,95 +227,29 @@ impl FaderApp {
         app
     }
 
-    /// Opens every MIDI input. Notes go straight to the engine from the MIDI
-    /// thread for low latency, and to the UI for recording and MIDI learn.
-    pub fn connect_midi(&mut self) {
-        let ring = self.midi_ring.clone();
-        let to_ui = self.midi_tx.clone();
-        let pads = self.pads.clone();
-        self.midi = MidiHub::empty();
-        self.daw_link = None;
-        self.midi = MidiHub::connect_all(move |daw, message| {
-            let play = |message: [u8; 3]| {
-                if let Ok(mut ring) = ring.lock() {
-                    let _ = ring.push(message);
-                }
-            };
-            let _ = to_ui.send(MidiEvent::Seen { daw, message });
-            if let Some(held) = shift_message(message) {
-                pads.set_shift(held);
-            } else if let Some((pad, velocity)) = pad_hit(daw, message) {
-                match pad_action(pads.mode(), pads.shift(), pad, velocity) {
-                    PadAction::Play(message) => {
-                        play(message);
-                        let _ = to_ui.send(MidiEvent::Message {
-                            daw: false,
-                            message,
-                        });
-                    }
-                    PadAction::SwitchMode(mode) => {
-                        pads.set_mode(mode);
-                        let _ = to_ui.send(MidiEvent::PadMode(mode));
-                    }
-                    PadAction::Step(pad) => {
-                        let _ = to_ui.send(MidiEvent::Step(pad));
-                    }
-                    PadAction::Nothing => {}
-                }
-            } else {
-                // The DAW port carries buttons, never notes to play.
-                if !daw {
-                    play(message);
-                }
-                let _ = to_ui.send(MidiEvent::Message { daw, message });
+    /// Puts a curve for a knob or switch on the playlist.
+    pub fn automate(&mut self, target: fader_core::AutoTarget) {
+        self.view.status = match self.project.automate(target) {
+            Some(_) => format!(
+                "\"{}\" is on the playlist. Shape its curve there; it plays in song mode.",
+                self.project.auto_label(target)
+            ),
+            None => "Could not add automation: the playlist has too many curves.".to_string(),
+        };
+    }
+
+    /// Turns recording on or off. Turning it on starts the pattern playing,
+    /// so pads and keys land on the nearest step, in time.
+    pub fn toggle_record(&mut self) {
+        self.view.recording = !self.view.recording;
+        if self.view.recording {
+            self.view.song_mode = false;
+            if !self.is_playing() {
+                self.toggle_play();
             }
-        });
-        if let Some(error) = self.midi.errors.first() {
-            self.view.status = error.clone();
+            self.view.status =
+                "Recording: pads and keys land on the nearest step of this pattern.".to_string();
         }
-        if self.config.flkey_daw_mode {
-            match DawLink::open() {
-                Ok(link) => self.daw_link = link,
-                Err(e) => self.view.status = format!("FLkey DAW mode failed: {e}"),
-            }
-        }
-        let ports = format!("ports: {}", self.midi.ports.join(" | "));
-        self.log_midi(&ports);
-    }
-
-    /// Adds a line to the MIDI monitor and, when asked for, the log file.
-    fn log_midi(&mut self, line: &str) {
-        if let Some(file) = &mut self.midi_log {
-            let _ = writeln!(file, "{line}");
-        }
-        self.monitor.push_back(line.to_string());
-        while self.monitor.len() > MONITOR_LINES {
-            self.monitor.pop_front();
-        }
-    }
-
-    pub fn midi_seen(&mut self, daw: bool, message: [u8; 3]) {
-        let port = if daw { "DAW " } else { "MIDI" };
-        let [status, first, second] = message;
-        self.log_midi(&format!(
-            "{port}  {status:02X} {first:02X} {second:02X}   ch {:<2} {first:>3} {second:>3}",
-            (status & 0x0F) + 1
-        ));
-    }
-
-    /// Switches what the pads do, and brings up the window they then work on.
-    pub fn set_pad_mode(&mut self, mode: PadMode) {
-        self.pads.set_mode(mode);
-        match mode {
-            PadMode::Rack | PadMode::Sequencer => self.view.show_rack = true,
-            PadMode::Instrument => self.view.show_channel = true,
-        }
-        self.view.status = match mode {
-            PadMode::Rack => "Pads: channel rack. Each pad plays a channel.",
-            PadMode::Instrument => "Pads: instrument. The pads play the selected channel.",
-            PadMode::Sequencer => "Pads: sequencer. The pads switch the selected channel's steps.",
-        }
-        .to_string();
     }
 
     pub fn send(&mut self, command: Command) {
@@ -373,6 +326,20 @@ impl FaderApp {
         self.view.selected = self
             .project
             .add_channel(Channel::sampler(name, Some(path.to_path_buf())));
+    }
+
+    /// Asks for a sample file, starting in the sample library, and adds it
+    /// as a new channel.
+    pub fn add_channel_from_file(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Add a sample")
+            .add_filter("Audio", &library::AUDIO_EXTENSIONS);
+        if let Some(dir) = self.config.library_dirs.first() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.add_sampler_channel(&path);
+        }
     }
 
     /// Loads a sample into the selected channel if it is a sampler.
@@ -474,10 +441,12 @@ impl FaderApp {
         };
     }
 
-    /// Renders the current pattern, or the whole song in song mode, to a WAV file.
-    pub fn export_wav(&mut self) {
+    /// Renders the current pattern, or the whole song in song mode, to a WAV
+    /// or FLAC file; the file name's extension picks the format.
+    pub fn export_audio(&mut self) {
         let dialog = rfd::FileDialog::new()
             .add_filter("WAV audio", &["wav"])
+            .add_filter("FLAC audio", &["flac"])
             .set_file_name("song.wav");
         let Some(mut path) = dialog.save_file() else {
             return;
@@ -503,7 +472,15 @@ impl FaderApp {
             self.view.pattern,
             EXPORT_TAIL_SECONDS,
         );
-        self.view.status = match write_wav(&path, &audio, EXPORT_RATE) {
+        let flac = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
+        let written = if flac {
+            write_flac(&path, &audio, EXPORT_RATE)
+        } else {
+            write_wav(&path, &audio, EXPORT_RATE)
+        };
+        self.view.status = match written {
             Ok(()) => format!("Exported {}", path.display()),
             Err(e) => e,
         };
@@ -655,6 +632,7 @@ impl eframe::App for FaderApp {
         panels::midi_settings(self, ctx);
         self.clamp_selection();
         self.sync_engine();
+        self.update_pad_lights();
         self.track_undo(ctx);
         self.take_screenshot(ctx);
         // Keep meters, the playhead and MIDI controls live.

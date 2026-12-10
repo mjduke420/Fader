@@ -6,14 +6,15 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 
 ## What it does
 
-- **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern.
+- **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern. Each channel has a colour (click it to change), drag samples in from the browser, and **+** adds a channel.
 - **Piano roll** per channel: click to add, drag to move, drag the right edge to resize, right-click to delete.
-- **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist.
+- **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist. Clips take the colour of the channel they play. Right-click a clip to rename its pattern, split it into one clip per channel, or delete it; right-click a track to name it.
+- **Automation**: right-click a knob, fader or mute light and choose **Automate** to put its curve on the playlist. Click to add points, drag them, drag the title to move the clip and its right end to stretch it. Curves play in SONG mode and in exports.
 - **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
 - **Instruments**: a sampler (WAV, FLAC, OGG, MP3) and a three-oscillator synth.
 - **Browser** over your sample folders with search; click to preview, double-click to add as a channel.
-- **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording of played notes into the pattern.
-- Save / open `.fader` projects (JSON), undo / redo, export to WAV.
+- **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
+- Save / open `.fader` projects (JSON), undo / redo, export to WAV or FLAC.
 
 ## Keys
 
@@ -73,13 +74,19 @@ window to leave the keyboard alone). Novation has not published the FLkey's
 messages, so Fader uses the ones from their published Launchkey guides, which
 the FLkey answers to. The MIDI window shows the last messages received, and
 `fader --midi-log file.txt` writes them all to a file, to check what a control
-sends. Pad lights are not driven.
+sends.
+
+**Pad lights.** The pads light to match the mode: in channel rack mode each
+pad shows its channel's colour, in instrument mode they are blue, and in
+sequencer mode the selected channel's steps show in its colour with the
+playhead in white. A pad turns white while held. The light messages are also
+taken from the Launchkey guides.
 
 ## Not built yet
 
 - Hosting VST3 / CLAP / LV2 plugins.
 - SoundFont (`.sf2`) and WavPack (`.wv`) support.
-- Audio recording, automation clips, note velocity editing, time-stretching.
+- Audio recording, automation of effects, note velocity editing, time-stretching.
 
 ## Layout
 

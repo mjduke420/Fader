@@ -112,15 +112,28 @@ fn folder(
         });
 }
 
-/// A sample: click to hear it, double-click to add it as a channel.
+/// A sample: click to hear it, double-click to add it as a channel, or drag
+/// it onto the channel rack.
 fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
     let response = ui
         .add(
             egui::Label::new(name)
                 .truncate()
-                .sense(egui::Sense::click()),
+                .sense(egui::Sense::click_and_drag()),
         )
-        .on_hover_text("Click to preview · double-click to add as a channel");
+        .on_hover_text("Click to preview · double-click or drag to the channel rack to add");
+    if response.drag_started() {
+        egui::DragAndDrop::set_payload(ui.ctx(), path.to_path_buf());
+    }
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        egui::show_tooltip_at_pointer(
+            ui.ctx(),
+            ui.layer_id(),
+            egui::Id::new("dragged_sample"),
+            |ui| ui.label(name),
+        );
+    }
     if response.double_clicked() {
         actions.push(Action::AddChannel(path.to_path_buf()));
     } else if response.clicked() {

@@ -5,7 +5,7 @@ use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, RichText, Slider};
 use fader_core::library::AUDIO_EXTENSIONS;
-use fader_core::{Instrument, SamplerParams, SynthParams, Wave};
+use fader_core::{AutoTarget, Instrument, SamplerParams, SynthParams, Wave};
 use fader_midi::Target;
 
 pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
@@ -16,6 +16,8 @@ pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
         .resizable(false)
         .show(ctx, |ui| {
             let mut browse = false;
+            let mut automate = None;
+            let selected = app.view.selected;
             let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
                 ui.label("No channel selected.");
                 return;
@@ -27,7 +29,10 @@ pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
             ui.separator();
             match &mut channel.instrument {
                 Instrument::Sampler(params) => browse = sampler(ui, params),
-                Instrument::Synth(params) => synth(ui, params),
+                Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
+            }
+            if let Some(target) = automate {
+                app.automate(target);
             }
             if browse {
                 let dialog = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS);
@@ -70,7 +75,12 @@ fn sampler(ui: &mut egui::Ui, params: &mut SamplerParams) -> bool {
     browse
 }
 
-fn synth(ui: &mut egui::Ui, params: &mut SynthParams) {
+fn synth(
+    ui: &mut egui::Ui,
+    params: &mut SynthParams,
+    channel: usize,
+    automate: &mut Option<AutoTarget>,
+) {
     for (index, osc) in params.osc.iter_mut().enumerate() {
         ui.horizontal(|ui| {
             ui.label(format!("Osc {}", index + 1));
@@ -118,13 +128,15 @@ fn synth(ui: &mut egui::Ui, params: &mut SynthParams) {
             .text("Release"),
     );
     ui.separator();
-    ui.add(
+    let cutoff = ui.add(
         Slider::new(&mut params.cutoff, 40.0..=18_000.0)
             .logarithmic(true)
             .suffix(" Hz")
             .text("Cutoff"),
     );
-    ui.add(Slider::new(&mut params.resonance, 0.0..=1.0).text("Resonance"));
+    widgets::automate_menu(&cutoff, AutoTarget::SynthCutoff(channel), automate);
+    let resonance = ui.add(Slider::new(&mut params.resonance, 0.0..=1.0).text("Resonance"));
+    widgets::automate_menu(&resonance, AutoTarget::SynthResonance(channel), automate);
 }
 
 fn learn_targets() -> Vec<Target> {
