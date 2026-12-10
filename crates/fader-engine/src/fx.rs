@@ -1,7 +1,8 @@
-//! Per-mixer-track effects: low-pass filter, tempo-synced delay and reverb.
+//! Per-mixer-track effects: parametric EQ, low-pass filter, tempo-synced
+//! delay and reverb.
 //! All buffers are allocated up front so processing never allocates.
 
-use fader_core::TrackFx;
+use fader_core::{EqBand, EqFx, EqShape, TrackFx, EQ_BANDS};
 use std::f32::consts::PI;
 
 const MAX_DELAY_SECONDS: usize = 2;
@@ -107,7 +108,66 @@ impl Reverb {
     }
 }
 
+/// A band this close to 0 dB is skipped.
+const EQ_FLAT: f32 = 0.01;
+
+/// Filter coefficients (b0, b1, b2, a1, a2) for one EQ band, from Robert
+/// Bristow-Johnson's audio EQ cookbook.
+fn band_coeffs(band: &EqBand, rate: f32) -> [f32; 5] {
+    let a = 10f32.powf(band.gain / 40.0);
+    let w = 2.0 * PI * band.freq.clamp(20.0, rate * 0.45) / rate;
+    let (sin, cos) = w.sin_cos();
+    let alpha = sin / (2.0 * band.q.max(0.1));
+    let shelf = 2.0 * a.sqrt() * alpha;
+    let (b0, b1, b2, a0, a1, a2) = match band.shape {
+        EqShape::Peak => (
+            1.0 + alpha * a,
+            -2.0 * cos,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos,
+            1.0 - alpha / a,
+        ),
+        EqShape::LowShelf => (
+            a * ((a + 1.0) - (a - 1.0) * cos + shelf),
+            2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+            a * ((a + 1.0) - (a - 1.0) * cos - shelf),
+            (a + 1.0) + (a - 1.0) * cos + shelf,
+            -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+            (a + 1.0) + (a - 1.0) * cos - shelf,
+        ),
+        EqShape::HighShelf => (
+            a * ((a + 1.0) + (a - 1.0) * cos + shelf),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+            a * ((a + 1.0) + (a - 1.0) * cos - shelf),
+            (a + 1.0) - (a - 1.0) * cos + shelf,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos),
+            (a + 1.0) - (a - 1.0) * cos - shelf,
+        ),
+    };
+    [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
+}
+
+/// How much the whole EQ boosts or cuts a frequency, in dB; for drawing its curve.
+pub fn eq_response_db(eq: &EqFx, rate: f32, freq: f32) -> f32 {
+    let w = 2.0 * PI * freq / rate;
+    let (s1, c1) = w.sin_cos();
+    let (s2, c2) = (2.0 * w).sin_cos();
+    eq.bands
+        .iter()
+        .filter(|band| band.gain.abs() >= EQ_FLAT)
+        .map(|band| {
+            let [b0, b1, b2, a1, a2] = band_coeffs(band, rate);
+            let top = (b0 + b1 * c1 + b2 * c2).powi(2) + (b1 * s1 + b2 * s2).powi(2);
+            let bottom = (1.0 + a1 * c1 + a2 * c2).powi(2) + (a1 * s1 + a2 * s2).powi(2);
+            10.0 * (top / bottom.max(1e-20)).max(1e-20).log10()
+        })
+        .sum()
+}
+
 pub struct FxState {
+    /// Filter memory of each EQ band, for the left and right side.
+    eq: [[[f32; 2]; 2]; EQ_BANDS],
     filter_ic1: [f32; 2],
     filter_ic2: [f32; 2],
     delay: Vec<f32>,
@@ -119,6 +179,7 @@ impl FxState {
     pub fn new(rate: f32) -> Self {
         let delay_frames = rate as usize * MAX_DELAY_SECONDS;
         Self {
+            eq: [[[0.0; 2]; 2]; EQ_BANDS],
             filter_ic1: [0.0; 2],
             filter_ic2: [0.0; 2],
             delay: vec![0.0; delay_frames.max(2) * 2],
@@ -129,6 +190,12 @@ impl FxState {
 
     /// Runs the enabled effects over an interleaved stereo buffer, in place.
     pub fn process(&mut self, fx: &TrackFx, bpm: f32, rate: f32, buf: &mut [f32]) {
+        if fx.eq.on {
+            self.equalise(&fx.eq, rate, buf);
+        } else {
+            // Start clean next time, not from sound of long ago.
+            self.eq = [[[0.0; 2]; 2]; EQ_BANDS];
+        }
         if fx.filter.on {
             self.filter(fx.filter.cutoff, fx.filter.resonance, rate, buf);
         }
@@ -139,6 +206,26 @@ impl FxState {
         if fx.reverb.on {
             self.reverb
                 .process(fx.reverb.size, fx.reverb.damp, fx.reverb.mix, buf);
+        }
+    }
+
+    fn equalise(&mut self, eq: &EqFx, rate: f32, buf: &mut [f32]) {
+        for (band, memory) in eq.bands.iter().zip(&mut self.eq) {
+            if band.gain.abs() < EQ_FLAT {
+                *memory = [[0.0; 2]; 2];
+                continue;
+            }
+            let [b0, b1, b2, a1, a2] = band_coeffs(band, rate);
+            for frame in buf.chunks_exact_mut(2) {
+                for side in 0..2 {
+                    let x = frame[side];
+                    let z = &mut memory[side];
+                    let y = b0 * x + z[0];
+                    z[0] = b1 * x - a1 * y + z[1];
+                    z[1] = b2 * x - a2 * y + ANTI_DENORMAL;
+                    frame[side] = y;
+                }
+            }
         }
     }
 
@@ -242,5 +329,64 @@ mod tests {
         let tail = buf[20_000..].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(tail > 1e-4, "no tail");
         assert!(buf.iter().all(|s| s.is_finite() && s.abs() < 4.0));
+    }
+
+    fn eq_with(shape: EqShape, freq: f32, gain: f32) -> EqFx {
+        let mut eq = EqFx {
+            on: true,
+            ..EqFx::default()
+        };
+        eq.bands[2] = EqBand {
+            shape,
+            freq,
+            gain,
+            q: 1.0,
+        };
+        eq
+    }
+
+    #[test]
+    fn a_flat_eq_changes_nothing() {
+        let eq = EqFx::default();
+        assert_eq!(eq_response_db(&eq, RATE, 1_000.0), 0.0);
+        let mut buf = impulse(64);
+        FxState::new(RATE).equalise(&eq, RATE, &mut buf);
+        assert_eq!(buf, impulse(64));
+    }
+
+    #[test]
+    fn a_peak_boosts_its_frequency_and_leaves_far_ones_alone() {
+        let eq = eq_with(EqShape::Peak, 1_000.0, 12.0);
+        assert!((eq_response_db(&eq, RATE, 1_000.0) - 12.0).abs() < 0.1);
+        assert!(eq_response_db(&eq, RATE, 50.0).abs() < 0.5);
+        assert!(eq_response_db(&eq, RATE, 15_000.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn shelves_lift_their_side_only() {
+        let low = eq_with(EqShape::LowShelf, 200.0, 9.0);
+        assert!((eq_response_db(&low, RATE, 30.0) - 9.0).abs() < 0.5);
+        assert!(eq_response_db(&low, RATE, 5_000.0).abs() < 0.3);
+        let high = eq_with(EqShape::HighShelf, 4_000.0, -9.0);
+        assert!((eq_response_db(&high, RATE, 18_000.0) + 9.0).abs() < 0.5);
+        assert!(eq_response_db(&high, RATE, 100.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn the_processed_sound_matches_the_drawn_curve() {
+        let eq = eq_with(EqShape::Peak, 1_000.0, 12.0);
+        let mut buf: Vec<f32> = (0..9_600)
+            .flat_map(|i| {
+                let v = (2.0 * PI * 1_000.0 * i as f32 / RATE).sin() * 0.1;
+                [v, v]
+            })
+            .collect();
+        FxState::new(RATE).equalise(&eq, RATE, &mut buf);
+        let peak = buf[9_600..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(
+            (peak / 0.1 - 10f32.powf(12.0 / 20.0)).abs() < 0.1,
+            "gain {}",
+            peak / 0.1
+        );
     }
 }

@@ -114,7 +114,10 @@ fn command_shortcut(app: &mut FaderApp, key: Key, shift: bool) {
 fn plain_shortcut(app: &mut FaderApp, key: Key) {
     match key {
         Key::Space => app.toggle_play(),
-        Key::L => app.view.song_mode = !app.view.song_mode,
+        Key::L => {
+            app.view.song_mode = !app.view.song_mode;
+            app.view.live = false;
+        }
         Key::F6 => app.view.show_rack = !app.view.show_rack,
         Key::F7 => app.view.show_piano = !app.view.show_piano,
         Key::F9 => app.view.show_mixer = !app.view.show_mixer,
@@ -127,7 +130,10 @@ pub fn handle_midi(app: &mut FaderApp) {
         match event {
             MidiEvent::Seen { daw, message } => app.midi_seen(daw, message),
             MidiEvent::Message { daw, message } => midi_message(app, daw, message),
-            MidiEvent::PadMode(mode) => app.set_pad_mode(mode),
+            MidiEvent::PadMode {
+                mode,
+                on_controller,
+            } => app.set_pad_mode(mode, on_controller),
             MidiEvent::Pad { pad, pressed } => {
                 if let Some(held) = app.pad_held.get_mut(pad) {
                     *held = pressed;
@@ -192,7 +198,7 @@ fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
 }
 
 fn can_record(app: &FaderApp) -> bool {
-    app.view.recording && !app.view.song_mode && app.is_playing()
+    app.view.recording && app.view.pattern_mode() && app.is_playing()
 }
 
 fn note_started(app: &mut FaderApp, channel: usize, pitch: u8, key: u8, vel: u8) {
@@ -236,6 +242,8 @@ fn note_ended(app: &mut FaderApp, key: u8) {
             len,
             pitch: held.pitch,
             vel: held.vel.clamp(1, 127),
+            pan: 0.0,
+            slide: false,
         });
     }
 }

@@ -1,27 +1,71 @@
 //! The piano roll: notes of the selected channel in the current pattern.
-//! Click to add a note, drag to move it, drag its right edge to resize,
-//! right-click to delete.
+//! Click to add a note, drag to move it, drag its right edge to make it
+//! longer or shorter, right-click to delete, Shift-click to make it a slide
+//! note. The bar along the top zooms, sets how finely notes snap, and picks
+//! what the lane underneath edits (each note's volume or pan).
 
 use crate::app::FaderApp;
+use crate::note_lane::{self, Lane};
 use crate::{theme, widgets};
-use eframe::egui::{self, pos2, vec2, Align2, FontId, PointerButton, Pos2, Rect, Sense};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, FontId, Layout, PointerButton, Pos2, Rect, Sense,
+};
 use fader_core::{Note, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
 const KEY_HEIGHT: f32 = 14.0;
 const STEP_WIDTH: f32 = 22.0;
-const KEYS_WIDTH: f32 = 52.0;
+pub const KEYS_WIDTH: f32 = 52.0;
 const LOWEST: u8 = 24;
 const HIGHEST: u8 = 107;
 /// Pixels from a note's right edge that grab it for resizing.
 const RESIZE_GRIP: f32 = 6.0;
+const MIN_ZOOM: f32 = 0.5;
+const MAX_ZOOM: f32 = 6.0;
+const ZOOM_STEP: f32 = 1.25;
+/// How finely notes snap: parts of a step, and the note length that makes.
+const SNAPS: [(u32, &str); 3] = [(1, "1/16"), (2, "1/32"), (4, "1/64")];
+/// Grid lines closer together than this are left out.
+const MIN_LINE_GAP: f32 = 6.0;
+const LANE_GAP: f32 = 6.0;
 
-#[derive(Default)]
 pub struct PianoState {
     drag: Option<Drag>,
     /// Length given to new notes: that of the last note edited.
     last_len: u32,
     scrolled_to_root: bool,
+    /// How far the time axis is stretched; 1 is the usual size.
+    zoom: f32,
+    /// How many parts of a step notes snap to.
+    snap: u32,
+    /// New notes are slide notes.
+    slide: bool,
+    /// What the lane under the notes edits.
+    pub lane: Lane,
+    /// How far the notes are scrolled sideways, for the lane to follow.
+    scroll_x: f32,
+}
+
+impl Default for PianoState {
+    fn default() -> Self {
+        Self {
+            drag: None,
+            last_len: 0,
+            scrolled_to_root: false,
+            zoom: 1.0,
+            snap: 1,
+            slide: false,
+            lane: Lane::default(),
+            scroll_x: 0.0,
+        }
+    }
+}
+
+impl PianoState {
+    /// The snap size in ticks: the smallest move and the shortest note.
+    fn unit(&self) -> u32 {
+        TICKS_PER_STEP / self.snap.clamp(1, 4)
+    }
 }
 
 struct Drag {
@@ -37,11 +81,13 @@ struct Drag {
 #[derive(Clone, Copy)]
 struct Grid {
     origin: Pos2,
+    /// Width of one step on screen, which zooming changes.
+    step_width: f32,
 }
 
 impl Grid {
     fn x(self, tick: u32) -> f32 {
-        self.origin.x + tick as f32 / TICKS_PER_STEP as f32 * STEP_WIDTH
+        self.origin.x + tick as f32 / TICKS_PER_STEP as f32 * self.step_width
     }
 
     fn y(self, pitch: u8) -> f32 {
@@ -49,7 +95,7 @@ impl Grid {
     }
 
     fn tick(self, x: f32) -> i64 {
-        ((x - self.origin.x) / STEP_WIDTH * TICKS_PER_STEP as f32) as i64
+        ((x - self.origin.x) / self.step_width * TICKS_PER_STEP as f32) as i64
     }
 
     fn pitch(self, y: f32) -> u8 {
@@ -75,15 +121,19 @@ impl Grid {
         notes.iter().enumerate().rev().find_map(|(index, note)| {
             let rect = self.note_rect(note);
             // Notes outside the visible range are not drawn, so not clickable.
-            ((LOWEST..=HIGHEST).contains(&note.pitch) && rect.contains(point))
-                .then(|| (index, point.x > rect.right() - RESIZE_GRIP))
+            ((LOWEST..=HIGHEST).contains(&note.pitch) && rect.contains(point)).then(|| {
+                // Leave most of a tiny note for moving it.
+                let grip = RESIZE_GRIP.min(rect.width() * 0.4);
+                (index, point.x > rect.right() - grip)
+            })
         })
     }
 }
 
-fn snap(tick: i64) -> u32 {
-    let step = TICKS_PER_STEP as i64;
-    (tick.max(0) / step * step) as u32
+/// Floors a position to the snap size.
+fn snap(tick: i64, unit: u32) -> u32 {
+    let unit = unit.max(1) as i64;
+    (tick.max(0) / unit * unit) as u32
 }
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
@@ -97,7 +147,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
         .id(egui::Id::new("piano_roll"))
         .open(&mut open)
         .default_pos([250.0, 410.0])
-        .default_size([500.0, 380.0])
+        .default_size([560.0, 460.0])
         .show(ctx, |ui| body(app, ui));
     app.view.show_piano = open;
 }
@@ -107,20 +157,53 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.label("Add a channel to write notes for it.");
         return;
     }
-    let (pattern, channel) = (app.view.pattern, app.view.selected);
-    let bars = app.project.patterns.get(pattern).map_or(1, |p| p.bars);
-    let total_ticks = bars * STEPS_PER_BAR * TICKS_PER_STEP;
+    let bars = app
+        .project
+        .patterns
+        .get(app.view.pattern)
+        .map_or(1, |p| p.bars);
+    controls(app, ui);
+    let step_width = STEP_WIDTH * app.piano.zoom;
     let size = vec2(
-        KEYS_WIDTH + (bars * STEPS_PER_BAR) as f32 * STEP_WIDTH,
+        KEYS_WIDTH + (bars * STEPS_PER_BAR) as f32 * step_width,
         (HIGHEST - LOWEST + 1) as f32 * KEY_HEIGHT,
     );
-    egui::ScrollArea::both()
+    // The lane sits at the bottom and the notes fill exactly what is left
+    // above it, so the window keeps whatever size it is given. The lane
+    // follows the notes' sideways scroll from the frame before.
+    let scroll_x = app.piano.scroll_x;
+    let bottom_up = Layout::bottom_up(Align::Min);
+    let roll = ui.with_layout(bottom_up, |ui| {
+        note_lane::show(app, ui, step_width, scroll_x);
+        ui.add_space(LANE_GAP);
+        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+            notes_area(app, ui, size, bars)
+        })
+        .inner
+    });
+    app.piano.scroll_x = roll.inner;
+}
+
+/// The keys, grid and notes, in a scrolling area; returns its sideways scroll.
+fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32) -> f32 {
+    let (pattern, channel) = (app.view.pattern, app.view.selected);
+    let step_width = STEP_WIDTH * app.piano.zoom;
+    let snap_parts = app.piano.snap;
+    let total_ticks = bars * STEPS_PER_BAR * TICKS_PER_STEP;
+    let roll = egui::ScrollArea::both()
+        .id_salt("piano_notes")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             let grid = Grid {
                 origin: pos2(rect.left() + KEYS_WIDTH, rect.top()),
+                step_width,
             };
+            if response.hovered() {
+                // Ctrl and the mouse wheel (or a pinch) zooms too.
+                let pinch = ui.input(|i| i.zoom_delta());
+                app.piano.zoom = (app.piano.zoom * pinch).clamp(MIN_ZOOM, MAX_ZOOM);
+            }
             if !app.piano.scrolled_to_root {
                 let root_row = Rect::from_min_size(
                     pos2(rect.left(), grid.y(ROOT_NOTE)),
@@ -133,7 +216,7 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
             interact(app, ui, &response, grid, keys_left, total_ticks);
 
             let painter = ui.painter_at(rect);
-            paint_grid(&painter, ui.clip_rect(), rect, grid, bars);
+            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_parts);
             let notes = app
                 .project
                 .patterns
@@ -144,15 +227,60 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
                 .filter(|n| (LOWEST..=HIGHEST).contains(&n.pitch))
             {
                 let note_rect = grid.note_rect(note);
-                painter.rect_filled(note_rect, 2.0, theme::NOTE);
+                // Louder notes are brighter; slide notes are orange with a ramp.
+                let colour = if note.slide {
+                    theme::ACCENT
+                } else {
+                    theme::NOTE
+                };
+                let loudness = 0.45 + 0.55 * note.vel as f32 / 127.0;
+                painter.rect_filled(note_rect, 2.0, colour.gamma_multiply(loudness));
                 painter.rect_stroke(note_rect, 2.0, theme::stroke(1.0, theme::GRID_STRONG));
+                if note.slide {
+                    painter.line_segment(
+                        [note_rect.left_bottom(), note_rect.right_top()],
+                        theme::stroke(1.0, theme::GRID_STRONG),
+                    );
+                }
             }
-            if app.is_playing() && !app.view.song_mode {
+            if app.is_playing() && app.view.pattern_mode() {
                 let x = grid.x(app.shared.tick.load(Ordering::Relaxed));
                 painter.vline(x, rect.y_range(), theme::stroke(1.5, theme::PLAYHEAD));
             }
             paint_keys(&painter, ui.clip_rect(), keys_left, grid);
         });
+    roll.state.offset.x
+}
+
+/// The bar along the top: zoom, snap, slide notes and the lane's subject.
+fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let state = &mut app.piano;
+    ui.horizontal(|ui| {
+        ui.label("Zoom");
+        if ui.small_button("-").clicked() {
+            state.zoom = (state.zoom / ZOOM_STEP).max(MIN_ZOOM);
+        }
+        ui.label(format!("{:.0}%", state.zoom * 100.0));
+        if ui.small_button("+").clicked() {
+            state.zoom = (state.zoom * ZOOM_STEP).min(MAX_ZOOM);
+        }
+        ui.separator();
+        ui.label("Snap");
+        for (parts, label) in SNAPS {
+            ui.selectable_value(&mut state.snap, parts, label)
+                .on_hover_text("The smallest move and the shortest note");
+        }
+        ui.separator();
+        ui.toggle_value(&mut state.slide, "Slide").on_hover_text(
+            "New notes are slide notes: they glide the note already playing to their pitch. \
+             Shift-click a note to switch it.",
+        );
+        ui.separator();
+        for lane in Lane::ALL {
+            ui.selectable_value(&mut state.lane, lane, lane.label())
+                .on_hover_text("What the lane under the notes sets for each note");
+        }
+    });
 }
 
 fn interact(
@@ -176,12 +304,14 @@ fn interact(
         return;
     };
     let state = &mut app.piano;
+    let unit = state.unit();
+    let slide = state.slide;
     let new_len = if state.last_len == 0 {
         TICKS_PER_STEP
     } else {
         state.last_len
     };
-    let last_start = total_ticks.saturating_sub(TICKS_PER_STEP);
+    let last_start = total_ticks.saturating_sub(unit);
     let mut audition = None;
     // A drag started on another pattern or channel must not edit this one.
     if state
@@ -200,13 +330,19 @@ fn interact(
     if response.clicked() {
         if let Some(point) = pointer {
             let pitch = grid.pitch(point.y);
-            if !on_keys(point) && grid.hit(notes, point).is_none() {
-                notes.push(Note {
-                    start: snap(grid.tick(point.x)).min(last_start),
+            let shift = ui.input(|i| i.modifiers.shift);
+            match grid.hit(notes, point) {
+                _ if on_keys(point) => {}
+                Some((index, _)) if shift => notes[index].slide = !notes[index].slide,
+                Some(_) => {}
+                None => notes.push(Note {
+                    start: snap(grid.tick(point.x), unit).min(last_start),
                     len: new_len,
                     pitch,
                     vel: 100,
-                });
+                    pan: 0.0,
+                    slide,
+                }),
             }
             audition = Some(pitch);
         }
@@ -231,10 +367,12 @@ fn interact(
                 None => {
                     let pitch = grid.pitch(point.y);
                     notes.push(Note {
-                        start: snap(grid.tick(point.x)).min(last_start),
+                        start: snap(grid.tick(point.x), unit).min(last_start),
                         len: new_len,
                         pitch,
                         vel: 100,
+                        pan: 0.0,
+                        slide,
                     });
                     audition = Some(pitch);
                     Drag {
@@ -251,10 +389,10 @@ fn interact(
         if let (Some(drag), Some(point)) = (&state.drag, pointer) {
             if let Some(note) = notes.get_mut(drag.index) {
                 if drag.resize {
-                    let end = snap(grid.tick(point.x) + TICKS_PER_STEP as i64);
-                    note.len = end.saturating_sub(note.start).max(TICKS_PER_STEP);
+                    let end = snap(grid.tick(point.x) + unit as i64, unit);
+                    note.len = end.saturating_sub(note.start).max(unit);
                 } else {
-                    note.start = snap(grid.tick(point.x) - drag.grab).min(last_start);
+                    note.start = snap(grid.tick(point.x) - drag.grab, unit).min(last_start);
                     note.pitch = grid.pitch(point.y);
                 }
             }
@@ -270,7 +408,14 @@ fn interact(
     }
 }
 
-fn paint_grid(painter: &egui::Painter, clip: Rect, rect: Rect, grid: Grid, bars: u32) {
+fn paint_grid(
+    painter: &egui::Painter,
+    clip: Rect,
+    rect: Rect,
+    grid: Grid,
+    bars: u32,
+    snap_parts: u32,
+) {
     for pitch in LOWEST..=HIGHEST {
         let top = grid.y(pitch);
         if top > clip.bottom() || top + KEY_HEIGHT < clip.top() {
@@ -297,9 +442,22 @@ fn paint_grid(painter: &egui::Painter, clip: Rect, rect: Rect, grid: Grid, bars:
             );
         }
     }
-    for step in 0..=bars * STEPS_PER_BAR {
-        let x = grid.x(step * TICKS_PER_STEP);
-        let stroke = if step % STEPS_PER_BAR == 0 {
+    // Draw the snap lines too, when zoomed in far enough to tell them apart.
+    let parts = snap_parts.clamp(1, 4);
+    let parts = if grid.step_width / parts as f32 >= MIN_LINE_GAP {
+        parts
+    } else {
+        1
+    };
+    for line in 0..=bars * STEPS_PER_BAR * parts {
+        let x = grid.x(line * TICKS_PER_STEP / parts);
+        if x < clip.left() || x > clip.right() {
+            continue;
+        }
+        let step = line / parts;
+        let stroke = if line % parts != 0 {
+            theme::stroke(0.5, theme::GRID)
+        } else if step % STEPS_PER_BAR == 0 {
             theme::stroke(1.5, theme::GRID_STRONG)
         } else if step % 4 == 0 {
             theme::stroke(1.0, theme::GRID_STRONG)
@@ -347,13 +505,43 @@ mod tests {
 
     const GRID: Grid = Grid {
         origin: pos2(100.0, 50.0),
+        step_width: STEP_WIDTH,
     };
 
     #[test]
     fn snap_floors_to_the_step_and_never_goes_negative() {
-        assert_eq!(snap(0), 0);
-        assert_eq!(snap(TICKS_PER_STEP as i64 + 5), TICKS_PER_STEP);
-        assert_eq!(snap(-40), 0);
+        assert_eq!(snap(0, TICKS_PER_STEP), 0);
+        assert_eq!(
+            snap(TICKS_PER_STEP as i64 + 5, TICKS_PER_STEP),
+            TICKS_PER_STEP
+        );
+        assert_eq!(snap(-40, TICKS_PER_STEP), 0);
+    }
+
+    #[test]
+    fn finer_snaps_allow_shorter_notes() {
+        let mut state = PianoState::default();
+        assert_eq!(state.unit(), TICKS_PER_STEP);
+        state.snap = 4;
+        assert_eq!(state.unit(), TICKS_PER_STEP / 4);
+        assert_eq!(
+            snap(TICKS_PER_STEP as i64 + 7, state.unit()),
+            TICKS_PER_STEP + 6
+        );
+    }
+
+    #[test]
+    fn zooming_stretches_the_time_axis_only() {
+        let wide = Grid {
+            step_width: STEP_WIDTH * 2.0,
+            ..GRID
+        };
+        assert_eq!(wide.x(TICKS_PER_STEP) - wide.origin.x, STEP_WIDTH * 2.0);
+        assert_eq!(
+            wide.tick(wide.x(5 * TICKS_PER_STEP) + 0.5),
+            5 * TICKS_PER_STEP as i64
+        );
+        assert_eq!(wide.y(60), GRID.y(60));
     }
 
     #[test]
@@ -374,6 +562,8 @@ mod tests {
             len: 2 * TICKS_PER_STEP,
             pitch: 60,
             vel: 100,
+            pan: 0.0,
+            slide: false,
         }];
         let y = GRID.y(60) + KEY_HEIGHT / 2.0;
         assert_eq!(GRID.hit(&notes, pos2(GRID.x(0) + 5.0, y)), Some((0, false)));

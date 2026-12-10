@@ -5,8 +5,11 @@ mod audio;
 mod automation_clips;
 mod browser;
 mod config;
+mod eq_editor;
 mod input;
+mod live;
 mod mixer;
+mod note_lane;
 mod panels;
 mod piano_roll;
 mod playlist;
@@ -31,6 +34,8 @@ fn main() -> eframe::Result {
     };
     let screenshot = path_after("--screenshot");
     let midi_log = path_after("--midi-log");
+    // `--live` starts in live mode.
+    let live = args.iter().any(|a| a == "--live");
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -41,6 +46,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Fader",
         options,
-        Box::new(move |cc| Ok(Box::new(app::FaderApp::new(cc, screenshot, midi_log)))),
+        Box::new(move |cc| {
+            let mut app = app::FaderApp::new(cc, screenshot, midi_log);
+            app.view.live = live;
+            Ok(Box::new(app))
+        }),
     )
 }

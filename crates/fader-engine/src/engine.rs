@@ -5,10 +5,19 @@
 use crate::fx::FxState;
 use crate::sample::Sample;
 use crate::voice::{pan_gains, NoteStart, Voice};
-use fader_core::{Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR};
+use fader_core::{
+    Project, MAX_CHANNELS, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR,
+};
+
+mod live;
+mod trigger;
+
+use live::Slot;
+pub use live::{LiveState, Queued};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
+use trigger::{start_voice, trigger, Span};
 
 const MAX_VOICES: usize = 64;
 /// Frames per internal processing block.
@@ -75,6 +84,19 @@ pub enum Command {
     Play,
     Stop,
     SetSongMode(bool),
+    /// Live mode: every channel loops a pattern of its own.
+    SetLive(bool),
+    /// Live mode: play a pattern on one channel from the next bar, or stop
+    /// the channel there with `None`.
+    Launch {
+        channel: usize,
+        pattern: Option<usize>,
+    },
+    /// Live mode: play one pattern on every channel that has notes in it,
+    /// and stop the rest, from the next bar.
+    LaunchRow(usize),
+    /// Live mode: stop every channel at the next bar.
+    StopClips,
     SetPattern(usize),
     /// Move the playhead, in ticks.
     Seek(u32),
@@ -114,6 +136,8 @@ pub struct Shared {
     pub tick: AtomicU32,
     /// The rack channel that live MIDI notes play.
     pub selected_channel: AtomicUsize,
+    /// What each channel plays in live mode.
+    pub live: LiveState,
     peaks: [AtomicU32; MAX_MIXER_TRACKS],
 }
 
@@ -123,6 +147,7 @@ impl Shared {
             playing: AtomicBool::new(false),
             tick: AtomicU32::new(0),
             selected_channel: AtomicUsize::new(0),
+            live: LiveState::new(),
             peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
     }
@@ -172,6 +197,10 @@ pub struct Engine {
     shared: Arc<Shared>,
     playing: bool,
     song_mode: bool,
+    /// Live mode, which comes before song mode when both are set.
+    live: bool,
+    /// Live mode's pattern for each rack channel.
+    slots: Vec<Slot>,
     pattern: usize,
     /// Playhead in ticks.
     pos: f64,
@@ -206,6 +235,8 @@ impl Engine {
             shared,
             playing: false,
             song_mode: false,
+            live: false,
+            slots: vec![Slot::default(); MAX_CHANNELS],
             pattern: 0,
             pos: 0.0,
             voices: vec![Voice::idle(); MAX_VOICES],
@@ -245,6 +276,9 @@ impl Engine {
         }
         self.shared.playing.store(self.playing, Ordering::Relaxed);
         self.shared.tick.store(self.pos as u32, Ordering::Relaxed);
+        if self.live {
+            self.publish_live();
+        }
     }
 
     fn drain_queues(&mut self) {
@@ -260,12 +294,15 @@ impl Engine {
         match command {
             Command::SetSnapshot(snapshot) => {
                 let old = std::mem::replace(&mut self.snap, snapshot);
+                let (channels, patterns) = (old.project.channels.len(), old.project.patterns.len());
                 self.discard(Garbage::Snapshot(old));
+                self.fit_live(channels, patterns);
             }
             Command::Play => self.playing = true,
             Command::Stop => {
                 self.playing = false;
                 self.pos = 0.0;
+                self.rewind_live();
                 self.voices
                     .iter_mut()
                     .filter(|v| !v.live)
@@ -277,8 +314,14 @@ impl Engine {
                     self.pos = 0.0;
                 }
             }
+            Command::SetLive(on) => self.set_live(on),
+            Command::Launch { channel, pattern } => self.launch(channel, pattern),
+            Command::LaunchRow(pattern) => self.launch_row(pattern),
+            Command::StopClips => self.stop_clips(),
             Command::SetPattern(index) => self.pattern = index,
-            Command::Seek(tick) => self.pos = tick as f64,
+            // Live mode has no place to seek to: every channel keeps its own.
+            Command::Seek(tick) if !self.live => self.pos = tick as f64,
+            Command::Seek(_) => {}
             Command::NoteOn {
                 channel,
                 pitch,
@@ -289,6 +332,7 @@ impl Engine {
                     pitch,
                     src: pitch,
                     vel,
+                    pan: 0.0,
                     delay: 0,
                     hold: None,
                     live: true,
@@ -308,6 +352,7 @@ impl Engine {
                     pitch,
                     src: pitch,
                     vel,
+                    pan: 0.0,
                     delay: 0,
                     hold,
                     live: false,
@@ -354,6 +399,7 @@ impl Engine {
                     pitch,
                     src: key,
                     vel,
+                    pan: 0.0,
                     delay: 0,
                     hold: None,
                     live: true,
@@ -390,7 +436,7 @@ impl Engine {
 
     fn process_block(&mut self, out: &mut [f32]) {
         let frames = out.len() / 2;
-        let automating = self.playing && self.song_mode;
+        let automating = self.playing && self.song_mode && !self.live;
         if automating || self.automated {
             // Automation only moves this thread's own copy of the project.
             // Starting from the user's settings each block keeps a control at
@@ -416,6 +462,9 @@ impl Engine {
     /// Starts every note whose start falls inside the next `frames` frames,
     /// wrapping at the end of the pattern or song.
     fn sequence(&mut self, frames: usize) {
+        if self.live {
+            return self.sequence_live(frames);
+        }
         let project = &self.snap.project;
         let ticks_per_frame = project.bpm as f64 * PPQ as f64 / (60.0 * self.rate as f64);
         let pattern = self.pattern.min(project.patterns.len().saturating_sub(1));
@@ -432,50 +481,43 @@ impl Engine {
                 pos = 0.0;
             }
             let span = remaining.min(loop_len - pos);
-            let mut trigger = |pattern: usize, from: f64, to: f64, offset: f64| {
-                let Some(pattern) = project.patterns.get(pattern) else {
-                    return;
-                };
-                for (channel, notes) in pattern.notes.iter().enumerate() {
-                    if project.channels.get(channel).is_none_or(|c| c.mute) {
-                        continue;
-                    }
-                    for n in notes
-                        .iter()
-                        .filter(|n| (from..to).contains(&(n.start as f64)))
-                    {
-                        let delay =
-                            (offset + (n.start as f64 - from) / ticks_per_frame).round() as u32;
-                        let hold = Some((n.len as f64 / ticks_per_frame) as u32);
-                        let note = NoteStart {
-                            channel,
-                            pitch: n.pitch,
-                            src: n.pitch,
-                            vel: n.vel,
-                            delay,
-                            hold,
-                            live: false,
-                        };
-                        start_voice(&mut self.voices, &mut self.age, &note);
-                    }
-                }
-            };
             if self.song_mode {
                 for clip in &project.clips {
                     let start = (clip.bar * TICKS_PER_BAR) as f64;
                     let end = start + project.pattern_ticks(clip.pattern) as f64;
                     let (from, to) = (pos.max(start), (pos + span).min(end));
                     if from < to {
+                        let span = Span {
+                            from: from - start,
+                            to: to - start,
+                            offset: offset + (from - pos) / ticks_per_frame,
+                            ticks_per_frame,
+                        };
                         trigger(
+                            project,
+                            &mut self.voices,
+                            &mut self.age,
                             clip.pattern,
-                            from - start,
-                            to - start,
-                            offset + (from - pos) / ticks_per_frame,
+                            None,
+                            span,
                         );
                     }
                 }
             } else {
-                trigger(pattern, pos, pos + span, offset);
+                let span = Span {
+                    from: pos,
+                    to: pos + span,
+                    offset,
+                    ticks_per_frame,
+                };
+                trigger(
+                    project,
+                    &mut self.voices,
+                    &mut self.age,
+                    pattern,
+                    None,
+                    span,
+                );
             }
             pos += span;
             offset += span / ticks_per_frame;
@@ -604,21 +646,6 @@ pub fn midi_note_target(
     }
 }
 
-/// Starts a note on a free voice, stealing the oldest when all are busy.
-fn start_voice(voices: &mut [Voice], age: &mut u64, note: &NoteStart) {
-    *age += 1;
-    let slot = voices.iter().position(|v| !v.active).or_else(|| {
-        voices
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, v)| v.age)
-            .map(|(index, _)| index)
-    });
-    if let Some(slot) = slot {
-        voices[slot].start(note, *age);
-    }
-}
-
 /// Transparent below the knee, rounding off smoothly towards full scale above it.
 fn soft_clip(x: f32) -> f32 {
     let level = x.abs();
@@ -663,411 +690,4 @@ pub fn render_offline(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use fader_core::{Channel, Clip, Note, TICKS_PER_STEP};
-
-    const RATE: u32 = 48_000;
-
-    fn engine_with(project: Project, samples: Vec<Option<Arc<Sample>>>) -> (Engine, EngineHandle) {
-        let (mut engine, mut handle) = Engine::new(RATE, Arc::new(Shared::new()));
-        handle
-            .commands
-            .push(Command::SetSnapshot(Box::new(Snapshot::new(
-                project, samples,
-            ))))
-            .ok()
-            .unwrap();
-        engine.process(&mut [0.0; 2]);
-        (engine, handle)
-    }
-
-    fn click_sample() -> Arc<Sample> {
-        Arc::new(Sample {
-            data: vec![1.0; 200],
-            rate: RATE,
-        })
-    }
-
-    fn peak(buf: &[f32]) -> f32 {
-        buf.iter().fold(0.0, |m, s| m.max(s.abs()))
-    }
-
-    fn first_sound(buf: &[f32]) -> Option<usize> {
-        buf.chunks_exact(2).position(|f| f[0].abs() > 1e-4)
-    }
-
-    /// 120 bpm so one step is 6000 frames at 48 kHz.
-    fn drum_project(steps: &[u32]) -> Project {
-        let mut p = Project::new();
-        p.bpm = 120.0;
-        p.add_channel(Channel::sampler("Click", None));
-        for &step in steps {
-            p.toggle_step(0, 0, step);
-        }
-        p
-    }
-
-    #[test]
-    fn empty_project_renders_silence() {
-        let out = render_offline(Snapshot::new(Project::new(), vec![]), RATE, false, 0, 0.1);
-        assert_eq!(peak(&out), 0.0);
-    }
-
-    #[test]
-    fn sampler_step_sounds_at_its_exact_frame() {
-        let snap = Snapshot::new(drum_project(&[2]), vec![Some(click_sample())]);
-        let out = render_offline(snap, RATE, false, 0, 0.0);
-        assert_eq!(first_sound(&out), Some(12_000));
-    }
-
-    #[test]
-    fn stopped_engine_does_not_sequence() {
-        let (mut engine, _handle) = engine_with(drum_project(&[0]), vec![Some(click_sample())]);
-        let mut out = vec![0.0; 4096];
-        engine.process(&mut out);
-        assert_eq!(peak(&out), 0.0);
-    }
-
-    #[test]
-    fn pattern_loops_and_retriggers() {
-        let (mut engine, mut handle) = engine_with(drum_project(&[0]), vec![Some(click_sample())]);
-        handle.commands.push(Command::Play).ok().unwrap();
-        let bar = 96_000;
-        let mut out = vec![0.0; bar * 2 * 2];
-        engine.process(&mut out);
-        assert_eq!(first_sound(&out[..bar * 2]), Some(0));
-        let second = first_sound(&out[bar * 2..]).expect("no retrigger on the second pass");
-        assert!(second <= 1, "second pass started at frame {second}");
-    }
-
-    #[test]
-    fn muted_channel_is_silent() {
-        let mut project = drum_project(&[0]);
-        project.channels[0].mute = true;
-        let out = render_offline(
-            Snapshot::new(project, vec![Some(click_sample())]),
-            RATE,
-            false,
-            0,
-            0.0,
-        );
-        assert_eq!(peak(&out), 0.0);
-    }
-
-    #[test]
-    fn song_mode_plays_clips_at_their_bar() {
-        let mut project = drum_project(&[0]);
-        project.clips.push(Clip {
-            pattern: 0,
-            track: 0,
-            bar: 1,
-        });
-        let out = render_offline(
-            Snapshot::new(project, vec![Some(click_sample())]),
-            RATE,
-            true,
-            0,
-            0.0,
-        );
-        assert_eq!(first_sound(&out), Some(96_000));
-    }
-
-    #[test]
-    fn synth_note_sounds_then_releases_to_silence() {
-        let mut project = Project::new();
-        project.bpm = 120.0;
-        project.add_channel(Channel::synth("Lead"));
-        project.patterns[0].notes_mut(0).push(Note {
-            start: 0,
-            len: TICKS_PER_STEP,
-            pitch: 60,
-            vel: 100,
-        });
-        let out = render_offline(Snapshot::new(project, vec![]), RATE, false, 0, 3.0);
-        assert!(peak(&out[..12_000]) > 0.01);
-        assert!(peak(&out[out.len() - 2000..]) < 1e-3);
-        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
-    }
-
-    #[test]
-    fn live_note_holds_until_note_off() {
-        let mut project = Project::new();
-        project.add_channel(Channel::synth("Lead"));
-        let (mut engine, mut handle) = engine_with(project, vec![]);
-        handle
-            .commands
-            .push(Command::NoteOn {
-                channel: 0,
-                pitch: 64,
-                vel: 110,
-            })
-            .ok()
-            .unwrap();
-        let mut out = vec![0.0; 48_000];
-        engine.process(&mut out);
-        assert!(peak(&out[40_000..]) > 0.01, "note should still be held");
-        handle
-            .commands
-            .push(Command::NoteOff { pitch: 64 })
-            .ok()
-            .unwrap();
-        let mut out = vec![0.0; 96_000 * 2];
-        engine.process(&mut out);
-        assert!(
-            peak(&out[out.len() - 2000..]) < 1e-3,
-            "note should have released"
-        );
-    }
-
-    #[test]
-    fn midi_keys_play_the_selected_channel_and_drum_pads_play_by_position() {
-        let mut project = Project::new();
-        project.add_channel(Channel::synth("A"));
-        project.add_channel(Channel::synth("B"));
-        let (engine, _handle) = engine_with(project, vec![]);
-        engine.shared.selected_channel.store(1, Ordering::Relaxed);
-        assert_eq!(engine.midi_target(0, 72), (1, 72));
-        assert_eq!(engine.midi_target(DRUM_MIDI_CHANNEL, 36), (0, ROOT_NOTE));
-        assert_eq!(engine.midi_target(DRUM_MIDI_CHANNEL, 37), (1, ROOT_NOTE));
-        assert_eq!(engine.midi_target(DRUM_MIDI_CHANNEL, 60), (1, 60));
-    }
-
-    #[test]
-    fn raw_midi_note_on_and_off_make_and_end_sound() {
-        let mut project = Project::new();
-        project.add_channel(Channel::synth("Lead"));
-        let (mut engine, mut handle) = engine_with(project, vec![]);
-        handle.midi.push([0x90, 60, 100]).unwrap();
-        let mut out = vec![0.0; 9600];
-        engine.process(&mut out);
-        assert!(peak(&out) > 0.01);
-        handle.midi.push([0x80, 60, 0]).unwrap();
-        let mut out = vec![0.0; 96_000 * 2];
-        engine.process(&mut out);
-        assert!(peak(&out[out.len() - 2000..]) < 1e-3);
-    }
-
-    #[test]
-    fn replaced_snapshot_comes_back_as_garbage() {
-        let (mut engine, mut handle) = engine_with(Project::new(), vec![]);
-        while handle.garbage.pop().is_ok() {}
-        handle
-            .commands
-            .push(Command::SetSnapshot(Box::new(Snapshot::new(
-                Project::new(),
-                vec![],
-            ))))
-            .ok()
-            .unwrap();
-        engine.process(&mut [0.0; 2]);
-        assert!(matches!(handle.garbage.pop(), Ok(Garbage::Snapshot(_))));
-    }
-
-    #[test]
-    fn preview_plays_and_finishes() {
-        let (mut engine, mut handle) = engine_with(Project::new(), vec![]);
-        handle
-            .commands
-            .push(Command::Preview(click_sample()))
-            .ok()
-            .unwrap();
-        let mut out = vec![0.0; 2000];
-        engine.process(&mut out);
-        assert!(peak(&out[..100]) > 0.1);
-        assert_eq!(peak(&out[1000..]), 0.0);
-        assert!(engine.preview.is_none());
-    }
-
-    #[test]
-    fn voice_stealing_never_exceeds_the_pool() {
-        let mut project = Project::new();
-        project.add_channel(Channel::synth("Lead"));
-        let (mut engine, mut handle) = engine_with(project, vec![]);
-        for pitch in 0..100u8 {
-            handle
-                .commands
-                .push(Command::NoteOn {
-                    channel: 0,
-                    pitch,
-                    vel: 100,
-                })
-                .ok()
-                .unwrap();
-        }
-        engine.process(&mut [0.0; 256]);
-        assert_eq!(
-            engine.voices.iter().filter(|v| v.active).count(),
-            MAX_VOICES
-        );
-    }
-
-    #[test]
-    fn soft_clip_is_transparent_when_quiet_and_bounded_when_loud() {
-        assert_eq!(soft_clip(0.5), 0.5);
-        assert!(soft_clip(10.0) <= 1.0);
-        assert!(soft_clip(-10.0) >= -1.0);
-    }
-
-    fn render_peak(project: Project) -> f32 {
-        let snap = Snapshot::new(project, vec![Some(click_sample())]);
-        peak(&render_offline(snap, RATE, false, 0, 0.0))
-    }
-
-    #[test]
-    fn a_track_routed_into_another_is_heard_through_it() {
-        let mut project = drum_project(&[0]);
-        project.channels[0].mixer_track = 1;
-        assert!(project.route_track(1, 2));
-        assert!(render_peak(project.clone()) > 0.1);
-        project.mixer[2].mute = true;
-        assert_eq!(render_peak(project), 0.0);
-    }
-
-    #[test]
-    fn routing_works_whichever_track_comes_first() {
-        let mut project = drum_project(&[0]);
-        project.channels[0].mixer_track = 6;
-        assert!(project.route_track(6, 3));
-        assert!(project.route_track(3, 8));
-        assert!(render_peak(project.clone()) > 0.1);
-        project.mixer[8].mute = true;
-        assert_eq!(render_peak(project), 0.0);
-    }
-
-    #[test]
-    fn the_hundredth_insert_sounds() {
-        let mut project = drum_project(&[0]);
-        while project.add_mixer_track().is_some() {}
-        project.channels[0].mixer_track = MAX_MIXER_TRACKS - 1;
-        assert!(render_peak(project) > 0.1);
-    }
-
-    #[test]
-    fn a_new_track_plays_to_the_master_until_its_effects_arrive() {
-        let mut project = drum_project(&[0]);
-        let track = project.add_mixer_track().unwrap();
-        project.channels[0].mixer_track = track;
-        let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
-        handle.commands.push(Command::Play).ok().unwrap();
-        let mut out = vec![0.0; 1024];
-        engine.process(&mut out);
-        assert!(peak(&out) > 0.1);
-        let fx = Box::new(FxState::new(handle.rate));
-        handle.commands.push(Command::AddFx(fx)).ok().unwrap();
-        engine.process(&mut out);
-        assert_eq!(engine.fx.len(), MIXER_TRACKS + 1);
-    }
-
-    #[test]
-    fn pitch_and_modulation_wheels_are_read_from_midi() {
-        let (mut engine, mut handle) = engine_with(Project::new(), vec![]);
-        handle.midi.push([0xE0, 0x7F, 0x7F]).unwrap();
-        handle.midi.push([0xB0, MIDI_MOD_WHEEL, 127]).unwrap();
-        engine.process(&mut [0.0; 2]);
-        assert!((engine.bend - BEND_RANGE).abs() < 0.01);
-        assert_eq!(engine.modulation, 1.0);
-        handle.midi.push([0xE0, 0x00, 0x40]).unwrap();
-        engine.process(&mut [0.0; 2]);
-        assert_eq!(engine.bend, 0.0);
-    }
-
-    #[test]
-    fn pitch_wheel_bends_a_held_note_but_not_the_sequence() {
-        let mut project = Project::new();
-        project.add_channel(Channel::synth("Synth"));
-        let crossings = |bend: Option<[u8; 3]>| {
-            let (mut engine, mut handle) = engine_with(project.clone(), vec![]);
-            if let Some(bend) = bend {
-                handle.midi.push(bend).unwrap();
-            }
-            handle.midi.push([0x90, 69, 100]).unwrap();
-            let mut out = vec![0.0; RATE as usize];
-            engine.process(&mut out);
-            out.chunks_exact(2)
-                .zip(out.chunks_exact(2).skip(1))
-                .filter(|(a, b)| a[0] <= 0.0 && b[0] > 0.0)
-                .count()
-        };
-        let plain = crossings(None);
-        let bent = crossings(Some([0xE0, 0x7F, 0x7F]));
-        assert!(bent > plain, "bent {bent} crossings, plain {plain}");
-    }
-
-    #[test]
-    fn automation_moves_a_control_as_the_song_plays() {
-        use fader_core::{AutoPoint, AutoTarget, AutomationClip};
-        let mut project = drum_project(&[0, 8]);
-        project.clips.push(Clip {
-            pattern: 0,
-            track: 0,
-            bar: 0,
-        });
-        let silence = |tick| AutoPoint { tick, value: 0.0 };
-        project.automation.push(AutomationClip {
-            target: AutoTarget::ChannelVolume(0),
-            track: 1,
-            bar: 0,
-            bars: 1,
-            points: vec![
-                AutoPoint {
-                    tick: 0,
-                    value: 0.8,
-                },
-                silence(4 * TICKS_PER_STEP),
-            ],
-        });
-        let snapshot =
-            |project: &Project| Snapshot::new(project.clone(), vec![Some(click_sample())]);
-        let song = render_offline(snapshot(&project), RATE, true, 0, 0.0);
-        let half = song.len() / 2;
-        assert!(
-            peak(&song[..half]) > 0.1,
-            "the first hit plays at full volume"
-        );
-        assert_eq!(peak(&song[half..]), 0.0, "the second is faded out");
-        let pattern = render_offline(snapshot(&project), RATE, false, 0, 0.0);
-        assert!(
-            peak(&pattern[half..]) > 0.1,
-            "pattern mode ignores the song's curves"
-        );
-    }
-
-    #[test]
-    fn automated_controls_go_back_to_their_setting_when_the_song_stops() {
-        use fader_core::{AutoPoint, AutoTarget, AutomationClip};
-        let mut project = drum_project(&[0]);
-        project.clips.push(Clip {
-            pattern: 0,
-            track: 0,
-            bar: 0,
-        });
-        project.automation.push(AutomationClip {
-            target: AutoTarget::ChannelVolume(0),
-            track: 1,
-            bar: 0,
-            bars: 1,
-            points: vec![AutoPoint {
-                tick: 0,
-                value: 0.0,
-            }],
-        });
-        let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
-        let mut send = |command| handle.commands.push(command).ok().unwrap();
-        send(Command::SetSongMode(true));
-        send(Command::Play);
-        let mut out = vec![0.0; 4_800];
-        engine.process(&mut out);
-        assert_eq!(peak(&out), 0.0, "the curve holds the channel silent");
-        send(Command::Stop);
-        send(Command::SetSongMode(false));
-        send(Command::Seek(0));
-        send(Command::Play);
-        let mut out = vec![0.0; 4_800];
-        engine.process(&mut out);
-        assert!(
-            peak(&out) > 0.1,
-            "the pattern plays at the channel's own volume"
-        );
-    }
-}
+mod tests;

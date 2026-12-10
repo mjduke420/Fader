@@ -70,7 +70,7 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
     ui.separator();
     // The step under the playhead, to light up while the pattern plays.
-    let playing_step = (app.is_playing() && !app.view.song_mode)
+    let playing_step = (app.is_playing() && app.view.pattern_mode())
         .then(|| app.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP);
     let mut action = None;
     // Wide enough for one bar's steps without scrolling; longer patterns scroll.

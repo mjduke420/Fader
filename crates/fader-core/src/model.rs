@@ -31,7 +31,15 @@ pub struct Note {
     /// Length in ticks.
     pub len: u32,
     pub pitch: u8,
+    /// Loudness, 1..127.
     pub vel: u8,
+    /// Pan of this note on top of its channel's: -1 (left) .. 1 (right).
+    #[serde(default)]
+    pub pan: f32,
+    /// A slide note makes no sound of its own: it glides the notes already
+    /// playing on its channel to its pitch, over its length.
+    #[serde(default)]
+    pub slide: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,8 +271,80 @@ pub struct ReverbFx {
     pub mix: f32,
 }
 
+pub const EQ_BANDS: usize = 5;
+/// The most a band can boost or cut, in dB.
+pub const EQ_MAX_GAIN: f32 = 18.0;
+pub const EQ_MIN_FREQ: f32 = 20.0;
+pub const EQ_MAX_FREQ: f32 = 20_000.0;
+pub const EQ_MIN_Q: f32 = 0.3;
+pub const EQ_MAX_Q: f32 = 8.0;
+
+/// What an EQ band does around its frequency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EqShape {
+    /// Raises or lowers everything below the frequency.
+    LowShelf,
+    /// Raises or lowers a hump around the frequency.
+    Peak,
+    /// Raises or lowers everything above the frequency.
+    HighShelf,
+}
+
+impl EqShape {
+    pub const ALL: [EqShape; 3] = [EqShape::LowShelf, EqShape::Peak, EqShape::HighShelf];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EqShape::LowShelf => "Low shelf",
+            EqShape::Peak => "Peak",
+            EqShape::HighShelf => "High shelf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EqBand {
+    pub shape: EqShape,
+    /// Hz.
+    pub freq: f32,
+    /// Boost or cut in dB; 0 leaves the sound alone.
+    pub gain: f32,
+    /// Width: low is broad, high is narrow.
+    pub q: f32,
+}
+
+/// A five-band parametric equaliser.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EqFx {
+    pub on: bool,
+    pub bands: [EqBand; EQ_BANDS],
+}
+
+impl Default for EqFx {
+    fn default() -> Self {
+        let band = |shape, freq| EqBand {
+            shape,
+            freq,
+            gain: 0.0,
+            q: 1.0,
+        };
+        Self {
+            on: false,
+            bands: [
+                band(EqShape::LowShelf, 80.0),
+                band(EqShape::Peak, 300.0),
+                band(EqShape::Peak, 1_000.0),
+                band(EqShape::Peak, 3_500.0),
+                band(EqShape::HighShelf, 10_000.0),
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackFx {
+    #[serde(default)]
+    pub eq: EqFx,
     pub filter: FilterFx,
     pub delay: DelayFx,
     pub reverb: ReverbFx,
@@ -273,6 +353,7 @@ pub struct TrackFx {
 impl Default for TrackFx {
     fn default() -> Self {
         Self {
+            eq: EqFx::default(),
             filter: FilterFx {
                 on: false,
                 cutoff: 2000.0,

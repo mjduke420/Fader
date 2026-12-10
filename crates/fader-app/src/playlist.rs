@@ -180,7 +180,7 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
         );
     }
     automation_clips::draw(ui, &painter, &app.project, grid);
-    if app.is_playing() && app.view.song_mode {
+    if app.is_playing() && app.view.song_mode && !app.view.live {
         let tick = app.shared.tick.load(Ordering::Relaxed);
         let x = grid.origin.x + tick as f32 / TICKS_PER_BAR as f32 * BAR_WIDTH;
         painter.vline(x, rect.y_range(), theme::stroke(1.5, theme::PLAYHEAD));

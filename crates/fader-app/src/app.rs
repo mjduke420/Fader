@@ -6,7 +6,7 @@ use crate::browser::BrowserState;
 use crate::config::Config;
 use crate::piano_roll::PianoState;
 use crate::playlist::PlaylistState;
-use crate::{browser, input, mixer, panels, piano_roll, playlist, rack, theme, toolbar};
+use crate::{browser, input, live, mixer, panels, piano_roll, playlist, rack, theme, toolbar};
 use eframe::egui;
 use fader_core::library;
 use fader_core::{
@@ -16,8 +16,8 @@ use fader_engine::{
     render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
-    light_message, pad_action, pad_hit, pad_lights, shift_message, DawLink, MidiHub, PadAction,
-    PadMode, PadState, PadView, Target, PAD_COUNT,
+    layout_message, layout_report, light_message, pad_action, pad_hit, pad_lights, shift_message,
+    DawLink, MidiHub, PadAction, PadMode, PadState, PadView, Target, PAD_COUNT,
 };
 use rtrb::{Consumer, Producer};
 use std::collections::{HashMap, VecDeque};
@@ -46,21 +46,13 @@ pub const FLASH_TIME: Duration = Duration::from_millis(180);
 /// What the MIDI thread tells the interface.
 pub enum MidiEvent {
     /// Every message as it arrived, for the monitor and the log.
-    Seen {
-        daw: bool,
-        message: [u8; 3],
-    },
+    Seen { daw: bool, message: [u8; 3] },
     /// A message to act on: a key, a knob, a button, or a note a pad plays.
-    Message {
-        daw: bool,
-        message: [u8; 3],
-    },
-    PadMode(PadMode),
+    Message { daw: bool, message: [u8; 3] },
+    /// The pads changed mode; `on_controller` says the controller did it itself.
+    PadMode { mode: PadMode, on_controller: bool },
     /// A pad went down or came up.
-    Pad {
-        pad: usize,
-        pressed: bool,
-    },
+    Pad { pad: usize, pressed: bool },
     /// A pad asked to toggle a step of the selected channel.
     Step(usize),
 }
@@ -70,6 +62,9 @@ pub struct View {
     pub selected: usize,
     pub pattern: usize,
     pub song_mode: bool,
+    /// Live mode: each channel loops a pattern of its own. Comes before
+    /// `song_mode` when both are set.
+    pub live: bool,
     pub recording: bool,
     pub show_rack: bool,
     pub show_piano: bool,
@@ -77,7 +72,16 @@ pub struct View {
     pub show_channel: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
+    /// The selected mixer track's EQ is open in its own window.
+    pub eq_popped: bool,
     pub status: String,
+}
+
+impl View {
+    /// Pattern mode: the current pattern loops, with every channel in it.
+    pub fn pattern_mode(&self) -> bool {
+        !self.song_mode && !self.live
+    }
 }
 
 /// A key being held while recording.
@@ -120,6 +124,8 @@ pub struct FaderApp {
     pub played: HashMap<usize, Instant>,
     /// The pad lights as last sent to the controller.
     lights_sent: Option<[u8; PAD_COUNT]>,
+    /// The pad mode last announced, so a repeat does not reopen windows.
+    pad_mode_shown: Option<PadMode>,
     midi_log: Option<std::fs::File>,
     midi_tx: Sender<MidiEvent>,
     /// The engine's sample rate, and how many mixer tracks it has effect
@@ -132,7 +138,7 @@ pub struct FaderApp {
     _audio: Option<AudioOut>,
     samples: HashMap<PathBuf, Option<Arc<Sample>>>,
     sent_project: Option<Project>,
-    sent_transport: Option<(bool, usize)>,
+    sent_transport: Option<(bool, bool, usize)>,
     committed: Project,
     undo: Vec<Project>,
     redo: Vec<Project>,
@@ -178,6 +184,7 @@ impl FaderApp {
                 selected: 0,
                 pattern: 0,
                 song_mode: false,
+                live: false,
                 recording: false,
                 show_rack: true,
                 show_piano: true,
@@ -185,6 +192,7 @@ impl FaderApp {
                 show_channel: false,
                 show_midi: false,
                 mixer_selected: 0,
+                eq_popped: false,
                 status,
             },
             config,
@@ -205,6 +213,7 @@ impl FaderApp {
             pad_held: [false; PAD_COUNT],
             played: HashMap::new(),
             lights_sent: None,
+            pad_mode_shown: None,
             midi_log,
             midi_tx,
             fx_rate: handle.rate,
@@ -244,6 +253,7 @@ impl FaderApp {
         self.view.recording = !self.view.recording;
         if self.view.recording {
             self.view.song_mode = false;
+            self.view.live = false;
             if !self.is_playing() {
                 self.toggle_play();
             }
@@ -563,10 +573,11 @@ impl FaderApp {
         self.shared
             .selected_channel
             .store(self.view.selected, Ordering::Relaxed);
-        let transport = (self.view.song_mode, self.view.pattern);
+        let transport = (self.view.song_mode, self.view.live, self.view.pattern);
         if self.sent_transport != Some(transport) {
             self.send(Command::SetSongMode(transport.0));
-            self.send(Command::SetPattern(transport.1));
+            self.send(Command::SetLive(transport.1));
+            self.send(Command::SetPattern(transport.2));
             self.sent_transport = Some(transport);
         }
         // Effect state for new mixer tracks is built here, off the audio thread.
@@ -628,6 +639,7 @@ impl eframe::App for FaderApp {
         rack::show(self, ctx);
         piano_roll::show(self, ctx);
         mixer::show(self, ctx);
+        live::show(self, ctx);
         panels::channel_settings(self, ctx);
         panels::midi_settings(self, ctx);
         self.clamp_selection();
@@ -690,6 +702,8 @@ pub fn starter_project(library: &[PathBuf]) -> Project {
             len: 2 * TICKS_PER_STEP,
             pitch,
             vel: 100,
+            pan: 0.0,
+            slide: false,
         };
         project.patterns[0].notes_mut(synth).push(note);
     }

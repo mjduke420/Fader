@@ -2,14 +2,30 @@
 //! hundred), and the selected track's effects and output routing.
 
 use crate::app::FaderApp;
-use crate::{theme, widgets};
+use crate::{eq_editor, theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText, Slider};
 use fader_core::{AutoTarget, TrackFx, MAX_MIXER_TRACKS};
 
 const FADER_HEIGHT: f32 = 110.0;
 const STRIP_WIDTH: f32 = 46.0;
-/// Width of the scrolling row of inserts: room for eight and the Add button.
-const INSERTS_WIDTH: f32 = 480.0;
+/// Room the Add button takes at the end of the row of inserts.
+const ADD_WIDTH: f32 = 56.0;
+/// The row of inserts is never narrower than this, however small the window.
+const MIN_INSERTS_WIDTH: f32 = 200.0;
+/// Width kept for the master strip, the effects panel and the window's edges.
+const AROUND_INSERTS: f32 = 330.0;
+const EQ_WINDOW_SIZE: [f32; 2] = [680.0, 400.0];
+const EQ_WINDOW_MIN: [f32; 2] = [360.0, 240.0];
+/// Height of the band buttons and settings under the EQ graph.
+const EQ_ROWS_HEIGHT: f32 = 56.0;
+
+/// How wide the row of inserts is: as wide as its tracks need, up to what
+/// the screen has room for; past that it scrolls.
+fn inserts_width(inserts: usize, spacing: f32, screen_width: f32) -> f32 {
+    let wanted = inserts as f32 * (STRIP_WIDTH + spacing) + ADD_WIDTH;
+    let room = (screen_width - AROUND_INSERTS).max(MIN_INSERTS_WIDTH);
+    wanted.min(room)
+}
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     let mut open = app.view.show_mixer;
@@ -18,11 +34,19 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
         .default_pos([770.0, 410.0])
         .resizable(false)
         .show(ctx, |ui| {
+            let inserts = app.project.mixer.len().saturating_sub(1);
+            let width = inserts_width(
+                inserts,
+                ui.spacing().item_spacing.x,
+                ctx.screen_rect().width(),
+            );
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| strip(app, ui, 0));
                 ui.separator();
                 egui::ScrollArea::horizontal()
-                    .max_width(INSERTS_WIDTH)
+                    .max_width(width)
+                    .min_scrolled_width(width)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             for track in 1..app.project.mixer.len() {
@@ -36,6 +60,35 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             });
         });
     app.view.show_mixer = open;
+    eq_window(app, ctx);
+}
+
+/// The selected track's EQ in a window of its own, with a bigger graph.
+fn eq_window(app: &mut FaderApp, ctx: &egui::Context) {
+    let track = app.view.mixer_selected;
+    let Some(settings) = app.project.mixer.get_mut(track) else {
+        app.view.eq_popped = false;
+        return;
+    };
+    if !app.view.eq_popped || !settings.fx.eq.on {
+        app.view.eq_popped = false;
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Parametric EQ")
+        .open(&mut open)
+        .default_size(EQ_WINDOW_SIZE)
+        .min_size(EQ_WINDOW_MIN)
+        .resizable(true)
+        .show(ctx, |ui| {
+            ui.label(RichText::new(settings.name.as_str()).color(theme::TEXT_DIM));
+            let room = ui.available_size();
+            let graph = vec2(room.x, (room.y - EQ_ROWS_HEIGHT).max(120.0));
+            ui.push_id(("eq_window", track), |ui| {
+                eq_editor::show(ui, &mut settings.fx.eq, graph);
+            });
+        });
+    app.view.eq_popped = open;
 }
 
 fn add_track(app: &mut FaderApp, ui: &mut egui::Ui) {
@@ -140,7 +193,8 @@ fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize) {
 fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
     ui.set_width(210.0);
     output_picker(app, ui);
-    let Some(settings) = app.project.mixer.get_mut(app.view.mixer_selected) else {
+    let track = app.view.mixer_selected;
+    let Some(settings) = app.project.mixer.get_mut(track) else {
         return;
     };
     ui.horizontal(|ui| {
@@ -148,10 +202,27 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.add(egui::TextEdit::singleline(&mut settings.name).desired_width(110.0));
     });
     let TrackFx {
+        eq,
         filter,
         delay,
         reverb,
     } = &mut settings.fx;
+    let popped = &mut app.view.eq_popped;
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut eq.on, "Parametric EQ");
+        if eq.on {
+            ui.toggle_value(popped, "Pop out")
+                .on_hover_text("Open the EQ in a bigger window of its own");
+        }
+    });
+    if *popped && eq.on {
+        ui.label(RichText::new("Open in its own window.").color(theme::TEXT_DIM));
+    } else {
+        // Each track remembers its own chosen band.
+        ui.push_id(("eq", track), |ui| {
+            ui.add_enabled_ui(eq.on, |ui| eq_editor::show(ui, eq, eq_editor::SMALL));
+        });
+    }
     ui.checkbox(&mut filter.on, "Low-pass filter");
     ui.add_enabled_ui(filter.on, |ui| {
         ui.add(
@@ -178,4 +249,19 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.add(Slider::new(&mut reverb.damp, 0.0..=1.0).text("Damping"));
         ui.add(Slider::new(&mut reverb.mix, 0.0..=1.0).text("Mix"));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mixer_widens_with_its_tracks_until_the_screen_is_full() {
+        let eight = inserts_width(8, 8.0, 1920.0);
+        let twenty = inserts_width(20, 8.0, 1920.0);
+        assert_eq!(eight, 8.0 * 54.0 + ADD_WIDTH);
+        assert!(twenty > eight);
+        assert_eq!(inserts_width(99, 8.0, 1920.0), 1920.0 - AROUND_INSERTS);
+        assert_eq!(inserts_width(99, 8.0, 300.0), MIN_INSERTS_WIDTH);
+    }
 }

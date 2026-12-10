@@ -7,8 +7,9 @@ mod pads;
 
 pub use mapping::{controller_default, realtime, Binding, MidiMap, Realtime, Source, Target};
 pub use pads::{
-    channel_colour, light_message, pad_action, pad_hit, pad_lights, shift_message, PadAction,
-    PadColour, PadMode, PadState, PadView, CHANNEL_COLOUR_COUNT, PAD_COUNT,
+    channel_colour, layout_message, layout_report, light_message, pad_action, pad_hit, pad_lights,
+    shift_message, PadAction, PadColour, PadMode, PadState, PadView, CHANNEL_COLOUR_COUNT,
+    PAD_COUNT,
 };
 
 use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};

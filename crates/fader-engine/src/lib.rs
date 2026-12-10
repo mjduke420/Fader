@@ -8,7 +8,8 @@ mod sample;
 mod voice;
 
 pub use engine::{
-    midi_note_target, render_offline, Command, Engine, EngineHandle, Garbage, Shared, Snapshot,
+    midi_note_target, render_offline, Command, Engine, EngineHandle, Garbage, LiveState, Queued,
+    Shared, Snapshot,
 };
-pub use fx::FxState;
+pub use fx::{eq_response_db, FxState};
 pub use sample::{write_flac, write_wav, Sample};

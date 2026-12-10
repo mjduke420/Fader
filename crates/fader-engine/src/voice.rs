@@ -28,6 +28,14 @@ pub struct Voice {
     /// Start order, for stealing the oldest voice.
     pub age: u64,
     gain: f32,
+    /// The note's own pan, added to its channel's.
+    pan: f32,
+    /// Semitones the note has been slid from its pitch, where the slide is
+    /// heading, how fast in semitones a frame, and frames until it starts.
+    bend: f32,
+    bend_target: f32,
+    bend_rate: f32,
+    bend_wait: u32,
     /// Frames to wait before sounding (sample-accurate starts inside a block).
     delay: u32,
     /// Frames until release; `None` while a live key is held.
@@ -47,6 +55,7 @@ pub struct NoteStart {
     pub pitch: u8,
     pub src: u8,
     pub vel: u8,
+    pub pan: f32,
     pub delay: u32,
     pub hold: Option<u32>,
     pub live: bool,
@@ -72,6 +81,11 @@ impl Voice {
             released: false,
             age: 0,
             gain: 0.0,
+            pan: 0.0,
+            bend: 0.0,
+            bend_target: 0.0,
+            bend_rate: 0.0,
+            bend_wait: 0,
             delay: 0,
             hold: None,
             pos: 0.0,
@@ -95,6 +109,11 @@ impl Voice {
             released: false,
             age,
             gain: (note.vel as f32 / 127.0).powf(1.5),
+            pan: note.pan,
+            bend: 0.0,
+            bend_target: 0.0,
+            bend_rate: 0.0,
+            bend_wait: 0,
             delay: note.delay,
             hold: note.hold,
             pos: 0.0,
@@ -106,6 +125,29 @@ impl Voice {
             ic2: 0.0,
             rng: seed,
         };
+    }
+
+    /// Glides the note to `semitones` away from its own pitch over `frames`
+    /// frames, starting after `delay` frames, and leaves it there.
+    pub fn slide_by(&mut self, semitones: f32, delay: u32, frames: u32) {
+        self.bend_target = semitones;
+        self.bend_rate = (self.bend_target - self.bend).abs() / frames.max(1) as f32;
+        self.bend_wait = delay;
+    }
+
+    /// Semitones from its own pitch that the note is sliding to.
+    #[cfg(test)]
+    pub fn slide_target(&self) -> f32 {
+        self.bend_target
+    }
+
+    /// Moves a slide on by `frames` frames; returns the pitch ratio it gives.
+    fn advance_slide(&mut self, frames: u32) -> f32 {
+        let moving = frames.saturating_sub(self.bend_wait);
+        self.bend_wait = self.bend_wait.saturating_sub(frames);
+        let step = self.bend_rate * moving as f32;
+        self.bend += (self.bend_target - self.bend).clamp(-step, step);
+        2f32.powf(self.bend / 12.0)
     }
 
     /// Adds this voice's next `out.len() / 2` frames to `out` (interleaved stereo).
@@ -122,7 +164,8 @@ impl Voice {
         } else {
             channel.volume * self.gain
         };
-        let (left, right) = pan_gains(channel.pan);
+        let (left, right) = pan_gains(channel.pan + self.pan);
+        let pitch_ratio = pitch_ratio * self.advance_slide((out.len() / 2) as u32);
         let gains = (volume * left, volume * right);
         match (&channel.instrument, sample) {
             (Instrument::Sampler(params), Some(sample)) => {
@@ -316,5 +359,38 @@ mod tests {
                 assert!(v.abs() <= 1.3, "{wave:?} gave {v}");
             }
         }
+    }
+
+    #[test]
+    fn a_slide_glides_to_the_new_pitch_and_stays_there() {
+        let channel = Channel::synth("Lead");
+        let mut voice = Voice::idle();
+        let note = NoteStart {
+            channel: 0,
+            pitch: 60,
+            src: 60,
+            vel: 100,
+            pan: 0.0,
+            delay: 0,
+            hold: None,
+            live: false,
+        };
+        voice.start(&note, 1);
+        voice.slide_by(12.0, 100, 1_000);
+        let mut out = [0.0; 200];
+        voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+        assert_eq!(voice.bend, 0.0, "the slide has not started yet");
+        for _ in 0..5 {
+            voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+        }
+        assert!(
+            voice.bend > 5.0 && voice.bend < 7.0,
+            "halfway: {}",
+            voice.bend
+        );
+        for _ in 0..10 {
+            voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+        }
+        assert_eq!(voice.bend, 12.0);
     }
 }

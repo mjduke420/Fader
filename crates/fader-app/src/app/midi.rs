@@ -23,6 +23,13 @@ impl FaderApp {
             let _ = to_ui.send(MidiEvent::Seen { daw, message });
             if let Some(held) = shift_message(message) {
                 pads.set_shift(held);
+            } else if let Some(mode) = layout_report(message).filter(|_| daw) {
+                // Shift and a pad on the controller: it has switched layout.
+                pads.set_mode(mode);
+                let _ = to_ui.send(MidiEvent::PadMode {
+                    mode,
+                    on_controller: true,
+                });
             } else if let Some((pad, velocity)) = pad_hit(daw, message) {
                 let _ = to_ui.send(MidiEvent::Pad {
                     pad,
@@ -37,8 +44,12 @@ impl FaderApp {
                         });
                     }
                     PadAction::SwitchMode(mode) => {
+                        // The controller did not switch itself, so it is told to.
                         pads.set_mode(mode);
-                        let _ = to_ui.send(MidiEvent::PadMode(mode));
+                        let _ = to_ui.send(MidiEvent::PadMode {
+                            mode,
+                            on_controller: false,
+                        });
                     }
                     PadAction::Step(pad) => {
                         let _ = to_ui.send(MidiEvent::Step(pad));
@@ -58,7 +69,13 @@ impl FaderApp {
         }
         if self.config.flkey_daw_mode {
             match DawLink::open() {
-                Ok(link) => self.daw_link = link,
+                Ok(mut link) => {
+                    // Start the controller's pads in the mode Fader is in.
+                    if let Some(link) = &mut link {
+                        let _ = link.send(layout_message(self.pads.mode()));
+                    }
+                    self.daw_link = link;
+                }
                 Err(e) => self.view.status = format!("FLkey DAW mode failed: {e}"),
             }
         }
@@ -99,10 +116,11 @@ impl FaderApp {
             return;
         };
         let (pattern, selected) = (self.view.pattern, self.view.selected);
-        let playhead = (self.shared.playing.load(Ordering::Relaxed) && !self.view.song_mode)
+        let playhead = (self.shared.playing.load(Ordering::Relaxed) && self.view.pattern_mode())
             .then(|| (self.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP) as usize);
+        let mode = self.pads.mode();
         let lights = pad_lights(&PadView {
-            mode: self.pads.mode(),
+            mode,
             colours: std::array::from_fn(|pad| {
                 (pad < self.project.channels.len()).then(|| self.project.channel_colour(pad))
             }),
@@ -113,7 +131,7 @@ impl FaderApp {
         });
         for (pad, &colour) in lights.iter().enumerate() {
             if self.lights_sent.is_none_or(|sent| sent[pad] != colour)
-                && link.send(light_message(pad, colour)).is_err()
+                && link.send(light_message(mode, pad, colour)).is_err()
             {
                 // The controller has gone; try again after a rescan.
                 self.daw_link = None;
@@ -124,8 +142,21 @@ impl FaderApp {
     }
 
     /// Switches what the pads do, and brings up the window they then work on.
-    pub fn set_pad_mode(&mut self, mode: PadMode) {
+    /// `on_controller` says the controller made the switch itself; otherwise
+    /// it is told to follow.
+    pub fn set_pad_mode(&mut self, mode: PadMode, on_controller: bool) {
         self.pads.set_mode(mode);
+        // The pads have different notes in each layout, so light them afresh.
+        self.lights_sent = None;
+        if !on_controller {
+            if let Some(link) = &mut self.daw_link {
+                let _ = link.send(layout_message(mode));
+            }
+        }
+        // The controller repeats its layout back; that is not a new choice.
+        if self.pad_mode_shown.replace(mode) == Some(mode) {
+            return;
+        }
         match mode {
             PadMode::Rack | PadMode::Sequencer => self.view.show_rack = true,
             PadMode::Instrument => self.view.show_channel = true,

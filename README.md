@@ -7,10 +7,11 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 ## What it does
 
 - **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern. Each channel has a colour (click it to change), drag samples in from the browser, and **+** adds a channel.
-- **Piano roll** per channel: click to add, drag to move, drag the right edge to resize, right-click to delete.
+- **Piano roll** per channel: click to add, drag to move, drag the right edge to lengthen or shorten, right-click to delete. Zoom with the − / + buttons or Ctrl + wheel; **Snap** goes down to 1/64 notes. **Slide** notes (or Shift-click a note) glide the playing note to a new pitch. The lane underneath sets each note's volume or pan.
 - **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist. Clips take the colour of the channel they play. Right-click a clip to rename its pattern, split it into one clip per channel, or delete it; right-click a track to name it.
 - **Automation**: right-click a knob, fader or mute light and choose **Automate** to put its curve on the playlist. Click to add points, drag them, drag the title to move the clip and its right end to stretch it. Curves play in SONG mode and in exports.
-- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
+- **Live mode** (the **LIVE** button beside PAT and SONG): the rack channels sit side by side with the patterns in rows under them. Click a cell to loop that pattern on that channel, or the ▶ at the left of a row to launch the whole row; changes take over at the next bar. Each channel has a stop button, and double-clicking a cell opens it in the piano roll.
+- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
 - **Instruments**: a sampler (WAV, FLAC, OGG, MP3) and a three-oscillator synth.
 - **Browser** over your sample folders with search; click to preview, double-click to add as a channel.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
@@ -53,7 +54,9 @@ Keys, the pitch strip and the modulation strip work straight away. The
 modulation strip adds vibrato; the pitch strip bends up to two semitones.
 
 **Pads.** Hold Shift and press one of the first three pads (top row, from the
-left) to pick what the pads do. The toolbar's **Pads** buttons do the same.
+left) to pick what the pads do. The FLkey switches its own pad layout and
+tells Fader, which follows. The toolbar's **Pads** buttons do the same and
+switch the FLkey with them.
 
 | Shift + pad | Mode | The pads then |
 | --- | --- | --- |

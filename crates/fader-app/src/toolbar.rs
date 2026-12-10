@@ -58,7 +58,7 @@ fn pad_modes(app: &mut FaderApp, ui: &mut egui::Ui) {
             .on_hover_text(hint)
             .clicked()
         {
-            app.set_pad_mode(mode);
+            app.set_pad_mode(mode, false);
         }
     }
 }
@@ -125,10 +125,27 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
 }
 
 fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
-    ui.selectable_value(&mut app.view.song_mode, false, "PAT")
-        .on_hover_text("Play the current pattern (L)");
-    ui.selectable_value(&mut app.view.song_mode, true, "SONG")
-        .on_hover_text("Play the playlist (L)");
+    let modes = [
+        ("PAT", false, false, "Play the current pattern (L)"),
+        ("SONG", true, false, "Play the playlist (L)"),
+        (
+            "LIVE",
+            false,
+            true,
+            "Each channel loops a pattern of its own; launch them from the Live window",
+        ),
+    ];
+    for (label, song, live, hint) in modes {
+        let chosen = app.view.live == live && (live || app.view.song_mode == song);
+        if ui
+            .selectable_label(chosen, label)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            app.view.song_mode = song;
+            app.view.live = live;
+        }
+    }
     let playing = app.is_playing();
     let (label, colour) = if playing {
         ("Stop", theme::ACCENT)

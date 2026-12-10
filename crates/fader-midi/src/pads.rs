@@ -12,17 +12,20 @@ pub const PAD_COUNT: usize = 16;
 const DRUM_LAYOUT: [u8; PAD_COUNT] = [
     40, 41, 42, 43, 48, 49, 50, 51, 36, 37, 38, 39, 44, 45, 46, 47,
 ];
-/// Notes the pads send on the controller's DAW port, top row first.
-const DAW_LAYOUT: [u8; PAD_COUNT] = [
-    96, 97, 98, 99, 100, 101, 102, 103, 112, 113, 114, 115, 116, 117, 118, 119,
-];
+/// On the controller's DAW port each pad layout has its own notes: the top
+/// row counts up from a base note and the bottom row sits 16 above it.
+const DAW_ROW_STEP: u8 = 0x10;
+const PADS_PER_ROW: u8 = 8;
+/// The control change, on MIDI channel 16, with which the controller says
+/// which pad layout it is in, and with which it can be told to change.
+const LAYOUT_STATUS: u8 = 0xBF;
+const LAYOUT_CC: u8 = 3;
 const DRUM_CHANNEL: u8 = 9;
 /// The engine plays notes from here up on the drum channel as rack channels.
 const RACK_BASE_NOTE: u8 = 36;
 /// The note of the bottom-left pad in instrument mode.
 const INSTRUMENT_BASE_NOTE: u8 = 60;
-/// The Shift button: a control change on MIDI channel 16.
-const SHIFT_STATUS: u8 = 0xBF;
+/// The Shift button: control change 108 (seen on MIDI channel 1 on an FLkey Mini).
 const SHIFT_CC: u8 = 108;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +47,24 @@ impl PadMode {
             PadMode::Rack => "Channel rack",
             PadMode::Instrument => "Instrument",
             PadMode::Sequencer => "Sequencer",
+        }
+    }
+
+    /// The number the controller uses for this mode's pad layout.
+    fn layout(self) -> u8 {
+        match self {
+            PadMode::Rack => 2,
+            PadMode::Instrument => 9,
+            PadMode::Sequencer => 11,
+        }
+    }
+
+    /// The note of the top-left pad on the DAW port in this mode's layout.
+    fn daw_base(self) -> u8 {
+        match self {
+            PadMode::Rack => 0x60,
+            PadMode::Instrument => 0x40,
+            PadMode::Sequencer => 0x20,
         }
     }
 
@@ -175,13 +196,33 @@ pub fn pad_lights(view: &PadView) -> [u8; PAD_COUNT] {
 }
 
 /// The message that sets one pad's light, for the controller's DAW port.
-pub fn light_message(pad: usize, colour: u8) -> [u8; 3] {
-    [0x90, DAW_LAYOUT[pad % PAD_COUNT], colour & 0x7F]
+/// Lights are addressed by the pad's note in the layout the controller is in.
+pub fn light_message(mode: PadMode, pad: usize, colour: u8) -> [u8; 3] {
+    let pad = (pad % PAD_COUNT) as u8;
+    let note = mode.daw_base() + pad % PADS_PER_ROW + DAW_ROW_STEP * (pad / PADS_PER_ROW);
+    [0x90, note, colour & 0x7F]
+}
+
+/// The message that puts the controller's pads in a mode's layout.
+pub fn layout_message(mode: PadMode) -> [u8; 3] {
+    [LAYOUT_STATUS, LAYOUT_CC, mode.layout()]
+}
+
+/// The pad mode the controller says it switched to (Shift and a pad, on the
+/// controller itself). `None` for other messages and for layouts Fader has
+/// no mode for.
+pub fn layout_report(message: [u8; 3]) -> Option<PadMode> {
+    if message[0] != LAYOUT_STATUS || message[1] != LAYOUT_CC {
+        return None;
+    }
+    PadMode::ALL
+        .into_iter()
+        .find(|mode| mode.layout() == message[2])
 }
 
 /// Whether a message is the Shift button, and if so whether it is held.
 pub fn shift_message(message: [u8; 3]) -> Option<bool> {
-    (message[0] == SHIFT_STATUS && message[1] == SHIFT_CC).then_some(message[2] > 0)
+    (message[0] & 0xF0 == 0xB0 && message[1] == SHIFT_CC).then_some(message[2] > 0)
 }
 
 /// The pad a note message comes from, and its velocity (0 for a release).
@@ -193,14 +234,16 @@ pub fn pad_hit(daw: bool, message: [u8; 3]) -> Option<(usize, u8)> {
         0x80 => 0,
         _ => return None,
     };
-    let layout = if daw {
-        &DAW_LAYOUT
-    } else if status & 0x0F == DRUM_CHANNEL {
-        &DRUM_LAYOUT
-    } else {
+    if daw {
+        // Any of the three layouts: rows start at 0x20, 0x40 or 0x60.
+        let (row, column) = (note / DAW_ROW_STEP, note % DAW_ROW_STEP);
+        let known = (2..=7).contains(&row) && column < PADS_PER_ROW;
+        return known.then(|| ((column + PADS_PER_ROW * (row % 2)) as usize, velocity));
+    }
+    if status & 0x0F != DRUM_CHANNEL {
         return None;
-    };
-    let pad = layout.iter().position(|&n| n == note)?;
+    }
+    let pad = DRUM_LAYOUT.iter().position(|&n| n == note)?;
     Some((pad, velocity))
 }
 
@@ -257,6 +300,27 @@ mod tests {
         assert_eq!(pad_hit(false, [0x99, 60, 100]), None);
         assert_eq!(pad_hit(false, [0xB9, 40, 100]), None);
         assert_eq!(pad_hit(true, [0x90, 60, 100]), None);
+        assert_eq!(pad_hit(true, [0x90, 0x18, 100]), None);
+    }
+
+    #[test]
+    fn pads_are_read_in_every_layout_of_the_daw_port() {
+        assert_eq!(pad_hit(true, [0x90, 0x40, 100]), Some((0, 100)));
+        assert_eq!(pad_hit(true, [0x90, 0x51, 100]), Some((9, 100)));
+        assert_eq!(pad_hit(true, [0x90, 0x21, 100]), Some((1, 100)));
+        assert_eq!(pad_hit(true, [0x90, 0x37, 0]), Some((15, 0)));
+    }
+
+    #[test]
+    fn the_controller_reports_and_takes_its_pad_layout() {
+        assert_eq!(layout_report([0xBF, 3, 2]), Some(PadMode::Rack));
+        assert_eq!(layout_report([0xBF, 3, 9]), Some(PadMode::Instrument));
+        assert_eq!(layout_report([0xBF, 3, 11]), Some(PadMode::Sequencer));
+        assert_eq!(layout_report([0xBF, 3, 5]), None, "custom layout");
+        assert_eq!(layout_report([0xBF, 21, 2]), None);
+        for mode in PadMode::ALL {
+            assert_eq!(layout_report(layout_message(mode)), Some(mode));
+        }
     }
 
     #[test]
@@ -311,7 +375,9 @@ mod tests {
     fn shift_is_a_control_change_on_channel_sixteen() {
         assert_eq!(shift_message([0xBF, 108, 127]), Some(true));
         assert_eq!(shift_message([0xBF, 108, 0]), Some(false));
-        assert_eq!(shift_message([0xB0, 108, 127]), None);
+        assert_eq!(shift_message([0xB0, 108, 127]), Some(true));
+        assert_eq!(shift_message([0xB0, 107, 127]), None);
+        assert_eq!(shift_message([0x90, 108, 127]), None);
     }
 
     #[test]
@@ -376,7 +442,9 @@ mod tests {
 
     #[test]
     fn light_messages_address_pads_by_their_daw_port_note() {
-        assert_eq!(light_message(0, 5), [0x90, 96, 5]);
-        assert_eq!(light_message(15, 21), [0x90, 119, 21]);
+        assert_eq!(light_message(PadMode::Rack, 0, 5), [0x90, 0x60, 5]);
+        assert_eq!(light_message(PadMode::Rack, 15, 21), [0x90, 0x77, 21]);
+        assert_eq!(light_message(PadMode::Instrument, 8, 3), [0x90, 0x50, 3]);
+        assert_eq!(light_message(PadMode::Sequencer, 1, 3), [0x90, 0x21, 3]);
     }
 }

@@ -124,6 +124,8 @@ impl Project {
             len: TICKS_PER_STEP,
             pitch: pitch.min(127),
             vel: vel.clamp(1, 127),
+            pan: 0.0,
+            slide: false,
         });
     }
 
@@ -297,6 +299,8 @@ impl Project {
                 len: TICKS_PER_STEP,
                 pitch: ROOT_NOTE,
                 vel: 100,
+                pan: 0.0,
+                slide: false,
             });
         }
     }
@@ -344,6 +348,7 @@ impl Project {
                 for note in notes.iter_mut() {
                     note.pitch = note.pitch.min(127);
                     note.vel = note.vel.clamp(1, 127);
+                    note.pan = finite_or(note.pan, 0.0).clamp(-1.0, 1.0);
                     note.start = note.start.min(max_ticks - 1);
                     note.len = note.len.clamp(1, max_ticks);
                 }
@@ -407,6 +412,11 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 }
 
 fn sanitize_fx(fx: &mut TrackFx) {
+    for band in &mut fx.eq.bands {
+        band.freq = finite_or(band.freq, 1_000.0).clamp(EQ_MIN_FREQ, EQ_MAX_FREQ);
+        band.gain = finite_or(band.gain, 0.0).clamp(-EQ_MAX_GAIN, EQ_MAX_GAIN);
+        band.q = finite_or(band.q, 1.0).clamp(EQ_MIN_Q, EQ_MAX_Q);
+    }
     fx.filter.cutoff = finite_or(fx.filter.cutoff, 2000.0).clamp(20.0, 20_000.0);
     fx.filter.resonance = finite_or(fx.filter.resonance, 0.2).clamp(0.0, 1.0);
     fx.delay.steps = fx.delay.steps.clamp(1, 16);
@@ -582,6 +592,8 @@ mod tests {
             len: u32::MAX,
             pitch: 200,
             vel: 0,
+            pan: 0.0,
+            slide: false,
         };
         *p.patterns[0].notes_mut(0) = vec![wild; MAX_NOTES_PER_CHANNEL + 5];
         p.sanitize();
