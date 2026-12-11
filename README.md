@@ -4,13 +4,17 @@ A pattern-based digital audio workstation, written in
 Rust for Ubuntu (it also builds and runs on Windows). It works with a Novation
 FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 
+![The main window: browser, channel rack, piano roll, playlist, FLkey and channel panels docked together, with the mixer across the bottom](docs/screenshots/main-window.png)
+
+![Live mode: two decks of pattern pads with filter, delay, reverb and volume knobs, and a crossfader between them](docs/screenshots/live-decks.png)
+
 ## What it does
 
 - **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern. Each channel has a colour (click it to change), drag samples in from the browser, and **+** adds a channel.
 - **Piano roll** per channel, with a **Paint / Select** toggle. Select: drag a box or click notes (Shift adds), drag them to move the group, and **Copy / Cut / Paste / Delete / All** (Ctrl+C, Ctrl+X, Ctrl+V, Delete, Ctrl+A); paste goes in at the orange line, straight after what was copied or wherever you click. Paint: click to add, drag to move, drag the right edge to lengthen or shorten, right-click to delete. Zoom with the − / + buttons or Ctrl + wheel; **Snap** goes down to 1/64 notes. **Slide** notes (or Shift-click a note) glide the playing note to a new pitch. The lane underneath sets each note's volume or pan.
 - **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist. Clips take the colour of the channel they play. Right-click a clip to rename its pattern, split it into one clip per channel, or delete it; right-click a track to name it.
 - **Automation**: right-click a knob, fader or mute light and choose **Automate** to put its curve on the playlist. Click to add points, drag them, drag the title to move the clip and its right end to stretch it. Curves play in SONG mode and in exports.
-- **Live mode** (the **LIVE** button beside PAT and SONG): the rack channels sit side by side with the patterns in rows under them. Click a cell to loop that pattern on that channel, or the ▶ at the left of a row to launch the whole row; changes take over at the next bar. Each channel has a stop button, and double-clicking a cell opens it in the piano roll.
+- **Live mode** (the **LIVE** button beside PAT and SONG): two DJ-style decks. Each deck has eight pads holding patterns; a pad plays its whole pattern from the next beat, bar, 2 or 4 bars or phrase (pick under **Launch on**), and both decks can play at once. Each deck has a filter (left low-pass, right high-pass), delay and reverb sends and a volume, and the crossfader blends the two. Right-click a pad to choose its pattern. On the FLkey the top pad row is deck A and the bottom row deck B, knobs 1–4 and 5–8 are the deck knobs, and the mod strip is the crossfader.
 - **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with the **Forge Amp** guitar amp (presets Clean, Crunch, Lead, Djent and Fuzz bass; noise gate, overdrive pedal, two-stage preamp, bass / mid / treble, presence and a 4x12 cabinet), a bitcrusher (bits, rate, mix), a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
 - **Instruments**: a sampler (WAV, FLAC, OGG, MP3), a three-oscillator synth, and a mono **bass synth** (saw or square with a sine sub, a detuned "reese" oscillator, a 24 dB resonant filter with its own envelope, drive, and glide between overlapping notes).
 - **Fader Kit**: Fader's own drums and instruments, synthesised from scratch and written to `~/Fader/Library/Fader Kit` on first start: kick, boom, snare, clap, hats, ride, crash, rim, toms, cowbell, shaker, and bass pluck, sub bass, electric piano, pluck, saw lead, warm pad, organ and bell. Delete a file and it comes back; replace one and yours is kept.
@@ -94,6 +98,19 @@ pad shows its channel's colour, in instrument mode they are blue, and in
 sequencer mode the selected channel's steps show in its colour with the
 playhead in white. A pad turns white while held. The light messages are also
 taken from the Launchkey guides.
+
+## Render from the command line
+
+`fader-render` renders a saved project's whole song (SONG mode) to WAV or FLAC
+without opening the window, with the same engine as **Export**. Samples are
+found the way the app finds them, under `~/Fader/Library` if their stored path
+has moved. `--defaults` prints a new project and each kind of channel as JSON,
+a starting point for tools that write `.fader` files.
+
+```bash
+cargo build --release -p fader-engine --bin fader-render
+target/release/fader-render song.fader song.wav
+```
 
 ## AI control (MCP)
 

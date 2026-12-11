@@ -29,6 +29,7 @@ impl Project {
                 .collect(),
             automation: Vec::new(),
             track_names: Vec::new(),
+            live: crate::live_set::LiveSet::default(),
         }
     }
 
@@ -251,6 +252,7 @@ impl Project {
                 clip.pattern -= 1;
             }
         }
+        self.live.pattern_removed(index);
     }
 
     pub fn pattern_ticks(&self, pattern: usize) -> u32 {
@@ -315,6 +317,7 @@ impl Project {
                 .push(MixTrack::new(mix_track_name(self.mixer.len())));
         }
         self.sanitize_routing();
+        self.live.sanitize(self.patterns.len());
         self.track_names.truncate(PLAYLIST_TRACKS);
         let names = self
             .track_names

@@ -26,6 +26,10 @@ pub struct Voice {
     /// The key that started a live note, used to match its note-off.
     pub src: u8,
     pub live: bool,
+    /// Live mode: the deck that played the note, if any.
+    pub deck: Option<u8>,
+    /// The deck filter's state for this note, two values per side.
+    pub deck_filter: [f32; 4],
     pub released: bool,
     /// Start order, for stealing the oldest voice.
     pub age: u64,
@@ -58,6 +62,8 @@ pub struct Voice {
 
 /// What starts a voice.
 pub struct NoteStart {
+    /// Live mode: the deck playing the note; `None` everywhere else.
+    pub deck: Option<u8>,
     pub channel: usize,
     pub pitch: u8,
     pub src: u8,
@@ -85,6 +91,8 @@ impl Voice {
             pitch: 0,
             src: 0,
             live: false,
+            deck: None,
+            deck_filter: [0.0; 4],
             released: false,
             age: 0,
             gain: 0.0,
@@ -116,6 +124,8 @@ impl Voice {
             pitch: note.pitch,
             src: note.src,
             live: note.live,
+            deck: note.deck,
+            deck_filter: [0.0; 4],
             released: false,
             age,
             gain: (note.vel as f32 / 127.0).powf(1.5),
@@ -421,6 +431,7 @@ mod tests {
         let channel = Channel::synth("Lead");
         let mut voice = Voice::idle();
         let note = NoteStart {
+            deck: None,
             channel: 0,
             pitch: 60,
             src: 60,

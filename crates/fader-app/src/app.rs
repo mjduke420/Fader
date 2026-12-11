@@ -4,10 +4,12 @@
 use crate::audio::{self, AudioOut};
 use crate::browser::BrowserState;
 use crate::config::Config;
+use crate::dock::{self, Panel};
 use crate::piano_roll::PianoState;
 use crate::playlist::PlaylistState;
-use crate::{browser, input, live, mixer, panels, piano_roll, playlist, rack, theme, toolbar};
+use crate::{input, live, mixer, panels, theme, toolbar};
 use eframe::egui;
+use egui_dock::DockState;
 use fader_control::server::{self as control_server, ControlServer};
 use fader_control::{Response, Transport};
 use fader_core::library;
@@ -18,8 +20,8 @@ use fader_engine::{
     render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
-    layout_message, layout_report, light_message, pad_action, pad_hit, pad_lights, shift_message,
-    DawLink, MidiHub, PadAction, PadMode, PadState, PadView, Target, PAD_COUNT,
+    layout_message, layout_report, light_message, live_pad_lights, pad_action, pad_hit, pad_lights,
+    shift_message, DawLink, MidiHub, PadAction, PadMode, PadState, PadView, Target, PAD_COUNT,
 };
 use rtrb::{Consumer, Producer};
 use std::collections::{HashMap, VecDeque};
@@ -57,6 +59,8 @@ pub enum MidiEvent {
     Pad { pad: usize, pressed: bool },
     /// A pad asked to toggle a step of the selected channel.
     Step(usize),
+    /// Live mode: a pad was pressed; the top row is deck A, the bottom deck B.
+    LivePad(usize),
 }
 
 /// What the interface is showing; not part of the saved project.
@@ -68,14 +72,17 @@ pub struct View {
     /// `song_mode` when both are set.
     pub live: bool,
     pub recording: bool,
+    pub show_browser: bool,
+    pub show_playlist: bool,
     pub show_rack: bool,
     pub show_piano: bool,
     pub show_mixer: bool,
     pub show_channel: bool,
+    pub show_flkey: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
-    /// The selected mixer track's EQ is open in its own window.
-    pub eq_popped: bool,
+    /// Effect windows that are open: which mixer track, which effect.
+    pub fx_windows: Vec<(usize, crate::mixer_fx::FxKind)>,
     pub status: String,
 }
 
@@ -83,6 +90,31 @@ impl View {
     /// Pattern mode: the current pattern loops, with every channel in it.
     pub fn pattern_mode(&self) -> bool {
         !self.song_mode && !self.live
+    }
+
+    /// Whether a docked panel is open.
+    pub fn shown(&self, panel: Panel) -> bool {
+        match panel {
+            Panel::Browser => self.show_browser,
+            Panel::Playlist => self.show_playlist,
+            Panel::Rack => self.show_rack,
+            Panel::PianoRoll => self.show_piano,
+            Panel::Mixer => self.show_mixer,
+            Panel::Channel => self.show_channel,
+            Panel::Flkey => self.show_flkey,
+        }
+    }
+
+    pub fn shown_mut(&mut self, panel: Panel) -> &mut bool {
+        match panel {
+            Panel::Browser => &mut self.show_browser,
+            Panel::Playlist => &mut self.show_playlist,
+            Panel::Rack => &mut self.show_rack,
+            Panel::PianoRoll => &mut self.show_piano,
+            Panel::Mixer => &mut self.show_mixer,
+            Panel::Channel => &mut self.show_channel,
+            Panel::Flkey => &mut self.show_flkey,
+        }
     }
 }
 
@@ -110,9 +142,13 @@ pub struct FaderApp {
     pub learn: Option<Target>,
     pub path: Option<PathBuf>,
     pub browser: BrowserState,
+    /// Where the main window's panels are docked.
+    pub dock: DockState<Panel>,
     pub piano: PianoState,
     pub playlist: PlaylistState,
     pub peaks: Vec<f32>,
+    /// Live mode: each deck's level, falling back slowly like the meters.
+    pub deck_peaks: [f32; fader_core::live_set::DECK_COUNT],
     pub held: HashMap<u8, HeldNote>,
     pub midi_rx: Receiver<MidiEvent>,
     pub pads: Arc<PadState>,
@@ -141,6 +177,8 @@ pub struct FaderApp {
     samples: HashMap<PathBuf, Option<Arc<Sample>>>,
     sent_project: Option<Project>,
     sent_transport: Option<(bool, bool, usize)>,
+    /// Live mode's launch grid and deck gains as last sent to the engine.
+    pub live_sent: Option<crate::live_control::Sent>,
     committed: Project,
     undo: Vec<Project>,
     redo: Vec<Project>,
@@ -157,6 +195,7 @@ mod audio_tools;
 mod midi;
 mod starter;
 
+pub use audio_tools::is_removable_recording;
 pub use starter::starter_project;
 
 impl FaderApp {
@@ -223,13 +262,16 @@ impl FaderApp {
                 song_mode: false,
                 live: false,
                 recording: false,
+                show_browser: true,
+                show_playlist: true,
                 show_rack: true,
                 show_piano: true,
                 show_mixer: true,
-                show_channel: false,
+                show_channel: true,
+                show_flkey: true,
                 show_midi: false,
                 mixer_selected: 0,
-                eq_popped: false,
+                fx_windows: Vec::new(),
                 status,
             },
             config,
@@ -239,9 +281,11 @@ impl FaderApp {
             learn: None,
             path: None,
             browser: BrowserState::default(),
+            dock: dock::default_layout(),
             piano: PianoState::default(),
             playlist: PlaylistState::default(),
             peaks: vec![0.0; MAX_MIXER_TRACKS],
+            deck_peaks: [0.0; fader_core::live_set::DECK_COUNT],
             held: HashMap::new(),
             midi_rx,
             pads: Arc::new(PadState::default()),
@@ -262,10 +306,12 @@ impl FaderApp {
             samples: HashMap::new(),
             sent_project: None,
             sent_transport: None,
+            live_sent: None,
             undo: Vec::new(),
             redo: Vec::new(),
             screenshot: screenshot.map(|path| Screenshot { path, frames: 0 }),
         };
+        app.restore_layout();
         app.connect_midi();
         if let Some(error) = log_error {
             app.view.status = error;
@@ -300,9 +346,17 @@ impl FaderApp {
     }
 
     pub fn send(&mut self, command: Command) {
-        if self.commands.push(command).is_err() {
+        self.try_send(command);
+    }
+
+    /// Hands a command to the audio engine. Returns false when the engine
+    /// is not keeping up and the command was dropped.
+    pub fn try_send(&mut self, command: Command) -> bool {
+        let sent = self.commands.push(command).is_ok();
+        if !sent {
             self.view.status = "The audio engine is not responding.".to_string();
         }
+        sent
     }
 
     pub fn is_playing(&self) -> bool {
@@ -415,6 +469,22 @@ impl FaderApp {
         self.sent_project = None;
         self.browser = BrowserState::default();
         self.save_config();
+    }
+
+    /// Puts the panels back where they were docked last time. A layout that
+    /// cannot be read, or has lost a panel, is replaced by the default.
+    fn restore_layout(&mut self) {
+        let saved = self
+            .config
+            .dock
+            .clone()
+            .and_then(|layout| dock::from_text(&layout));
+        if let Some(layout) = saved {
+            for panel in Panel::ALL {
+                *self.view.shown_mut(panel) = dock::contains(&layout, panel);
+            }
+            self.dock = layout;
+        }
     }
 
     pub fn save_config(&mut self) {
@@ -635,6 +705,9 @@ impl FaderApp {
         for (track, peak) in self.peaks.iter_mut().enumerate() {
             *peak = self.shared.take_peak(track).max(*peak * 0.88);
         }
+        for (deck, peak) in self.deck_peaks.iter_mut().enumerate() {
+            *peak = self.shared.take_deck_peak(deck).max(*peak * 0.88);
+        }
     }
 
     /// Sends the engine whatever changed this frame.
@@ -649,6 +722,7 @@ impl FaderApp {
             self.send(Command::SetPattern(transport.2));
             self.sent_transport = Some(transport);
         }
+        crate::live_control::sync(self);
         // Effect state for new mixer tracks is built here, off the audio thread.
         while self.fx_sent < self.project.mixer.len().min(MAX_MIXER_TRACKS) {
             let fx = Box::new(FxState::new(self.fx_rate));
@@ -705,13 +779,12 @@ impl eframe::App for FaderApp {
         input::handle_midi(self);
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
-        browser::show(self, ctx);
-        playlist::show(self, ctx);
-        rack::show(self, ctx);
-        piano_roll::show(self, ctx);
-        mixer::show(self, ctx);
-        live::show(self, ctx);
-        panels::channel_settings(self, ctx);
+        if self.view.live {
+            live::show(self, ctx);
+        } else {
+            dock::show(self, ctx);
+            mixer::windows(self, ctx);
+        }
         panels::midi_settings(self, ctx);
         self.show_editor(ctx);
         self.clamp_selection();
@@ -724,6 +797,10 @@ impl eframe::App for FaderApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        match dock::to_text(&self.dock) {
+            Ok(layout) => self.config.dock = Some(layout),
+            Err(e) => eprintln!("could not save the panel layout: {e}"),
+        }
         if let Err(e) = self.config.save() {
             eprintln!("{e}");
         }

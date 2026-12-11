@@ -83,9 +83,19 @@ impl PadMode {
 pub struct PadState {
     mode: AtomicU8,
     shift: AtomicBool,
+    /// Live mode: the top row launches deck A's pads, the bottom row deck B's.
+    live: AtomicBool,
 }
 
 impl PadState {
+    pub fn live(&self) -> bool {
+        self.live.load(Ordering::Relaxed)
+    }
+
+    pub fn set_live(&self, on: bool) {
+        self.live.store(on, Ordering::Relaxed);
+    }
+
     pub fn mode(&self) -> PadMode {
         PadMode::from_index(self.mode.load(Ordering::Relaxed))
     }
@@ -195,6 +205,39 @@ pub fn pad_lights(view: &PadView) -> [u8; PAD_COUNT] {
     })
 }
 
+/// What a pad shows in live mode. The number is the palette place of the
+/// pattern's colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePad {
+    Empty,
+    Assigned(usize),
+    /// Waiting for the next launch line; blinks.
+    Queued(usize),
+    Playing(usize),
+}
+
+/// The palette colour of each pad in live mode: a held pad is white, an
+/// assigned pad dim, the playing pad bright and a queued pad blinks with
+/// `blink_on`.
+pub fn live_pad_lights(
+    pads: &[LivePad; PAD_COUNT],
+    held: &[bool; PAD_COUNT],
+    blink_on: bool,
+) -> [u8; PAD_COUNT] {
+    std::array::from_fn(|pad| {
+        if held[pad] {
+            return LED_WHITE;
+        }
+        match pads[pad] {
+            LivePad::Empty => LED_OFF,
+            LivePad::Assigned(place) => channel_colour(place).led + DIM_OFFSET,
+            LivePad::Playing(place) => channel_colour(place).led,
+            LivePad::Queued(place) if blink_on => channel_colour(place).led,
+            LivePad::Queued(_) => LED_OFF,
+        }
+    })
+}
+
 /// The message that sets one pad's light, for the controller's DAW port.
 /// Lights are addressed by the pad's note in the layout the controller is in.
 pub fn light_message(mode: PadMode, pad: usize, colour: u8) -> [u8; 3] {
@@ -284,6 +327,33 @@ pub fn pad_action(mode: PadMode, shift: bool, pad: usize, velocity: u8) -> PadAc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_pads_show_empty_assigned_playing_and_blinking_queued() {
+        let mut pads = [LivePad::Empty; PAD_COUNT];
+        pads[0] = LivePad::Assigned(2);
+        pads[1] = LivePad::Playing(2);
+        pads[2] = LivePad::Queued(2);
+        let held = [false; PAD_COUNT];
+        let on = live_pad_lights(&pads, &held, true);
+        let off = live_pad_lights(&pads, &held, false);
+        let colour = channel_colour(2).led;
+        assert_eq!(on[0], colour + DIM_OFFSET);
+        assert_eq!(on[1], colour);
+        assert_eq!((on[2], off[2]), (colour, LED_OFF), "queued blinks");
+        assert_eq!(on[3], LED_OFF);
+        let mut held = held;
+        held[3] = true;
+        assert_eq!(live_pad_lights(&pads, &held, true)[3], LED_WHITE);
+    }
+
+    #[test]
+    fn live_mode_is_off_until_switched_on() {
+        let state = PadState::default();
+        assert!(!state.live());
+        state.set_live(true);
+        assert!(state.live());
+    }
 
     #[test]
     fn pads_are_numbered_top_row_first_in_both_layouts() {

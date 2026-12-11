@@ -11,41 +11,34 @@ use fader_core::{
 };
 use fader_midi::Target;
 
-pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
-    let mut open = app.view.show_channel;
-    egui::Window::new("Channel settings")
-        .open(&mut open)
-        .default_pos([840.0, 64.0])
-        .resizable(false)
-        .show(ctx, |ui| {
-            let mut browse = false;
-            let mut automate = None;
-            let selected = app.view.selected;
-            let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
-                ui.label("No channel selected.");
-                return;
-            };
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut channel.name);
-            });
-            ui.separator();
-            match &mut channel.instrument {
-                Instrument::Sampler(params) => browse = sampler(ui, params),
-                Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
-                Instrument::Bass(params) => bass(ui, params),
-            }
-            if let Some(target) = automate {
-                app.automate(target);
-            }
-            if browse {
-                let dialog = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS);
-                if let Some(path) = dialog.pick_file() {
-                    app.load_into_selected(&path);
-                }
-            }
-        });
-    app.view.show_channel = open;
+/// The selected channel's settings as a docked panel.
+pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let mut browse = false;
+    let mut automate = None;
+    let selected = app.view.selected;
+    let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
+        ui.label("No channel selected.");
+        return;
+    };
+    ui.horizontal(|ui| {
+        ui.label("Name");
+        ui.text_edit_singleline(&mut channel.name);
+    });
+    ui.separator();
+    match &mut channel.instrument {
+        Instrument::Sampler(params) => browse = sampler(ui, params),
+        Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
+        Instrument::Bass(params) => bass(ui, params),
+    }
+    if let Some(target) = automate {
+        app.automate(target);
+    }
+    if browse {
+        let dialog = rfd::FileDialog::new().add_filter("Audio", &AUDIO_EXTENSIONS);
+        if let Some(path) = dialog.pick_file() {
+            app.load_into_selected(&path);
+        }
+    }
 }
 
 /// Returns true when the user asked to browse for a sample.

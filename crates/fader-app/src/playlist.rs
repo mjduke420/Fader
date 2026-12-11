@@ -72,21 +72,21 @@ impl Grid {
     }
 }
 
-pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    egui::CentralPanel::default().show(ctx, |ui| {
-        let pattern = app
-            .project
-            .patterns
-            .get(app.view.pattern)
-            .map_or("", |p| p.name.as_str());
-        let hint = format!(
-            "PLAYLIST · click to place \"{pattern}\" · drag to move · right-click a clip or track for more"
-        );
-        ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| canvas(app, ui));
-    });
+/// The playlist (song arrangement) as a docked panel.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let pattern = app
+        .project
+        .patterns
+        .get(app.view.pattern)
+        .map_or("", |p| p.name.as_str());
+    let hint = format!(
+        "Click to place \"{pattern}\" · drag to move · right-click a clip or track for more"
+    );
+    ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
+    egui::ScrollArea::both()
+        .id_salt("playlist")
+        .auto_shrink([false, false])
+        .show(ui, |ui| canvas(app, ui));
 }
 
 fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {

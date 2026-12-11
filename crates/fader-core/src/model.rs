@@ -602,4 +602,7 @@ pub struct Project {
     /// Names given to playlist tracks; a missing or blank one is "Track N".
     #[serde(default)]
     pub track_names: Vec<String>,
+    /// Live mode's two decks: their inserts, pads and crossfader.
+    #[serde(default)]
+    pub live: crate::live_set::LiveSet,
 }

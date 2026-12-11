@@ -165,23 +165,8 @@ fn snap(tick: i64, unit: u32) -> u32 {
     (tick.max(0) / unit * unit) as u32
 }
 
-pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    let mut open = app.view.show_piano;
-    let channel = app
-        .project
-        .channels
-        .get(app.view.selected)
-        .map_or("no channel", |c| c.name.as_str());
-    egui::Window::new(format!("Piano roll · {channel}"))
-        .id(egui::Id::new("piano_roll"))
-        .open(&mut open)
-        .default_pos([250.0, 410.0])
-        .default_size([560.0, 460.0])
-        .show(ctx, |ui| body(app, ui));
-    app.view.show_piano = open;
-}
-
-fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
+/// The piano roll as a docked panel, for the selected channel.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     if app.project.channels.is_empty() {
         ui.label("Add a channel to write notes for it.");
         return;

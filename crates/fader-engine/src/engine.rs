@@ -5,13 +5,14 @@
 use crate::fx::FxState;
 use crate::sample::Sample;
 use crate::voice::{pan_gains, NoteStart, Voice};
-use fader_core::{
-    Project, MAX_CHANNELS, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR,
-};
+use fader_core::{Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR};
 
+mod deck;
 mod live;
 mod trigger;
 
+pub use deck::DeckMix;
+use deck::{Biquad, DECKS};
 use live::Slot;
 pub use live::{LiveState, Queued};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -84,19 +85,24 @@ pub enum Command {
     Play,
     Stop,
     SetSongMode(bool),
-    /// Live mode: every channel loops a pattern of its own.
+    /// Live mode: two decks, each looping a whole pattern.
     SetLive(bool),
-    /// Live mode: play a pattern on one channel from the next bar, or stop
-    /// the channel there with `None`.
+    /// Live mode: play a whole pattern on a deck from the next launch line,
+    /// or stop the deck there with `None`.
     Launch {
-        channel: usize,
+        deck: usize,
         pattern: Option<usize>,
     },
-    /// Live mode: play one pattern on every channel that has notes in it,
-    /// and stop the rest, from the next bar.
-    LaunchRow(usize),
-    /// Live mode: stop every channel at the next bar.
+    /// Live mode: stop both decks at the next launch line.
     StopClips,
+    /// Live mode: launched patterns wait for the next multiple of this many
+    /// ticks (a beat, a bar, a phrase). A bar to start with.
+    SetLaunchGrid(u32),
+    /// Live mode: how a deck is mixed (gain, filter and sends).
+    SetDeckMix {
+        deck: usize,
+        mix: DeckMix,
+    },
     SetPattern(usize),
     /// Move the playhead, in ticks.
     Seek(u32),
@@ -136,9 +142,10 @@ pub struct Shared {
     pub tick: AtomicU32,
     /// The rack channel that live MIDI notes play.
     pub selected_channel: AtomicUsize,
-    /// What each channel plays in live mode.
+    /// What each deck plays in live mode.
     pub live: LiveState,
     peaks: [AtomicU32; MAX_MIXER_TRACKS],
+    deck_peaks: [AtomicU32; DECKS],
 }
 
 impl Shared {
@@ -149,7 +156,15 @@ impl Shared {
             selected_channel: AtomicUsize::new(0),
             live: LiveState::new(),
             peaks: std::array::from_fn(|_| AtomicU32::new(0)),
+            deck_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
+    }
+
+    /// The loudest a live deck has been since the last call.
+    pub fn take_deck_peak(&self, deck: usize) -> f32 {
+        self.deck_peaks
+            .get(deck)
+            .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
     }
 
     /// The loudest level on a mixer track since the last call.
@@ -157,6 +172,12 @@ impl Shared {
         self.peaks
             .get(track)
             .map_or(0.0, |p| f32::from_bits(p.swap(0, Ordering::Relaxed)))
+    }
+
+    fn raise_deck_peak(&self, deck: usize, peak: f32) {
+        if let Some(slot) = self.deck_peaks.get(deck) {
+            slot.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        }
     }
 
     fn raise_peak(&self, track: usize, peak: f32) {
@@ -199,8 +220,22 @@ pub struct Engine {
     song_mode: bool,
     /// Live mode, which comes before song mode when both are set.
     live: bool,
-    /// Live mode's pattern for each rack channel.
-    slots: Vec<Slot>,
+    /// Live mode's pattern on each deck.
+    slots: [Slot; DECKS],
+    /// Live mode: ticks between the lines a launched pattern waits for.
+    launch_grid: f64,
+    /// Live mode: how each deck is mixed, and its filter worked out from that.
+    deck_mix: [DeckMix; DECKS],
+    deck_filter: [Option<Biquad>; DECKS],
+    /// One note of a deck at a time is rendered here before its filter,
+    /// gain and sends.
+    scratch: Vec<f32>,
+    /// Each deck's sends: delay then reverb for deck A, then for deck B.
+    sends: Vec<[f32; BLOCK * 2]>,
+    /// The send effects, made ready here so the audio thread never allocates.
+    #[allow(clippy::vec_box)]
+    send_fx: Vec<Box<FxState>>,
+    send_settings: [fader_core::TrackFx; 2],
     pattern: usize,
     /// Playhead in ticks.
     pos: f64,
@@ -236,7 +271,19 @@ impl Engine {
             playing: false,
             song_mode: false,
             live: false,
-            slots: vec![Slot::default(); MAX_CHANNELS],
+            slots: [Slot::default(); DECKS],
+            launch_grid: TICKS_PER_BAR as f64,
+            deck_mix: [DeckMix::default(); DECKS],
+            deck_filter: [None; DECKS],
+            scratch: vec![0.0; BLOCK * 2],
+            sends: vec![[0.0; BLOCK * 2]; DECKS * 2],
+            send_fx: (0..DECKS * 2)
+                .map(|_| Box::new(FxState::new(rate)))
+                .collect(),
+            send_settings: {
+                let (echo, room) = deck::send_effects();
+                [echo, room]
+            },
             pattern: 0,
             pos: 0.0,
             voices: vec![Voice::idle(); MAX_VOICES],
@@ -294,9 +341,9 @@ impl Engine {
         match command {
             Command::SetSnapshot(snapshot) => {
                 let old = std::mem::replace(&mut self.snap, snapshot);
-                let (channels, patterns) = (old.project.channels.len(), old.project.patterns.len());
+                let patterns = old.project.patterns.len();
                 self.discard(Garbage::Snapshot(old));
-                self.fit_live(channels, patterns);
+                self.fit_live(patterns);
             }
             Command::Play => self.playing = true,
             Command::Stop => {
@@ -315,8 +362,14 @@ impl Engine {
                 }
             }
             Command::SetLive(on) => self.set_live(on),
-            Command::Launch { channel, pattern } => self.launch(channel, pattern),
-            Command::LaunchRow(pattern) => self.launch_row(pattern),
+            Command::Launch { deck, pattern } => self.launch(deck, pattern),
+            Command::SetLaunchGrid(ticks) => self.launch_grid = ticks.max(1) as f64,
+            Command::SetDeckMix { deck, mix } => {
+                if deck < DECKS {
+                    self.deck_mix[deck] = mix;
+                    self.deck_filter[deck] = Biquad::for_knob(mix.filter, self.rate);
+                }
+            }
             Command::StopClips => self.stop_clips(),
             Command::SetPattern(index) => self.pattern = index,
             // Live mode has no place to seek to: every channel keeps its own.
@@ -328,6 +381,7 @@ impl Engine {
                 vel,
             } => {
                 let note = NoteStart {
+                    deck: None,
                     channel,
                     pitch,
                     src: pitch,
@@ -349,6 +403,7 @@ impl Engine {
             } => {
                 let hold = Some((seconds.clamp(0.0, 10.0) * self.rate) as u32);
                 let note = NoteStart {
+                    deck: None,
                     channel,
                     pitch,
                     src: pitch,
@@ -397,6 +452,7 @@ impl Engine {
             0x90 if vel > 0 => {
                 let (channel, pitch) = self.midi_target(status & 0x0F, key);
                 let note = NoteStart {
+                    deck: None,
                     channel,
                     pitch,
                     src: key,
@@ -504,6 +560,7 @@ impl Engine {
                             clip.pattern,
                             None,
                             span,
+                            None,
                         );
                     }
                 }
@@ -522,6 +579,7 @@ impl Engine {
                     pattern,
                     None,
                     span,
+                    None,
                 );
             }
             pos += span;
@@ -551,8 +609,50 @@ impl Engine {
                 0
             };
             let ratio = if voice.live { live_ratio } else { 1.0 };
+            let Some(deck) = voice.deck.map(usize::from).filter(|&d| d < DECKS) else {
+                let bus = &mut self.bus[track];
+                voice.render(channel, sample, self.rate, ratio, &mut bus[..frames * 2]);
+                continue;
+            };
+            // A deck's note: through the deck's filter and gain, then into
+            // its insert as usual and out to the deck's sends.
+            let scratch = &mut self.scratch[..frames * 2];
+            scratch.fill(0.0);
+            voice.render(channel, sample, self.rate, ratio, scratch);
+            if let Some(filter) = &self.deck_filter[deck] {
+                filter.run(&mut voice.deck_filter, scratch);
+            }
+            let mix = self.deck_mix[deck];
+            let (echo, rest) = self.sends.split_at_mut(deck * 2 + 1);
+            let echo = &mut echo[deck * 2];
+            let room = &mut rest[0];
             let bus = &mut self.bus[track];
-            voice.render(channel, sample, self.rate, ratio, &mut bus[..frames * 2]);
+            let mut peak = 0.0f32;
+            for i in 0..frames * 2 {
+                let sample = scratch[i] * mix.gain;
+                peak = peak.max(sample.abs());
+                bus[i] += sample;
+                echo[i] += sample * mix.delay;
+                room[i] += sample * mix.reverb;
+            }
+            self.shared.raise_deck_peak(deck, peak);
+        }
+    }
+
+    /// Runs each deck's delay and reverb sends, fully wet, into the master.
+    fn mix_sends(&mut self, frames: usize) {
+        if !self.live {
+            return;
+        }
+        let bpm = self.snap.project.bpm;
+        for (index, send) in self.sends.iter_mut().enumerate() {
+            let buf = &mut send[..frames * 2];
+            let settings = &self.send_settings[index % 2];
+            self.send_fx[index].process(settings, bpm, self.rate, buf);
+            for (master, wet) in self.bus[0][..frames * 2].iter_mut().zip(buf.iter()) {
+                *master += wet;
+            }
+            buf.fill(0.0);
         }
     }
 
@@ -608,6 +708,8 @@ impl Engine {
             }
             self.shared.raise_peak(track, peak);
         }
+        self.mix_sends(frames);
+        let project = &self.snap.project;
         let master = &mut self.bus[0][..frames * 2];
         let settings = &project.mixer[0];
         self.fx[0].process(&settings.fx, project.bpm, self.rate, master);

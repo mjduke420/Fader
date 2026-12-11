@@ -109,18 +109,20 @@ impl MidiMap {
 
 /// What a control does when nothing has been learned for it, following the
 /// layout Novation's keyboards use: knobs 1 to 8 are control changes 21 to
-/// 28 and set the volume of mixer inserts 1 to 8; on MIDI channel 16 the
-/// play, record and up/down buttons send their own control changes.
+/// 28 and set the volume of mixer inserts 1 to 8; the play, record and
+/// up/down buttons send their own control changes. Launchkeys send the
+/// buttons on MIDI channel 16; an FLkey Mini sends them on channel 1.
 pub fn controller_default(message: [u8; 3]) -> Option<(Target, u8)> {
     const KNOBS: std::ops::RangeInclusive<u8> = 21..=28;
-    const BUTTON_CHANNEL: u8 = 15;
+    const BUTTON_CHANNELS: [u8; 2] = [0, 15];
     let (source, value) = MidiMap::control_change(message)?;
+    let button = BUTTON_CHANNELS.contains(&source.channel);
     let target = match source.cc {
         cc if KNOBS.contains(&cc) => Target::MixerVolume(usize::from(cc - KNOBS.start() + 1)),
-        104 if source.channel == BUTTON_CHANNEL => Target::PrevChannel,
-        105 if source.channel == BUTTON_CHANNEL => Target::NextChannel,
-        115 if source.channel == BUTTON_CHANNEL => Target::TogglePlay,
-        117 if source.channel == BUTTON_CHANNEL => Target::ToggleRecord,
+        104 if button => Target::PrevChannel,
+        105 if button => Target::NextChannel,
+        115 if button => Target::TogglePlay,
+        117 if button => Target::ToggleRecord,
         _ => return None,
     };
     Some((target, value))
@@ -210,7 +212,20 @@ mod tests {
             controller_default([0xBF, 104, 127]),
             Some((Target::PrevChannel, 127))
         );
-        assert_eq!(controller_default([0xB0, 115, 127]), None);
+        assert_eq!(controller_default([0xB3, 115, 127]), None);
+    }
+
+    #[test]
+    fn flkey_mini_channel_rack_buttons_arrive_on_channel_one() {
+        // Captured from an FLkey Mini's DAW port: ▲ is CC 104, ▼ is CC 105.
+        assert_eq!(
+            controller_default([0xB0, 104, 127]),
+            Some((Target::PrevChannel, 127))
+        );
+        assert_eq!(
+            controller_default([0xB0, 105, 127]),
+            Some((Target::NextChannel, 127))
+        );
     }
 
     #[test]
