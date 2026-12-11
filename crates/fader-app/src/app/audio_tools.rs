@@ -18,7 +18,34 @@ fn chops_dir() -> Option<PathBuf> {
     recordings_dir().map(|dir| dir.join("Chops"))
 }
 
+/// Whether a library file or folder is one of Fader's own recordings or
+/// chops, which may be moved to the trash from the browser.
+pub fn is_removable_recording(path: &Path) -> bool {
+    let (Some(recordings), Some(chops)) = (recordings_dir(), chops_dir()) else {
+        return false;
+    };
+    fader_core::library::removable(path, &recordings, &[chops])
+}
+
 impl FaderApp {
+    /// Moves a recording, a chop, or a folder of chops to the system trash,
+    /// so it can still be restored. Anything else in the library is refused.
+    pub fn trash_recording(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !is_removable_recording(path) {
+            self.view.status = format!("Only recordings and chops can be deleted ({name})");
+            return;
+        }
+        self.view.status = match trash::delete(path) {
+            Ok(()) => format!("Moved {name} to the trash"),
+            Err(e) => format!("Could not delete {name}: {e}"),
+        };
+        self.browser.refresh();
+    }
+
     pub fn is_recording_audio(&self) -> bool {
         self.recorder.is_some()
     }

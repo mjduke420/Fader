@@ -31,23 +31,20 @@ fn inserts_width(inserts: usize, spacing: f32, screen_width: f32) -> f32 {
     wanted.min(room)
 }
 
-pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    let mut open = app.view.show_mixer;
-    egui::Window::new("Mixer")
-        .open(&mut open)
-        .default_pos([770.0, 410.0])
-        .resizable(false)
-        .show(ctx, |ui| {
-            let inserts = app.project.mixer.len().saturating_sub(1);
-            let width = inserts_width(
-                inserts,
-                ui.spacing().item_spacing.x,
-                ctx.screen_rect().width(),
-            );
+/// The mixer as a docked panel: master, the inserts (scrolling sideways when
+/// they do not fit) and the selected track's effects on the right.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let inserts = app.project.mixer.len().saturating_sub(1);
+    let width = inserts_width(inserts, ui.spacing().item_spacing.x, ui.available_width());
+    egui::ScrollArea::vertical()
+        .id_salt("mixer_panel")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| strip(app, ui, 0));
                 ui.separator();
                 egui::ScrollArea::horizontal()
+                    .id_salt("mixer_inserts")
                     .max_width(width)
                     .min_scrolled_width(width)
                     .auto_shrink([false, true])
@@ -63,7 +60,10 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                 ui.vertical(|ui| effects(app, ui));
             });
         });
-    app.view.show_mixer = open;
+}
+
+/// Windows the mixer opens over the docked panels.
+pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
     eq_window(app, ctx);
 }
 

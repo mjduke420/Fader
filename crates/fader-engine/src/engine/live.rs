@@ -4,7 +4,7 @@
 
 use super::trigger::{trigger, Span};
 use super::Engine;
-use fader_core::{MAX_CHANNELS, PPQ, TICKS_PER_BAR};
+use fader_core::{MAX_CHANNELS, PPQ};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How the shared state writes "nothing" and "stop"; a pattern is its index plus one.
@@ -198,9 +198,10 @@ impl Engine {
             .for_each(|v| v.released = true);
     }
 
-    /// Live mode's sequencing: bar by bar, each channel's own pattern.
+    /// Live mode's sequencing: launch line by launch line (a bar unless the
+    /// grid was changed), each channel looping its own pattern.
     pub(super) fn sequence_live(&mut self, frames: usize) {
-        let bar = TICKS_PER_BAR as f64;
+        let bar = self.launch_grid;
         let ticks_per_frame = self.snap.project.bpm as f64 * PPQ as f64 / (60.0 * self.rate as f64);
         let mut remaining = frames as f64 * ticks_per_frame;
         let mut offset = 0.0;

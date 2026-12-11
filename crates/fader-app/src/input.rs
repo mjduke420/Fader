@@ -3,6 +3,7 @@
 use crate::app::{FaderApp, HeldNote, MidiEvent};
 use crate::piano_roll;
 use eframe::egui::{self, Key};
+use fader_core::live_set::DECK_PADS;
 use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
 use fader_engine::{midi_note_target, Command};
 use fader_midi::{controller_default, realtime, MidiMap, Realtime, Target};
@@ -160,6 +161,10 @@ pub fn handle_midi(app: &mut FaderApp) {
                     *held = pressed;
                 }
             }
+            MidiEvent::LivePad(pad) => {
+                let (deck, slot) = (pad / DECK_PADS, pad % DECK_PADS);
+                crate::live_control::press(app, deck, slot);
+            }
             MidiEvent::Step(pad) => {
                 let (pattern, channel) = (app.view.pattern, app.view.selected);
                 if channel < app.project.channels.len() {
@@ -186,12 +191,11 @@ fn midi_message(app: &mut FaderApp, daw: bool, message: [u8; 3]) {
                 source.channel + 1
             );
             app.save_config();
-        } else if let Some((target, value)) = app
-            .config
-            .midi_map
-            .lookup(message)
-            .or_else(|| controller_default(message))
-        {
+        } else if let Some((target, value)) = app.config.midi_map.lookup(message) {
+            apply_target(app, target, value);
+        } else if app.view.live && crate::live_control::controller(app, message) {
+            // Live mode: knobs work the decks, the mod strip the crossfader.
+        } else if let Some((target, value)) = controller_default(message) {
             apply_target(app, target, value);
         }
     } else if !daw {

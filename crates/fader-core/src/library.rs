@@ -122,6 +122,21 @@ pub fn resolve_sample(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// Whether `path` may be removed from the library: it must exist and sit
+/// strictly inside `root` (Fader's own recordings, never a user's samples),
+/// and be neither `root` nor one of the `protected` folders. Paths are
+/// resolved first, so `..` and links cannot reach outside `root`.
+pub fn removable(path: &Path, root: &Path, protected: &[PathBuf]) -> bool {
+    let (Ok(path), Ok(root)) = (path.canonicalize(), root.canonicalize()) else {
+        return false;
+    };
+    let is_protected = protected
+        .iter()
+        .filter_map(|p| p.canonicalize().ok())
+        .any(|p| p == path);
+    path != root && path.starts_with(&root) && !is_protected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +164,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn only_things_strictly_inside_the_folder_are_removable() {
+        let tmp = TempDir::new("removable");
+        let take = tmp.file("Recordings/take_01.wav");
+        let chop = tmp.file("Recordings/Chops/take_01/take_01_1.wav");
+        let own = tmp.file("Drums/kick.wav");
+        let recordings = tmp.0.join("Recordings");
+        let protected = [recordings.join("Chops")];
+        assert!(removable(&take, &recordings, &protected));
+        assert!(removable(&chop, &recordings, &protected));
+        assert!(removable(chop.parent().unwrap(), &recordings, &protected));
+        // The folders themselves, and anything outside them, stay.
+        assert!(!removable(&recordings, &recordings, &protected));
+        assert!(!removable(
+            &recordings.join("Chops"),
+            &recordings,
+            &protected
+        ));
+        assert!(!removable(&own, &recordings, &protected));
+        // `..` cannot climb out of the folder.
+        let sneaky = recordings.join("../Drums/kick.wav");
+        assert!(!removable(&sneaky, &recordings, &protected));
+        assert!(!removable(
+            &recordings.join("missing.wav"),
+            &recordings,
+            &protected
+        ));
     }
 
     #[test]

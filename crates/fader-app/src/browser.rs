@@ -32,17 +32,17 @@ enum Action {
     Preview(PathBuf),
     AddChannel(PathBuf),
     LoadIntoSelected(PathBuf),
+    /// Move a recording, chop or chop folder to the system trash.
+    Trash(PathBuf),
 }
 
-pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
+/// The sample browser as a docked panel.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut app.browser);
     let mut actions = Vec::new();
     let mut plugin_actions = Vec::new();
-    egui::SidePanel::left("browser")
-        .default_width(230.0)
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.label(RichText::new("BROWSER").color(theme::TEXT_DIM).small());
+    {
+        {
             ui.add(
                 egui::TextEdit::singleline(&mut state.query)
                     .hint_text("Search samples")
@@ -50,6 +50,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             );
             ui.separator();
             egui::ScrollArea::vertical()
+                .id_salt("browser")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     plugin_actions = crate::plugins::list(ui);
@@ -85,7 +86,8 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                         }
                     }
                 });
-        });
+        }
+    }
     app.browser = state;
     for pick in plugin_actions {
         crate::plugins::apply(app, pick);
@@ -96,6 +98,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             Action::Preview(path) => app.preview(&path),
             Action::AddChannel(path) => app.add_sampler_channel(&path),
             Action::LoadIntoSelected(path) => app.load_into_selected(&path),
+            Action::Trash(path) => app.trash_recording(&path),
         }
     }
 }
@@ -107,7 +110,7 @@ fn folder(
     cache: &mut HashMap<PathBuf, Rc<Vec<Entry>>>,
     actions: &mut Vec<Action>,
 ) {
-    egui::CollapsingHeader::new(name)
+    let shown = egui::CollapsingHeader::new(name)
         .id_salt(path)
         .show(ui, |ui| {
             let entries = cache
@@ -125,6 +128,29 @@ fn folder(
                 }
             }
         });
+    // A folder of chops can go to the trash in one go.
+    shown.header_response.context_menu(|ui| {
+        trash_button(ui, path, "Move folder to trash", actions);
+    });
+}
+
+/// Offers to trash `path` when it is one of Fader's own recordings or chops;
+/// samples the user added are never offered. The check runs only while the
+/// menu is open.
+fn trash_button(ui: &mut egui::Ui, path: &Path, label: &str, actions: &mut Vec<Action>) {
+    if !crate::app::is_removable_recording(path) {
+        return;
+    }
+    ui.separator();
+    let button = egui::Button::new(RichText::new(label).color(theme::RECORD));
+    if ui
+        .add(button)
+        .on_hover_text("Recordings and chops only. Restore it from the system trash if needed.")
+        .clicked()
+    {
+        actions.push(Action::Trash(path.to_path_buf()));
+        ui.close_menu();
+    }
 }
 
 /// A sample: click to hear it, double-click to add it as a channel, or drag
@@ -167,5 +193,6 @@ fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
             actions.push(Action::Edit(path.to_path_buf()));
             ui.close_menu();
         }
+        trash_button(ui, path, "Move to trash", actions);
     });
 }

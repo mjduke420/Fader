@@ -97,6 +97,16 @@ pub enum Command {
     LaunchRow(usize),
     /// Live mode: stop every channel at the next bar.
     StopClips,
+    /// Live mode: launched patterns wait for the next multiple of this many
+    /// ticks (a beat, a bar, a phrase). A bar to start with.
+    SetLaunchGrid(u32),
+    /// Live mode: an extra gain on one mixer track, for a deck's volume and
+    /// the crossfader. Leaves the track's own volume alone; ignored outside
+    /// live mode.
+    SetDeckGain {
+        track: usize,
+        gain: f32,
+    },
     SetPattern(usize),
     /// Move the playhead, in ticks.
     Seek(u32),
@@ -201,6 +211,10 @@ pub struct Engine {
     live: bool,
     /// Live mode's pattern for each rack channel.
     slots: Vec<Slot>,
+    /// Live mode: ticks between the lines a launched pattern waits for.
+    launch_grid: f64,
+    /// Live mode: an extra gain per mixer track (decks and crossfader).
+    deck_gain: Vec<f32>,
     pattern: usize,
     /// Playhead in ticks.
     pos: f64,
@@ -237,6 +251,8 @@ impl Engine {
             song_mode: false,
             live: false,
             slots: vec![Slot::default(); MAX_CHANNELS],
+            launch_grid: TICKS_PER_BAR as f64,
+            deck_gain: vec![1.0; MAX_MIXER_TRACKS],
             pattern: 0,
             pos: 0.0,
             voices: vec![Voice::idle(); MAX_VOICES],
@@ -317,6 +333,12 @@ impl Engine {
             Command::SetLive(on) => self.set_live(on),
             Command::Launch { channel, pattern } => self.launch(channel, pattern),
             Command::LaunchRow(pattern) => self.launch_row(pattern),
+            Command::SetLaunchGrid(ticks) => self.launch_grid = ticks.max(1) as f64,
+            Command::SetDeckGain { track, gain } => {
+                if let Some(slot) = self.deck_gain.get_mut(track) {
+                    *slot = gain.clamp(0.0, 2.0);
+                }
+            }
             Command::StopClips => self.stop_clips(),
             Command::SetPattern(index) => self.pattern = index,
             // Live mode has no place to seek to: every channel keeps its own.
@@ -598,7 +620,16 @@ impl Engine {
             let (bus, target) = (&mut bus[..frames * 2], &mut target[..frames * 2]);
             self.fx[track].process(&settings.fx, project.bpm, self.rate, bus);
             let (left, right) = pan_gains(settings.pan);
-            let volume = if settings.mute { 0.0 } else { settings.volume };
+            let deck = if self.live {
+                self.deck_gain[track]
+            } else {
+                1.0
+            };
+            let volume = if settings.mute {
+                0.0
+            } else {
+                settings.volume * deck
+            };
             let mut peak = 0.0f32;
             for (dst, src) in target.chunks_exact_mut(2).zip(bus.chunks_exact(2)) {
                 let (l, r) = (src[0] * volume * left, src[1] * volume * right);

@@ -35,6 +35,13 @@ impl FaderApp {
                     pad,
                     pressed: velocity > 0,
                 });
+                if pads.live() {
+                    // Live mode: pads launch the decks' patterns.
+                    if velocity > 0 {
+                        let _ = to_ui.send(MidiEvent::LivePad(pad));
+                    }
+                    return;
+                }
                 match pad_action(pads.mode(), pads.shift(), pad, velocity) {
                     PadAction::Play(message) => {
                         play(message);
@@ -112,23 +119,22 @@ impl FaderApp {
 
     /// Sends the controller any pad lights that changed since last frame.
     pub(super) fn update_pad_lights(&mut self) {
+        if self.daw_link.is_none() {
+            return;
+        }
+        let mode = self.pads.mode();
+        let lights = if self.view.live {
+            live_pad_lights(
+                &crate::live_control::pad_states(self),
+                &self.pad_held,
+                blink_on(),
+            )
+        } else {
+            self.pattern_pad_lights(mode)
+        };
         let Some(link) = &mut self.daw_link else {
             return;
         };
-        let (pattern, selected) = (self.view.pattern, self.view.selected);
-        let playhead = (self.shared.playing.load(Ordering::Relaxed) && self.view.pattern_mode())
-            .then(|| (self.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP) as usize);
-        let mode = self.pads.mode();
-        let lights = pad_lights(&PadView {
-            mode,
-            colours: std::array::from_fn(|pad| {
-                (pad < self.project.channels.len()).then(|| self.project.channel_colour(pad))
-            }),
-            selected_colour: self.project.channel_colour(selected),
-            steps: std::array::from_fn(|step| self.project.step_on(pattern, selected, step as u32)),
-            playhead,
-            held: self.pad_held,
-        });
         for (pad, &colour) in lights.iter().enumerate() {
             if self.lights_sent.is_none_or(|sent| sent[pad] != colour)
                 && link.send(light_message(mode, pad, colour)).is_err()
@@ -139,6 +145,23 @@ impl FaderApp {
             }
         }
         self.lights_sent = Some(lights);
+    }
+
+    /// The pad lights outside live mode: the rack, instrument or sequencer.
+    fn pattern_pad_lights(&self, mode: PadMode) -> [u8; PAD_COUNT] {
+        let (pattern, selected) = (self.view.pattern, self.view.selected);
+        let playhead = (self.shared.playing.load(Ordering::Relaxed) && self.view.pattern_mode())
+            .then(|| (self.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP) as usize);
+        pad_lights(&PadView {
+            mode,
+            colours: std::array::from_fn(|pad| {
+                (pad < self.project.channels.len()).then(|| self.project.channel_colour(pad))
+            }),
+            selected_colour: self.project.channel_colour(selected),
+            steps: std::array::from_fn(|step| self.project.step_on(pattern, selected, step as u32)),
+            playhead,
+            held: self.pad_held,
+        })
     }
 
     /// Switches what the pads do, and brings up the window they then work on.
@@ -168,4 +191,15 @@ impl FaderApp {
         }
         .to_string();
     }
+}
+
+/// How often a pad waiting for the launch line blinks on the controller.
+const LIVE_BLINK_MS: u128 = 333;
+
+/// Whether blinking pads are lit right now.
+fn blink_on() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    (now / LIVE_BLINK_MS).is_multiple_of(2)
 }

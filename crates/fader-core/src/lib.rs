@@ -3,6 +3,7 @@
 
 pub mod automation;
 pub mod library;
+pub mod live_set;
 pub mod model;
 pub mod note_edit;
 pub mod project;

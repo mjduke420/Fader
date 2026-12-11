@@ -20,17 +20,12 @@ enum RowAction {
     Clone(usize),
 }
 
-pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    let mut open = app.view.show_rack;
-    let window = egui::Window::new("Channel rack")
-        .open(&mut open)
-        .default_pos([250.0, 64.0])
-        .resizable(false)
-        .show(ctx, |ui| body(app, ui));
-    app.view.show_rack = open;
-    if let Some(window) = window {
-        accept_dropped_sample(app, ctx, window.response.rect);
-    }
+/// The channel rack as a docked panel. A sample dropped anywhere on the
+/// panel becomes a new channel.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let area = ui.max_rect();
+    body(app, ui);
+    accept_dropped_sample(app, ui.ctx(), area);
 }
 
 /// A sample dragged from the browser and let go over the rack becomes a new

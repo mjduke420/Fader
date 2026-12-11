@@ -105,13 +105,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             ui.separator();
             pattern_picker(app, ui);
             ui.separator();
-            ui.toggle_value(&mut app.view.show_rack, "Channel rack")
-                .on_hover_text("F6");
-            ui.toggle_value(&mut app.view.show_piano, "Piano roll")
-                .on_hover_text("F7");
-            ui.toggle_value(&mut app.view.show_mixer, "Mixer")
-                .on_hover_text("F9");
-            ui.toggle_value(&mut app.view.show_channel, "Channel");
+            panels_menu(app, ui);
             ui.toggle_value(&mut app.view.show_midi, "MIDI");
             ui.separator();
             pad_modes(app, ui);
@@ -298,4 +292,28 @@ fn pattern_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
     {
         app.project.remove_pattern(app.view.pattern);
     }
+}
+
+/// Shows or hides each docked panel. Closed panels come back beside the
+/// panel used last; drag a tab by its title to move it.
+fn panels_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
+    ui.menu_button("Panels", |ui| {
+        for panel in crate::dock::Panel::ALL {
+            let key = match panel {
+                crate::dock::Panel::Rack => "  F6",
+                crate::dock::Panel::PianoRoll => "  F7",
+                crate::dock::Panel::Mixer => "  F9",
+                _ => "",
+            };
+            ui.checkbox(app.view.shown_mut(panel), format!("{}{key}", panel.title()));
+        }
+        ui.separator();
+        if ui.button("Reset layout").clicked() {
+            app.dock = crate::dock::default_layout();
+            for panel in crate::dock::Panel::ALL {
+                *app.view.shown_mut(panel) = true;
+            }
+            ui.close_menu();
+        }
+    });
 }

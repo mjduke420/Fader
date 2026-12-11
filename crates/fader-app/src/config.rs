@@ -1,7 +1,7 @@
 //! Settings kept between runs: sample library folders and MIDI bindings.
 
 use fader_midi::MidiMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
@@ -14,6 +14,23 @@ pub struct Config {
     /// Ask an FLkey to report its Shift, pad and transport buttons.
     #[serde(default = "enabled")]
     pub flkey_daw_mode: bool,
+    /// Where the main window's panels are docked, written as RON (which,
+    /// unlike JSON, keeps the NaN sizes egui_dock uses for unset areas). An
+    /// unreadable layout falls back to the default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "text_or_nothing"
+    )]
+    pub dock: Option<String>,
+}
+
+/// Reads a field that should be text, treating anything else (such as a
+/// layout saved in an older format) as missing rather than failing the
+/// whole settings file.
+fn text_or_nothing<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(reader)?;
+    Ok(value.as_str().map(str::to_owned))
 }
 
 fn enabled() -> bool {
@@ -26,6 +43,7 @@ impl Default for Config {
             library_dirs: Vec::new(),
             midi_map: MidiMap::default(),
             flkey_daw_mode: true,
+            dock: None,
         }
     }
 }
@@ -93,4 +111,25 @@ fn default_library_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     dirs.extend(home_library());
     dirs.into_iter().filter(|d| d.is_dir()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layout_in_an_old_format_does_not_lose_the_other_settings() {
+        let text = r#"{"library_dirs":["/samples"],"flkey_daw_mode":false,"dock":{"surfaces":[]}}"#;
+        let config: Config = serde_json::from_str(text).expect("config still reads");
+        assert_eq!(config.library_dirs, vec![PathBuf::from("/samples")]);
+        assert!(!config.flkey_daw_mode);
+        assert_eq!(config.dock, None);
+    }
+
+    #[test]
+    fn a_saved_layout_reads_back() {
+        let text = r#"{"dock":"(surfaces: [])"}"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        assert_eq!(config.dock.as_deref(), Some("(surfaces: [])"));
+    }
 }

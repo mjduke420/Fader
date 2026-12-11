@@ -586,3 +586,56 @@ fn a_launch_of_a_pattern_that_is_not_there_is_ignored() {
     assert!(!engine.playing);
     assert_eq!(engine.shared.live.playing(0), None);
 }
+
+#[test]
+fn a_launch_waits_only_for_the_next_beat_when_the_grid_is_a_beat() {
+    let (mut engine, mut handle) = live_engine();
+    handle
+        .commands
+        .push(Command::SetLaunchGrid(fader_core::PPQ))
+        .ok()
+        .unwrap();
+    let launch = |channel, pattern| Command::Launch { channel, pattern };
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    // A little past the first beat line.
+    engine.process(&mut vec![0.0; BAR / 2 + 200]);
+    handle.commands.push(launch(1, Some(1))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2]);
+    assert_eq!(
+        engine.shared.live.playing(1),
+        Some(1),
+        "started on the beat"
+    );
+}
+
+#[test]
+fn a_launch_waits_for_the_bar_by_default() {
+    let (mut engine, mut handle) = live_engine();
+    let launch = |channel, pattern| Command::Launch { channel, pattern };
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2 + 200]);
+    handle.commands.push(launch(1, Some(1))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2]);
+    assert_eq!(engine.shared.live.queued(1), Queued::Play(1));
+}
+
+#[test]
+fn a_deck_gain_of_zero_silences_its_mixer_track_in_live_mode() {
+    let mut project = drum_project(&[0]);
+    // A deck is a mixer insert, never the master.
+    let track = 1;
+    project.channels[0].mixer_track = track;
+    let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
+    handle.commands.push(Command::SetLive(true)).ok().unwrap();
+    let gain = |gain| Command::SetDeckGain { track, gain };
+    handle.commands.push(gain(0.0)).ok().unwrap();
+    handle.commands.push(Command::LaunchRow(0)).ok().unwrap();
+    let mut out = vec![0.0; 2_000];
+    engine.process(&mut out);
+    assert!(peak(&out) < 1e-6, "faded out");
+    handle.commands.push(gain(1.0)).ok().unwrap();
+    // The next loop's hit, one bar on.
+    let mut out = vec![0.0; BAR * 2 + 2_000];
+    engine.process(&mut out);
+    assert!(peak(&out[BAR * 2 - 2_000..]) > 0.1, "faded back in");
+}
