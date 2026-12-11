@@ -58,6 +58,9 @@ impl LaunchGrid {
 pub struct Deck {
     /// The pattern on each pad, if any.
     pub pads: [Option<usize>; DECK_PADS],
+    /// Pads that play their pattern once and then go back to the loop that
+    /// was playing, instead of looping.
+    pub one_shot: [bool; DECK_PADS],
     /// The deck's volume, 0 to 1, before the crossfader.
     pub volume: f32,
     /// -1 is a low-pass all the way down, 0 no filter, 1 a high-pass all the way up.
@@ -71,6 +74,7 @@ impl Default for Deck {
     fn default() -> Self {
         Self {
             pads: [None; DECK_PADS],
+            one_shot: [false; DECK_PADS],
             volume: 1.0,
             filter: 0.0,
             delay: 0.0,
@@ -101,12 +105,16 @@ impl LiveSet {
     /// A pattern was deleted: pads holding it go empty and pads holding a
     /// later one follow it down, so every pad keeps its pattern.
     pub fn pattern_removed(&mut self, index: usize) {
-        for pad in self.decks.iter_mut().flat_map(|d| d.pads.iter_mut()) {
-            *pad = match *pad {
-                Some(p) if p == index => None,
-                Some(p) if p > index => Some(p - 1),
-                other => other,
-            };
+        for deck in &mut self.decks {
+            for (pad, once) in deck.pads.iter_mut().zip(deck.one_shot.iter_mut()) {
+                *pad = match *pad {
+                    Some(p) if p == index => None,
+                    Some(p) if p > index => Some(p - 1),
+                    other => other,
+                };
+                // An empty pad starts as a loop again.
+                *once &= pad.is_some();
+            }
         }
     }
 
@@ -133,6 +141,27 @@ fn finite_in(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// Which deck and which of its pads a controller pad is. The controller's
+/// sixteen pads are numbered top row first, eight to a row; its left half
+/// (pads 1-4 over 9-12) is deck A and its right half (5-8 over 13-16) deck
+/// B, laid out like the decks on screen: each deck's top row is its pads 1
+/// to 4, its bottom row 5 to 8.
+pub fn controller_pad(pad: usize) -> (usize, usize) {
+    const PER_ROW: usize = 8;
+    const PER_DECK_ROW: usize = DECK_PADS / 2;
+    let (row, column) = (pad / PER_ROW, pad % PER_ROW);
+    let deck = (column / PER_DECK_ROW).min(DECK_COUNT - 1);
+    (deck, row * PER_DECK_ROW + column % PER_DECK_ROW)
+}
+
+/// The controller pad for a deck's pad: the opposite of `controller_pad`.
+pub fn pad_on_controller(deck: usize, slot: usize) -> usize {
+    const PER_ROW: usize = 8;
+    const PER_DECK_ROW: usize = DECK_PADS / 2;
+    let (row, column) = (slot / PER_DECK_ROW, slot % PER_DECK_ROW);
+    row * PER_ROW + deck * PER_DECK_ROW + column
 }
 
 /// The gains the crossfader gives decks A and B. Equal power, so the blend
@@ -174,6 +203,24 @@ mod tests {
     }
 
     #[test]
+    fn the_controller_left_half_is_deck_a_and_the_right_half_deck_b() {
+        // Pads 1-4 and 9-12 (counting from 1) are deck A's top and bottom rows.
+        assert_eq!(controller_pad(0), (0, 0));
+        assert_eq!(controller_pad(3), (0, 3));
+        assert_eq!(controller_pad(8), (0, 4));
+        assert_eq!(controller_pad(11), (0, 7));
+        // Pads 5-8 and 13-16 are deck B's.
+        assert_eq!(controller_pad(4), (1, 0));
+        assert_eq!(controller_pad(7), (1, 3));
+        assert_eq!(controller_pad(12), (1, 4));
+        assert_eq!(controller_pad(15), (1, 7));
+        for pad in 0..16 {
+            let (deck, slot) = controller_pad(pad);
+            assert_eq!(pad_on_controller(deck, slot), pad);
+        }
+    }
+
+    #[test]
     fn suggested_pads_are_the_patterns_with_notes() {
         let pads = suggested_pads(&project());
         assert_eq!(&pads[..3], &[Some(0), Some(2), None]);
@@ -183,8 +230,11 @@ mod tests {
     fn deleting_a_pattern_clears_its_pads_and_keeps_the_others_on_theirs() {
         let mut p = project();
         p.live.decks[0].pads[..3].copy_from_slice(&[Some(0), Some(1), Some(2)]);
+        p.live.decks[0].one_shot[1] = true;
+        p.live.decks[0].one_shot[2] = true;
         p.remove_pattern(1);
         assert_eq!(&p.live.decks[0].pads[..3], &[Some(0), None, Some(1)]);
+        assert_eq!(&p.live.decks[0].one_shot[..3], &[false, false, true]);
     }
 
     #[test]
@@ -228,6 +278,7 @@ mod tests {
         assert_eq!(set.decks[0].pads[0], Some(0));
         assert_eq!(set.decks[0].volume, 0.5);
         assert_eq!(set.decks[0].filter, 0.0);
+        assert_eq!(set.decks[0].one_shot, [false; DECK_PADS], "pads loop");
     }
 
     #[test]

@@ -3,7 +3,6 @@
 use crate::app::{FaderApp, HeldNote, MidiEvent};
 use crate::piano_roll;
 use eframe::egui::{self, Key};
-use fader_core::live_set::DECK_PADS;
 use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
 use fader_engine::{midi_note_target, Command};
 use fader_midi::{controller_default, realtime, MidiMap, Realtime, Target};
@@ -161,10 +160,7 @@ pub fn handle_midi(app: &mut FaderApp) {
                     *held = pressed;
                 }
             }
-            MidiEvent::LivePad(pad) => {
-                let (deck, slot) = (pad / DECK_PADS, pad % DECK_PADS);
-                crate::live_control::press(app, deck, slot);
-            }
+            MidiEvent::LivePad { pad, shift } => crate::live_control::pad_pressed(app, pad, shift),
             MidiEvent::Step(pad) => {
                 let (pattern, channel) = (app.view.pattern, app.view.selected);
                 if channel < app.project.channels.len() {
@@ -333,11 +329,20 @@ fn apply_target(app: &mut FaderApp, target: Target, value: u8) {
     }
 }
 
+/// In live mode up and down move through the pattern list instead of the
+/// channels, which the decks do not use.
+fn browsing(app: &FaderApp) -> bool {
+    app.view.live
+}
+
 fn press(app: &mut FaderApp, target: Target) {
     let last = app.project.channels.len().saturating_sub(1);
     match target {
         Target::TogglePlay => app.toggle_play(),
+        Target::ToggleRecord if app.view.live => crate::live_control::toggle_loading(app),
         Target::ToggleRecord => app.toggle_record(),
+        Target::PrevChannel if browsing(app) => crate::live_control::browse(app, -1),
+        Target::NextChannel if browsing(app) => crate::live_control::browse(app, 1),
         Target::PrevChannel => app.view.selected = app.view.selected.saturating_sub(1),
         Target::NextChannel => app.view.selected = (app.view.selected + 1).min(last),
         Target::Tempo

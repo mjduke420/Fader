@@ -494,7 +494,19 @@ fn live_engine() -> (Engine, EngineHandle) {
 const BAR: usize = RATE as usize * 2;
 
 fn launch(deck: usize, pattern: Option<usize>) -> Command {
-    Command::Launch { deck, pattern }
+    Command::Launch {
+        deck,
+        pattern,
+        one_shot: false,
+    }
+}
+
+fn launch_once(deck: usize, pattern: usize) -> Command {
+    Command::Launch {
+        deck,
+        pattern: Some(pattern),
+        one_shot: true,
+    }
 }
 
 /// The channels of the notes a deck is sounding.
@@ -641,4 +653,44 @@ fn a_deck_send_keeps_sounding_after_its_notes() {
     let mut out = vec![0.0; 4_000];
     engine.process(&mut out);
     assert!(peak(&out) > 1e-4, "reverb tail");
+}
+
+#[test]
+fn a_one_shot_plays_once_then_the_deck_returns_to_its_loop() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2]);
+    handle.commands.push(launch_once(0, 1)).ok().unwrap();
+    // Waits for the bar line like any launch.
+    engine.process(&mut vec![0.0; BAR * 2]);
+    assert_eq!(engine.shared.live.playing(0), Some(1), "the one-shot plays");
+    // Pattern 1 is one bar long; after it the loop comes back on its own.
+    engine.process(&mut vec![0.0; BAR * 2]);
+    assert_eq!(engine.shared.live.playing(0), Some(0), "back to the loop");
+}
+
+#[test]
+fn a_one_shot_on_a_stopped_deck_stops_when_it_ends() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch_once(0, 1)).ok().unwrap();
+    engine.process(&mut vec![0.0; 128]);
+    assert_eq!(engine.shared.live.playing(0), Some(1));
+    engine.process(&mut vec![0.0; BAR * 2]);
+    assert_eq!(engine.shared.live.playing(0), None, "nothing to return to");
+}
+
+#[test]
+fn the_loop_comes_back_in_time_with_its_first_beat_on_the_bar() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2]);
+    handle.commands.push(launch_once(0, 1)).ok().unwrap();
+    // To the bar line, through the one-bar one-shot, to just past the next.
+    engine.process(&mut vec![0.0; BAR * 3 / 2 + BAR * 2 - 2_000]);
+    let mut out = vec![0.0; 4_000];
+    engine.process(&mut out);
+    assert!(
+        peak(&out[2_000..]) > 0.1,
+        "pattern 0's hit lands on the bar"
+    );
 }

@@ -23,6 +23,7 @@ mod recorder;
 mod sample_editor;
 mod theme;
 mod toolbar;
+mod waveform;
 mod widgets;
 
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ fn main() -> eframe::Result {
     };
     let screenshot = path_after("--screenshot");
     let midi_log = path_after("--midi-log");
+    // `--open <project.fader>` opens a project at start.
+    let project = path_after("--open");
     // `--live` starts in live mode.
     let live = args.iter().any(|a| a == "--live");
 
@@ -58,6 +61,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = app::FaderApp::new(cc, screenshot, midi_log);
+            if let Some(project) = project {
+                app.open_path(project);
+            }
             app.view.live = live;
             Ok(Box::new(app))
         }),

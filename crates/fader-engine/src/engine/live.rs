@@ -32,6 +32,12 @@ pub struct Slot {
     /// Where on the playhead, in ticks, the pattern began.
     start: f64,
     queued: Queued,
+    /// Whether the queued pattern is to play only once.
+    queued_once: bool,
+    /// The pattern playing now plays only once, then the deck goes back to
+    /// `return_to` (or stops).
+    one_shot: bool,
+    return_to: Option<usize>,
 }
 
 /// What each deck is playing and about to play, for the UI to read.
@@ -126,7 +132,7 @@ impl Engine {
 
     /// Plays a pattern on a deck from the next launch line, or stops the
     /// deck there with `None`.
-    pub(super) fn launch(&mut self, deck: usize, pattern: Option<usize>) {
+    pub(super) fn launch(&mut self, deck: usize, pattern: Option<usize>, one_shot: bool) {
         if pattern.is_some_and(|p| p >= self.snap.project.patterns.len()) {
             return;
         }
@@ -134,6 +140,7 @@ impl Engine {
             return;
         };
         slot.queued = pattern.map_or(Queued::Stop, Queued::Play);
+        slot.queued_once = one_shot && pattern.is_some();
         self.launch_at_once_if_stopped(pattern.is_some());
     }
 
@@ -167,10 +174,21 @@ impl Engine {
                 Queued::Stop => None,
             };
             let changed = slot.playing.is_some();
+            let one_shot = slot.queued_once && next.is_some();
+            // A one-shot goes back to the loop under it; one launched over
+            // another one-shot goes back to the same loop.
+            let return_to = match (one_shot, slot.one_shot) {
+                (false, _) => None,
+                (true, true) => slot.return_to,
+                (true, false) => slot.playing,
+            };
             *slot = Slot {
                 playing: next,
                 start: at,
                 queued: Queued::Nothing,
+                queued_once: false,
+                one_shot,
+                return_to,
             };
             if changed {
                 // Let go of the notes the old pattern is still holding.
@@ -221,22 +239,28 @@ impl Engine {
     }
 
     /// Starts the notes of one deck's pattern due in the next `span` ticks,
-    /// wrapping at the pattern's own length.
+    /// wrapping at the pattern's own length. A one-shot that reaches its end
+    /// hands over to the loop it returns to, which starts from its top there.
     fn play_deck(&mut self, deck: usize, span: f64, offset: f64, ticks_per_frame: f64) {
-        let slot = self.slots[deck];
-        let Some(pattern) = slot.playing else {
-            return;
-        };
-        let project = &self.snap.project;
-        let Some(len) = project.patterns.get(pattern).map(|p| p.ticks() as f64) else {
-            return;
-        };
-        if len < 1.0 {
-            return;
-        }
-        let mut local = (self.pos - slot.start).rem_euclid(len);
-        let (mut left, mut at) = (span, offset);
+        let (mut left, mut at, mut pos) = (span, offset, self.pos);
         while left > 1e-9 {
+            let slot = self.slots[deck];
+            let Some(pattern) = slot.playing else {
+                return;
+            };
+            let project = &self.snap.project;
+            let Some(len) = project.patterns.get(pattern).map(|p| p.ticks() as f64) else {
+                return;
+            };
+            if len < 1.0 {
+                return;
+            }
+            let elapsed = pos - slot.start;
+            if slot.one_shot && elapsed >= len - 1e-9 {
+                self.finish_one_shot(deck, slot.start + len);
+                continue;
+            }
+            let mut local = elapsed.rem_euclid(len);
             if len - local < 1e-9 {
                 local = 0.0;
             }
@@ -262,9 +286,23 @@ impl Engine {
                 span,
                 Some(deck as u8),
             );
-            local += piece;
+            pos += piece;
             at += piece / ticks_per_frame;
             left -= piece;
         }
+    }
+
+    /// A one-shot has played through: the deck goes back to its loop from
+    /// the top at `at`, or stops. Anything queued still waits for its line.
+    fn finish_one_shot(&mut self, deck: usize, at: f64) {
+        let slot = self.slots[deck];
+        self.slots[deck] = Slot {
+            playing: slot.return_to,
+            start: at,
+            one_shot: false,
+            return_to: None,
+            ..slot
+        };
+        self.release_sequenced(Some(deck));
     }
 }
