@@ -7,6 +7,61 @@ use eframe::egui::{self, vec2, Button, RichText};
 use fader_core::{Channel, MAX_BPM, MIN_BPM};
 use fader_midi::PadMode;
 
+/// Size of the Play, Rec and Mic buttons, and their text.
+const TRANSPORT_BUTTON: [f32; 2] = [96.0, 38.0];
+const TRANSPORT_TEXT: f32 = 20.0;
+
+/// Room on the left of a transport button for its drawn icon.
+const ICON_SPACE: &str = "     ";
+const ICON_RADIUS: f32 = 7.0;
+
+/// The shapes drawn on transport buttons; the UI font has no such glyphs.
+#[derive(Clone, Copy)]
+enum Icon {
+    Play,
+    Stop,
+    Record,
+}
+
+/// A large transport button with a drawn icon, lit while `on`.
+fn transport_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    colour: egui::Color32,
+    on: bool,
+) -> egui::Response {
+    let text = RichText::new(format!("{ICON_SPACE}{label}"))
+        .color(colour)
+        .strong()
+        .size(TRANSPORT_TEXT);
+    let button = Button::new(text)
+        .min_size(vec2(TRANSPORT_BUTTON[0], TRANSPORT_BUTTON[1]))
+        .selected(on);
+    let response = ui.add(button);
+    let centre = egui::pos2(response.rect.left() + 20.0, response.rect.center().y);
+    let r = ICON_RADIUS;
+    let shape = match icon {
+        Icon::Play => egui::Shape::convex_polygon(
+            vec![
+                centre + vec2(-r * 0.8, -r),
+                centre + vec2(r, 0.0),
+                centre + vec2(-r * 0.8, r),
+            ],
+            colour,
+            egui::Stroke::NONE,
+        ),
+        Icon::Stop => egui::Shape::rect_filled(
+            egui::Rect::from_center_size(centre, vec2(r * 1.7, r * 1.7)),
+            2.0,
+            colour,
+        ),
+        Icon::Record => egui::Shape::circle_filled(centre, r, colour),
+    };
+    ui.painter().add(shape);
+    response
+}
+
 /// Width of the input level meter beside the mic button.
 const MIC_METER_WIDTH: f32 = 46.0;
 
@@ -18,10 +73,8 @@ fn mic_button(app: &mut FaderApp, ui: &mut egui::Ui) {
     } else {
         theme::TEXT_DIM
     };
-    let label = if recording { "● Stop mic" } else { "● Mic" };
-    let button = Button::new(RichText::new(label).color(colour).strong()).selected(recording);
-    if ui
-        .add(button)
+    let icon = if recording { Icon::Stop } else { Icon::Record };
+    if transport_button(ui, icon, "Mic", colour, recording)
         .on_hover_text("Record your voice or an instrument from the audio input. Stopping saves the take to Recordings and opens it in the sample editor to chop.")
         .clicked()
     {
@@ -187,13 +240,15 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
         }
     }
     let playing = app.is_playing();
-    let (label, colour) = if playing {
-        ("Stop", theme::ACCENT)
+    let (icon, label, colour) = if playing {
+        (Icon::Stop, "Stop", theme::ACCENT)
     } else {
-        ("Play", theme::PLAYHEAD)
+        (Icon::Play, "Play", theme::PLAYHEAD)
     };
-    let play = Button::new(RichText::new(label).color(colour).strong()).min_size(vec2(48.0, 22.0));
-    if ui.add(play).on_hover_text("Space").clicked() {
+    if transport_button(ui, icon, label, colour, false)
+        .on_hover_text("Space")
+        .clicked()
+    {
         app.toggle_play();
     }
     let colour = if app.view.recording {
@@ -201,10 +256,7 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
     } else {
         theme::TEXT_DIM
     };
-    let record =
-        Button::new(RichText::new("Rec").color(colour).strong()).selected(app.view.recording);
-    if ui
-        .add(record)
+    if transport_button(ui, Icon::Record, "Rec", colour, app.view.recording)
         .on_hover_text("Record: plays the pattern and puts pads and keys on the nearest step")
         .clicked()
     {

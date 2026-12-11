@@ -211,7 +211,7 @@ impl SampleEditor {
             {
                 actions.push(EditorAction::Preview(self.piece(self.working_range())));
             }
-            if ui.button("■ Stop").clicked() {
+            if ui.button("Stop").clicked() {
                 actions.push(EditorAction::StopPreview);
             }
             ui.separator();
