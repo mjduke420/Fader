@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Fader's app icon: three mixer faders on the app's dark panel. -->
+  <defs>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3c434a"/>
+      <stop offset="1" stop-color="#24282c"/>
+    </linearGradient>
+    <linearGradient id="cap" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffb45c"/>
+      <stop offset="1" stop-color="#ff9a2e"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#panel)"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="none" stroke="#14171a" stroke-width="4"/>
+  <!-- Slots -->
+  <g fill="#14171a">
+    <rect x="62" y="52" width="12" height="152" rx="6"/>
+    <rect x="122" y="52" width="12" height="152" rx="6"/>
+    <rect x="182" y="52" width="12" height="152" rx="6"/>
+  </g>
+  <!-- Level lit below each cap -->
+  <g fill="#7de06a">
+    <rect x="64" y="146" width="8" height="56" rx="4"/>
+    <rect x="124" y="94" width="8" height="108" rx="4"/>
+    <rect x="184" y="126" width="8" height="76" rx="4"/>
+  </g>
+  <!-- Caps -->
+  <g fill="url(#cap)" stroke="#14171a" stroke-width="4">
+    <rect x="44" y="128" width="48" height="26" rx="7"/>
+    <rect x="104" y="76" width="48" height="26" rx="7"/>
+    <rect x="164" y="108" width="48" height="26" rx="7"/>
+  </g>
+  <g stroke="#14171a" stroke-width="3" stroke-linecap="round">
+    <line x1="52" y1="141" x2="84" y2="141"/>
+    <line x1="112" y1="89" x2="144" y2="89"/>
+    <line x1="172" y1="121" x2="204" y2="121"/>
+  </g>
+</svg>

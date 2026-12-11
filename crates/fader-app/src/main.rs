@@ -40,6 +40,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Fader")
+            // Matches fader.desktop, so the dock groups the window with
+            // its pinned icon (see tools/install-desktop.sh).
+            .with_app_id("fader")
             .with_inner_size([1500.0, 900.0]),
         ..Default::default()
     };

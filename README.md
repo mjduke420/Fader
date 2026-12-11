@@ -38,6 +38,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 cargo run --release -p fader-app
 ```
 
+To add Fader to the app grid and pin it to the dock (GNOME):
+
+```bash
+./tools/install-desktop.sh
+```
+
 File dialogs use the desktop portal (`xdg-desktop-portal`), which Ubuntu
 desktop has by default. To let Fader use the audio device without `sudo`,
 your user should be in the `audio` group if you use plain ALSA; PipeWire
