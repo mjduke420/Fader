@@ -130,8 +130,8 @@ fn command_shortcut(app: &mut FaderApp, key: Key, shift: bool) {
     }
 }
 
-/// Plain keys: space plays, L switches pattern/song, F6/F7/F9 show
-/// the channel rack, piano roll and mixer.
+/// Plain keys: space plays, L switches pattern/song, F6/F7/F9 show the
+/// channel rack, piano roll and mixer.
 fn plain_shortcut(app: &mut FaderApp, key: Key) {
     match key {
         Key::Space => app.toggle_play(),
