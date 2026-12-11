@@ -13,6 +13,20 @@ use eframe::egui::{
 use fader_core::{Note, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
+mod select;
+
+pub use select::{copy, cut, delete, paste, select_all};
+
+/// What a click and drag on the notes does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tool {
+    /// Add, move, resize and (right-click) delete single notes.
+    #[default]
+    Paint,
+    /// Pick notes with a box or clicks, move them as a group, copy and paste.
+    Select,
+}
+
 const KEY_HEIGHT: f32 = 14.0;
 const STEP_WIDTH: f32 = 22.0;
 pub const KEYS_WIDTH: f32 = 52.0;
@@ -30,7 +44,16 @@ const MIN_LINE_GAP: f32 = 6.0;
 const LANE_GAP: f32 = 6.0;
 
 pub struct PianoState {
+    pub tool: Tool,
     drag: Option<Drag>,
+    /// Selected notes (by value) and the (pattern, channel) they are in.
+    selected: Vec<Note>,
+    select_view: (usize, usize),
+    select_drag: Option<select::SelectDrag>,
+    /// Copied notes, the first starting at 0.
+    clipboard: Vec<Note>,
+    /// Where the next paste goes, in ticks.
+    paste_at: Option<u32>,
     /// Length given to new notes: that of the last note edited.
     last_len: u32,
     scrolled_to_root: bool,
@@ -49,7 +72,13 @@ pub struct PianoState {
 impl Default for PianoState {
     fn default() -> Self {
         Self {
+            tool: Tool::Paint,
             drag: None,
+            selected: Vec::new(),
+            select_view: (0, 0),
+            select_drag: None,
+            clipboard: Vec::new(),
+            paste_at: None,
             last_len: 0,
             scrolled_to_root: false,
             zoom: 1.0,
@@ -213,7 +242,10 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
                 app.piano.scrolled_to_root = true;
             }
             let keys_left = ui.clip_rect().left().max(rect.left());
-            interact(app, ui, &response, grid, keys_left, total_ticks);
+            match app.piano.tool {
+                Tool::Paint => interact(app, ui, &response, grid, keys_left, total_ticks),
+                Tool::Select => select::interact(app, ui, &response, grid, keys_left),
+            }
 
             let painter = ui.painter_at(rect);
             paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_parts);
@@ -235,13 +267,21 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
                 };
                 let loudness = 0.45 + 0.55 * note.vel as f32 / 127.0;
                 painter.rect_filled(note_rect, 2.0, colour.gamma_multiply(loudness));
-                painter.rect_stroke(note_rect, 2.0, theme::stroke(1.0, theme::GRID_STRONG));
+                let outline = if app.piano.is_selected(note) {
+                    theme::stroke(2.0, theme::TEXT)
+                } else {
+                    theme::stroke(1.0, theme::GRID_STRONG)
+                };
+                painter.rect_stroke(note_rect, 2.0, outline);
                 if note.slide {
                     painter.line_segment(
                         [note_rect.left_bottom(), note_rect.right_top()],
                         theme::stroke(1.0, theme::GRID_STRONG),
                     );
                 }
+            }
+            if app.piano.tool == Tool::Select {
+                select::paint(&painter, &app.piano, grid, rect);
             }
             if app.is_playing() && app.view.pattern_mode() {
                 let x = grid.x(app.shared.tick.load(Ordering::Relaxed));
@@ -252,10 +292,54 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
     roll.state.offset.x
 }
 
-/// The bar along the top: zoom, snap, slide notes and the lane's subject.
-fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
+/// A button in the select tools, greyed out when it can do nothing.
+fn tool_button(ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str) -> bool {
+    ui.add_enabled(enabled, egui::Button::new(label).small())
+        .on_hover_text(keys)
+        .clicked()
+}
+
+/// The Paint / Select toggle and, for Select, the editing buttons.
+fn tools(app: &mut FaderApp, ui: &mut egui::Ui) {
     let state = &mut app.piano;
+    ui.selectable_value(&mut state.tool, Tool::Paint, "Paint")
+        .on_hover_text("Click to add notes, drag to move or lengthen one, right-click to delete");
+    ui.selectable_value(&mut state.tool, Tool::Select, "Select")
+        .on_hover_text("Drag a box or click notes (Shift adds), drag to move them together");
+    if state.tool != Tool::Select {
+        return;
+    }
+    let (some, pasteable) = (state.has_selection(), state.can_paste());
+    let ctx = ui.ctx().clone();
+    ui.add_space(4.0);
+    if tool_button(ui, some, "Copy", "Ctrl+C") {
+        copy(app, &ctx);
+    }
+    if tool_button(ui, some, "Cut", "Ctrl+X") {
+        cut(app, &ctx);
+    }
+    if tool_button(
+        ui,
+        pasteable,
+        "Paste",
+        "Ctrl+V · at the orange line; click an empty spot to move it",
+    ) {
+        paste(app);
+    }
+    if tool_button(ui, some, "Delete", "Delete") {
+        delete(app);
+    }
+    if tool_button(ui, true, "All", "Ctrl+A") {
+        select_all(app);
+    }
+}
+
+/// The bar along the top: tool, zoom, snap, slide notes and the lane's subject.
+fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
+        tools(app, ui);
+        ui.separator();
+        let state = &mut app.piano;
         ui.label("Zoom");
         if ui.small_button("-").clicked() {
             state.zoom = (state.zoom / ZOOM_STEP).max(MIN_ZOOM);

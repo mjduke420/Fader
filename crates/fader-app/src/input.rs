@@ -1,6 +1,7 @@
 //! Keyboard shortcuts, the typing keyboard, MIDI controls and note recording.
 
 use crate::app::{FaderApp, HeldNote, MidiEvent};
+use crate::piano_roll;
 use eframe::egui::{self, Key};
 use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
 use fader_engine::{midi_note_target, Command};
@@ -53,6 +54,24 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
     let typing_text = ctx.wants_keyboard_input();
     let events = ctx.input(|i| i.events.clone());
     for event in events {
+        // Ctrl+C / X / V arrive as their own events, not as keys.
+        if !typing_text && app.view.show_piano {
+            match &event {
+                egui::Event::Copy => {
+                    piano_roll::copy(app, ctx);
+                    continue;
+                }
+                egui::Event::Cut => {
+                    piano_roll::cut(app, ctx);
+                    continue;
+                }
+                egui::Event::Paste(_) if app.piano.can_paste() => {
+                    piano_roll::paste(app);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let egui::Event::Key {
             key,
             pressed,
@@ -105,6 +124,7 @@ fn command_shortcut(app: &mut FaderApp, key: Key, shift: bool) {
         Key::S => app.save(),
         Key::O => app.open(),
         Key::N => app.new_project(),
+        Key::A if app.view.show_piano => piano_roll::select_all(app),
         _ => {}
     }
 }
@@ -121,6 +141,7 @@ fn plain_shortcut(app: &mut FaderApp, key: Key) {
         Key::F6 => app.view.show_rack = !app.view.show_rack,
         Key::F7 => app.view.show_piano = !app.view.show_piano,
         Key::F9 => app.view.show_mixer = !app.view.show_mixer,
+        Key::Delete | Key::Backspace if app.piano.has_selection() => piano_roll::delete(app),
         _ => {}
     }
 }
