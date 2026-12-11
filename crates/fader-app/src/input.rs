@@ -288,15 +288,18 @@ fn apply_target(app: &mut FaderApp, target: Target, value: u8) {
             }
         }
         Target::SelectedCutoff => {
-            if let Some(Instrument::Synth(synth)) = channel.map(|c| &mut c.instrument) {
-                synth.cutoff = CUTOFF_RANGE.0 * (CUTOFF_RANGE.1 / CUTOFF_RANGE.0).powf(amount);
+            let cutoff = CUTOFF_RANGE.0 * (CUTOFF_RANGE.1 / CUTOFF_RANGE.0).powf(amount);
+            match channel.map(|c| &mut c.instrument) {
+                Some(Instrument::Synth(synth)) => synth.cutoff = cutoff,
+                Some(Instrument::Bass(bass)) => bass.cutoff = cutoff,
+                _ => {}
             }
         }
-        Target::SelectedResonance => {
-            if let Some(Instrument::Synth(synth)) = channel.map(|c| &mut c.instrument) {
-                synth.resonance = amount;
-            }
-        }
+        Target::SelectedResonance => match channel.map(|c| &mut c.instrument) {
+            Some(Instrument::Synth(synth)) => synth.resonance = amount,
+            Some(Instrument::Bass(bass)) => bass.resonance = amount,
+            _ => {}
+        },
         Target::MixerVolume(_)
         | Target::TogglePlay
         | Target::ToggleRecord

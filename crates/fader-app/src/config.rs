@@ -40,6 +40,13 @@ impl Config {
         if config.library_dirs.is_empty() {
             config.library_dirs = default_library_dirs();
         }
+        // The built-in kit lives in the home library; keep it browsable
+        // even when the saved settings list other folders.
+        if let Some(home) = home_library().filter(|d| d.is_dir()) {
+            if !config.library_dirs.contains(&home) {
+                config.library_dirs.insert(0, home);
+            }
+        }
         config
     }
 
@@ -69,11 +76,21 @@ fn config_path() -> Option<PathBuf> {
     Some(base.join("fader").join("config.json"))
 }
 
+/// `~/Fader/Library`, where Fader keeps its own sounds.
+pub fn home_library() -> Option<PathBuf> {
+    home_dir().map(|home| home.join("Fader").join("Library"))
+}
+
+/// Writes any of Fader's own sounds missing from the home library, and
+/// returns how many it wrote.
+pub fn install_kit() -> Result<usize, String> {
+    let library = home_library().ok_or("no home folder for the sample library")?;
+    fader_engine::kit::install(&library)
+}
+
 /// Sample folders that exist on this machine: `~/Fader/Library`.
 fn default_library_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(home) = home_dir() {
-        dirs.push(home.join("Fader").join("Library"));
-    }
+    dirs.extend(home_library());
     dirs.into_iter().filter(|d| d.is_dir()).collect()
 }

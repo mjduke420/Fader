@@ -1,0 +1,15 @@
+[package]
+name = "fader-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Remote control of a running Fader: protocol, project edits, local server and client"
+
+[dependencies]
+fader-core.workspace = true
+fader-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

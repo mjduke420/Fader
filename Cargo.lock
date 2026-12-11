@@ -1305,12 +1305,23 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "eframe",
+ "fader-control",
  "fader-core",
  "fader-engine",
  "fader-midi",
  "image",
  "rfd",
  "rtrb",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fader-control"
+version = "0.1.0"
+dependencies = [
+ "fader-core",
+ "fader-engine",
  "serde",
  "serde_json",
 ]
@@ -1331,6 +1342,14 @@ dependencies = [
  "flacenc",
  "rtrb",
  "symphonia",
+]
+
+[[package]]
+name = "fader-mcp"
+version = "0.1.0"
+dependencies = [
+ "fader-control",
+ "serde_json",
 ]
 
 [[package]]

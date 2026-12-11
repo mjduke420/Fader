@@ -12,6 +12,7 @@ path = "src/main.rs"
 fader-core.workspace = true
 fader-engine.workspace = true
 fader-midi.workspace = true
+fader-control.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rtrb.workspace = true

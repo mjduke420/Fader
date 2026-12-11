@@ -4,7 +4,11 @@
 use crate::app::FaderApp;
 use crate::{eq_editor, theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText, Slider};
-use fader_core::{AutoTarget, TrackFx, MAX_MIXER_TRACKS};
+use fader_core::{
+    AmpFx, AutoTarget, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF, AMP_LEVEL_MAX, AMP_LEVEL_MIN,
+    AMP_TONE_RANGE, CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
+    MAX_MIXER_TRACKS,
+};
 
 const FADER_HEIGHT: f32 = 110.0;
 const STRIP_WIDTH: f32 = 46.0;
@@ -202,11 +206,14 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.add(egui::TextEdit::singleline(&mut settings.name).desired_width(110.0));
     });
     let TrackFx {
+        amp,
         eq,
         filter,
+        crush,
         delay,
         reverb,
     } = &mut settings.fx;
+    amp_controls(ui, amp);
     let popped = &mut app.view.eq_popped;
     ui.horizontal(|ui| {
         ui.checkbox(&mut eq.on, "Parametric EQ");
@@ -223,6 +230,22 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
             ui.add_enabled_ui(eq.on, |ui| eq_editor::show(ui, eq, eq_editor::SMALL));
         });
     }
+    ui.checkbox(&mut crush.on, "Bitcrusher");
+    ui.add_enabled_ui(crush.on, |ui| {
+        ui.add(
+            Slider::new(&mut crush.bits, CRUSH_MIN_BITS..=CRUSH_MAX_BITS)
+                .fixed_decimals(1)
+                .text("Bits"),
+        );
+        ui.add(
+            Slider::new(&mut crush.rate, CRUSH_MIN_RATE..=CRUSH_MAX_RATE)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" Hz")
+                .text("Rate"),
+        );
+        ui.add(Slider::new(&mut crush.mix, 0.0..=1.0).text("Mix"));
+    });
     ui.checkbox(&mut filter.on, "Low-pass filter");
     ui.add_enabled_ui(filter.on, |ui| {
         ui.add(
@@ -248,6 +271,38 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.add(Slider::new(&mut reverb.size, 0.0..=1.0).text("Size"));
         ui.add(Slider::new(&mut reverb.damp, 0.0..=1.0).text("Damping"));
         ui.add(Slider::new(&mut reverb.mix, 0.0..=1.0).text("Mix"));
+    });
+}
+
+/// The guitar amp: gate, pedal, preamp, tone stack, power amp and cab.
+fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx) {
+    ui.checkbox(&mut amp.on, "Guitar amp");
+    ui.add_enabled_ui(amp.on, |ui| {
+        ui.horizontal(|ui| {
+            widgets::knob(ui, &mut amp.boost, 0.0..=1.0, 0.0, "Boost");
+            widgets::knob(ui, &mut amp.gain, 0.0..=1.0, 0.5, "Gain");
+            widgets::knob(ui, &mut amp.presence, 0.0..=1.0, 0.4, "Presence");
+        });
+        let tone = -AMP_TONE_RANGE..=AMP_TONE_RANGE;
+        for (value, label) in [
+            (&mut amp.bass, "Bass"),
+            (&mut amp.mid, "Mid"),
+            (&mut amp.treble, "Treble"),
+        ] {
+            ui.add(Slider::new(value, tone.clone()).suffix(" dB").text(label));
+        }
+        ui.add(
+            Slider::new(&mut amp.gate, AMP_GATE_OFF..=AMP_GATE_MAX)
+                .suffix(" dB")
+                .text("Gate"),
+        )
+        .on_hover_text("Silences hiss below this level; all the way left is off");
+        ui.add(
+            Slider::new(&mut amp.level, AMP_LEVEL_MIN..=AMP_LEVEL_MAX)
+                .suffix(" dB")
+                .text("Level"),
+        );
+        ui.checkbox(&mut amp.cab, "4x12 cabinet");
     });
 }
 

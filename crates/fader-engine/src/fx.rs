@@ -1,8 +1,11 @@
-//! Per-mixer-track effects: parametric EQ, low-pass filter, tempo-synced
-//! delay and reverb.
+//! Per-mixer-track effects: guitar amp, parametric EQ, bitcrusher, low-pass
+//! filter, tempo-synced delay and reverb.
 //! All buffers are allocated up front so processing never allocates.
 
-use fader_core::{EqBand, EqFx, EqShape, TrackFx, EQ_BANDS};
+mod amp;
+
+use amp::AmpState;
+use fader_core::{CrushFx, EqBand, EqFx, EqShape, TrackFx, EQ_BANDS};
 use std::f32::consts::PI;
 
 const MAX_DELAY_SECONDS: usize = 2;
@@ -166,10 +169,14 @@ pub fn eq_response_db(eq: &EqFx, rate: f32, freq: f32) -> f32 {
 }
 
 pub struct FxState {
+    amp: AmpState,
     /// Filter memory of each EQ band, for the left and right side.
     eq: [[[f32; 2]; 2]; EQ_BANDS],
     filter_ic1: [f32; 2],
     filter_ic2: [f32; 2],
+    /// How far through the current held sample the crusher is, 0..1.
+    crush_phase: f32,
+    crush_hold: [f32; 2],
     delay: Vec<f32>,
     delay_pos: usize,
     reverb: Reverb,
@@ -179,9 +186,12 @@ impl FxState {
     pub fn new(rate: f32) -> Self {
         let delay_frames = rate as usize * MAX_DELAY_SECONDS;
         Self {
+            amp: AmpState::default(),
             eq: [[[0.0; 2]; 2]; EQ_BANDS],
             filter_ic1: [0.0; 2],
             filter_ic2: [0.0; 2],
+            crush_phase: 1.0,
+            crush_hold: [0.0; 2],
             delay: vec![0.0; delay_frames.max(2) * 2],
             delay_pos: 0,
             reverb: Reverb::new(rate),
@@ -190,11 +200,22 @@ impl FxState {
 
     /// Runs the enabled effects over an interleaved stereo buffer, in place.
     pub fn process(&mut self, fx: &TrackFx, bpm: f32, rate: f32, buf: &mut [f32]) {
+        if fx.amp.on {
+            self.amp.process(&fx.amp, rate, buf);
+        } else {
+            self.amp.reset();
+        }
         if fx.eq.on {
             self.equalise(&fx.eq, rate, buf);
         } else {
             // Start clean next time, not from sound of long ago.
             self.eq = [[[0.0; 2]; 2]; EQ_BANDS];
+        }
+        if fx.crush.on {
+            self.crush(&fx.crush, rate, buf);
+        } else {
+            self.crush_phase = 1.0;
+            self.crush_hold = [0.0; 2];
         }
         if fx.filter.on {
             self.filter(fx.filter.cutoff, fx.filter.resonance, rate, buf);
@@ -225,6 +246,26 @@ impl FxState {
                     z[1] = b2 * x - a2 * y + ANTI_DENORMAL;
                     frame[side] = y;
                 }
+            }
+        }
+    }
+
+    /// Holds each sample for `rate / crush.rate` frames and rounds it to
+    /// `crush.bits` bits, then mixes that with the dry sound.
+    fn crush(&mut self, crush: &CrushFx, rate: f32, buf: &mut [f32]) {
+        let step = (crush.rate / rate).clamp(1e-4, 1.0);
+        let levels = 2f32.powf(crush.bits.clamp(1.0, 24.0) - 1.0);
+        let mix = crush.mix.clamp(0.0, 1.0);
+        for frame in buf.chunks_exact_mut(2) {
+            if self.crush_phase >= 1.0 {
+                self.crush_phase -= 1.0;
+                for side in 0..2 {
+                    self.crush_hold[side] = (frame[side] * levels).round() / levels;
+                }
+            }
+            self.crush_phase += step;
+            for side in 0..2 {
+                frame[side] += (self.crush_hold[side] - frame[side]) * mix;
             }
         }
     }
@@ -316,6 +357,55 @@ mod tests {
         };
         assert!(rms_after(100.0) > 0.5);
         assert!(rms_after(8000.0) < 0.02);
+    }
+
+    fn crush(bits: f32, rate: f32, mix: f32) -> TrackFx {
+        let mut fx = TrackFx::default();
+        fx.crush.on = true;
+        fx.crush.bits = bits;
+        fx.crush.rate = rate;
+        fx.crush.mix = mix;
+        fx
+    }
+
+    fn ramp(frames: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| {
+                let v = i as f32 / frames as f32 * 1.8 - 0.9;
+                [v, -v]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn crushing_to_few_bits_leaves_only_a_few_levels() {
+        let mut buf = ramp(4_800);
+        FxState::new(RATE).process(&crush(2.0, RATE, 1.0), 120.0, RATE, &mut buf);
+        let mut levels: Vec<i32> = buf.iter().map(|s| (s * 1000.0).round() as i32).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        // Two bits: -1, -0.5, 0, 0.5 (and 1 at the very top).
+        assert!(levels.len() <= 5, "{} levels", levels.len());
+    }
+
+    #[test]
+    fn a_lower_rate_holds_each_sample_for_several_frames() {
+        let mut buf = ramp(4_800);
+        // A quarter of the rate: each held value lasts four frames.
+        FxState::new(RATE).process(&crush(16.0, RATE / 4.0, 1.0), 120.0, RATE, &mut buf);
+        let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+        for block in left.chunks_exact(4) {
+            assert!(block.iter().all(|&v| v == block[0]), "block {block:?}");
+        }
+        assert_ne!(left[0], left[4]);
+    }
+
+    #[test]
+    fn a_dry_crusher_changes_nothing() {
+        let mut buf = ramp(256);
+        let before = buf.clone();
+        FxState::new(RATE).process(&crush(1.0, 400.0, 0.0), 120.0, RATE, &mut buf);
+        assert_eq!(buf, before);
     }
 
     #[test]

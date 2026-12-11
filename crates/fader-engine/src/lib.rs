@@ -4,6 +4,7 @@
 
 mod engine;
 mod fx;
+pub mod kit;
 mod sample;
 mod voice;
 

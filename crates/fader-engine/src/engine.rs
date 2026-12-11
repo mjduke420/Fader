@@ -17,7 +17,7 @@ pub use live::{LiveState, Queued};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use trigger::{start_voice, trigger, Span};
+use trigger::{mono_glide, start_voice, trigger, Span};
 
 const MAX_VOICES: usize = 64;
 /// Frames per internal processing block.
@@ -337,7 +337,8 @@ impl Engine {
                     hold: None,
                     live: true,
                 };
-                start_voice(&mut self.voices, &mut self.age, &note);
+                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
+                start_voice(&mut self.voices, &mut self.age, &note, glide);
             }
             Command::NoteOff { pitch } => self.note_off(pitch),
             Command::Tap {
@@ -357,7 +358,8 @@ impl Engine {
                     hold,
                     live: false,
                 };
-                start_voice(&mut self.voices, &mut self.age, &note);
+                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
+                start_voice(&mut self.voices, &mut self.age, &note, glide);
             }
             Command::Preview(sample) => {
                 if let Some(old) = self.preview.replace(Preview { sample, pos: 0.0 }) {
@@ -404,7 +406,8 @@ impl Engine {
                     hold: None,
                     live: true,
                 };
-                start_voice(&mut self.voices, &mut self.age, &note);
+                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
+                start_voice(&mut self.voices, &mut self.age, &note, glide);
             }
             0x80 | 0x90 => self.note_off(key),
             0xE0 => {
@@ -492,6 +495,7 @@ impl Engine {
                             to: to - start,
                             offset: offset + (from - pos) / ticks_per_frame,
                             ticks_per_frame,
+                            rate: self.rate,
                         };
                         trigger(
                             project,
@@ -509,6 +513,7 @@ impl Engine {
                     to: pos + span,
                     offset,
                     ticks_per_frame,
+                    rate: self.rate,
                 };
                 trigger(
                     project,

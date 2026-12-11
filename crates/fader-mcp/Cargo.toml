@@ -1,0 +1,17 @@
+[package]
+name = "fader-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP server that lets an AI assistant drive a running Fader"
+
+[[bin]]
+name = "fader-mcp"
+path = "src/main.rs"
+
+[dependencies]
+fader-control.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

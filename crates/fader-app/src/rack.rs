@@ -95,6 +95,11 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
             app.view.selected = app.project.add_channel(Channel::sampler("Sampler", None));
             app.view.show_channel = true;
         }
+        if ui.button("Bass synth").clicked() {
+            ui.close_menu();
+            app.view.selected = app.project.add_channel(Channel::bass("Bass"));
+            app.view.show_channel = true;
+        }
         if ui.button("Synth").clicked() {
             ui.close_menu();
             app.view.selected = app.project.add_channel(Channel::synth("Synth"));

@@ -1,0 +1,158 @@
+//! The tools the MCP server offers. Each tool's name is a control `op`, and
+//! its arguments are that op's fields, so a call maps straight onto `Op`.
+
+use serde_json::{json, Value};
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+    })
+}
+
+const INDEX: &str = "integer";
+
+fn note_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "step": {"type": "number", "description": "Start in sixteenth notes from 0 (16 per bar); fractions are off-grid."},
+            "length": {"type": "number", "description": "Length in sixteenths, default 1."},
+            "pitch": {"type": "integer", "minimum": 0, "maximum": 127, "description": "MIDI note: 60 = middle C, 36 = C2."},
+            "velocity": {"type": "integer", "minimum": 1, "maximum": 127, "description": "Default 100."},
+            "slide": {"type": "boolean", "description": "Glide the notes already playing to this pitch instead of sounding a new note."},
+        },
+        "required": ["step", "pitch"],
+        "additionalProperties": false,
+    })
+}
+
+pub fn list() -> Value {
+    json!([
+        tool(
+            "get_project",
+            "Read the whole project: tempo, channels with every instrument setting, patterns with their notes, mixer tracks with every effect setting, and the playlist. Read this before changing things; field names here are the ones to use in update_channel and update_mixer_track.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "list_sounds",
+            "List Fader's own drum and instrument sounds (for add_channel), and optionally search the sample library for files.",
+            json!({"query": {"type": "string", "description": "Words to look for in sample file names."}}),
+            &[],
+        ),
+        tool(
+            "set_tempo",
+            "Set the tempo in beats per minute (40 to 300).",
+            json!({"bpm": {"type": "number"}}),
+            &["bpm"],
+        ),
+        tool(
+            "add_channel",
+            "Add a channel to the channel rack. Instruments: a sampler playing one of Fader's sounds (`sound`, see list_sounds) or an audio file (`path`); `synth` (a three-oscillator subtractive synth); or `bass` (a mono bass synth with glide, filter envelope, sub, reese detune and drive). Returns the new channel's index.",
+            json!({
+                "name": {"type": "string"},
+                "instrument": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["sampler", "synth", "bass"]},
+                        "sound": {"type": "string"},
+                        "path": {"type": "string"},
+                    },
+                    "required": ["kind"],
+                },
+                "mixer_track": {"type": INDEX, "description": "Mixer insert to play through (0 is master)."},
+            }),
+            &["name", "instrument"],
+        ),
+        tool(
+            "remove_channel",
+            "Remove a channel and its notes.",
+            json!({"channel": {"type": INDEX}}),
+            &["channel"],
+        ),
+        tool(
+            "set_steps",
+            "Program a drum-style step pattern: replaces all notes of one channel in one pattern with one-step hits at the given steps (0-15 is the first bar, 16-31 the second...). The pattern grows if the steps need more bars.",
+            json!({
+                "pattern": {"type": INDEX},
+                "channel": {"type": INDEX},
+                "steps": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+                "velocity": {"type": "integer", "minimum": 1, "maximum": 127},
+            }),
+            &["pattern", "channel", "steps"],
+        ),
+        tool(
+            "set_notes",
+            "Write a melody, bassline or chords: replaces all notes of one channel in one pattern. Overlapping notes on a bass channel glide into each other.",
+            json!({
+                "pattern": {"type": INDEX},
+                "channel": {"type": INDEX},
+                "notes": {"type": "array", "items": note_schema()},
+            }),
+            &["pattern", "channel", "notes"],
+        ),
+        tool(
+            "update_channel",
+            "Change a channel's settings with a partial object of just the fields to change, in the shape get_project shows. Examples: {\"volume\": 0.6, \"pan\": -0.2, \"mute\": false, \"mixer_track\": 3}; bass synth: {\"instrument\": {\"Bass\": {\"cutoff\": 400, \"resonance\": 0.6, \"glide\": 0.1, \"reese\": 0.7}}}; synth: {\"instrument\": {\"Synth\": {\"cutoff\": 1200}}}.",
+            json!({
+                "channel": {"type": INDEX},
+                "changes": {"type": "object"},
+            }),
+            &["channel", "changes"],
+        ),
+        tool(
+            "update_mixer_track",
+            "Change a mixer track's volume, pan, mute, name, output or effects with a partial object. Effects under `fx`: amp (guitar amp: on, gate dB, boost, gain 0-1, bass/mid/treble dB, presence, cab, level dB), eq, crush (bitcrusher: on, bits 1-16, rate Hz, mix), filter (low-pass), delay (steps, feedback, mix), reverb (size, damp, mix). Example: {\"fx\": {\"reverb\": {\"on\": true, \"mix\": 0.3}, \"crush\": {\"on\": true, \"bits\": 8}}}.",
+            json!({
+                "track": {"type": INDEX, "description": "0 is the master."},
+                "changes": {"type": "object"},
+            }),
+            &["track", "changes"],
+        ),
+        tool(
+            "add_pattern",
+            "Add an empty pattern and return its index.",
+            json!({"name": {"type": "string"}}),
+            &[],
+        ),
+        tool(
+            "set_pattern_bars",
+            "Set how many bars (1-8) a pattern loops over.",
+            json!({"pattern": {"type": INDEX}, "bars": {"type": "integer", "minimum": 1, "maximum": 8}}),
+            &["pattern", "bars"],
+        ),
+        tool(
+            "arrange",
+            "Replace the song arrangement: place patterns on playlist tracks (0-11) at bar positions. Play with song=true to hear it.",
+            json!({
+                "clips": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": INDEX},
+                            "track": {"type": INDEX},
+                            "bar": {"type": "integer", "minimum": 0},
+                        },
+                        "required": ["pattern", "track", "bar"],
+                    },
+                },
+            }),
+            &["clips"],
+        ),
+        tool(
+            "play",
+            "Start playback: the selected pattern looping, or the whole song arrangement with song=true.",
+            json!({"song": {"type": "boolean"}}),
+            &[],
+        ),
+        tool("stop", "Stop playback.", json!({}), &[]),
+    ])
+}

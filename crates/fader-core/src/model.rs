@@ -130,6 +130,62 @@ impl Default for SynthParams {
     }
 }
 
+/// A monophonic bass synth: one or two oscillators and a sub, a 24 dB
+/// resonant low-pass with its own envelope, drive, and glide between
+/// overlapping notes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BassParams {
+    /// `Wave::Saw` or `Wave::Square` sound best; any wave works.
+    pub wave: Wave,
+    /// Level of a sine at the note's own pitch, for weight, 0..1.
+    pub sub: f32,
+    /// Level of a second oscillator, detuned for a thick "reese" bass, 0..1.
+    pub reese: f32,
+    /// How far the second oscillator is detuned, in cents.
+    pub detune: f32,
+    /// Low-pass cutoff in Hz before the filter envelope.
+    pub cutoff: f32,
+    /// 0..1.
+    pub resonance: f32,
+    /// How far the filter envelope opens the cutoff, in octaves.
+    pub env_amount: f32,
+    /// Seconds for the filter envelope to fall back.
+    pub env_decay: f32,
+    /// Saturation after the filter, 0..1.
+    pub drive: f32,
+    /// Seconds to glide from one note to the next when they overlap.
+    pub glide: f32,
+    pub attack: f32,
+    pub decay: f32,
+    pub sustain: f32,
+    pub release: f32,
+}
+
+impl Default for BassParams {
+    fn default() -> Self {
+        Self {
+            wave: Wave::Saw,
+            sub: 0.6,
+            reese: 0.0,
+            detune: 14.0,
+            cutoff: 280.0,
+            resonance: 0.45,
+            env_amount: 3.0,
+            env_decay: 0.22,
+            drive: 0.3,
+            glide: 0.06,
+            attack: 0.002,
+            decay: 0.3,
+            sustain: 0.8,
+            release: 0.08,
+        }
+    }
+}
+
+pub const BASS_MAX_ENV_OCTAVES: f32 = 7.0;
+pub const BASS_MAX_GLIDE: f32 = 1.0;
+pub const BASS_MAX_DETUNE: f32 = 50.0;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SamplerParams {
     pub path: Option<PathBuf>,
@@ -153,6 +209,7 @@ impl Default for SamplerParams {
 pub enum Instrument {
     Sampler(SamplerParams),
     Synth(SynthParams),
+    Bass(BassParams),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -180,6 +237,18 @@ impl Channel {
                 path,
                 ..Default::default()
             }),
+            volume: 0.8,
+            pan: 0.0,
+            mute: false,
+            mixer_track: 0,
+            colour: None,
+        }
+    }
+
+    pub fn bass(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            instrument: Instrument::Bass(BassParams::default()),
             volume: 0.8,
             pan: 0.0,
             mute: false,
@@ -271,6 +340,83 @@ pub struct ReverbFx {
     pub mix: f32,
 }
 
+/// The gate threshold that means "gate off", in dB.
+pub const AMP_GATE_OFF: f32 = -96.0;
+pub const AMP_GATE_MAX: f32 = -20.0;
+/// Range of the tone controls, in dB either way.
+pub const AMP_TONE_RANGE: f32 = 12.0;
+pub const AMP_LEVEL_MIN: f32 = -30.0;
+pub const AMP_LEVEL_MAX: f32 = 12.0;
+
+/// A guitar amp: noise gate, overdrive pedal, two preamp stages, a tone
+/// stack, a power amp with presence, and a speaker cabinet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AmpFx {
+    pub on: bool,
+    /// Noise gate threshold in dB; `AMP_GATE_OFF` leaves the gate open.
+    pub gate: f32,
+    /// The overdrive pedal in front of the amp, 0 (bypassed) .. 1.
+    pub boost: f32,
+    /// Preamp gain, 0 (clean) .. 1 (high gain).
+    pub gain: f32,
+    /// Tone stack, in dB.
+    pub bass: f32,
+    pub mid: f32,
+    pub treble: f32,
+    /// Top-end lift in the power amp, 0..1.
+    pub presence: f32,
+    /// Runs the sound through a 4x12 speaker cabinet.
+    pub cab: bool,
+    /// Output level in dB.
+    pub level: f32,
+}
+
+impl Default for AmpFx {
+    fn default() -> Self {
+        Self {
+            on: false,
+            gate: -70.0,
+            boost: 0.0,
+            gain: 0.5,
+            bass: 2.0,
+            mid: -1.0,
+            treble: 2.0,
+            presence: 0.4,
+            cab: true,
+            level: -6.0,
+        }
+    }
+}
+
+pub const CRUSH_MIN_BITS: f32 = 1.0;
+pub const CRUSH_MAX_BITS: f32 = 16.0;
+pub const CRUSH_MIN_RATE: f32 = 200.0;
+pub const CRUSH_MAX_RATE: f32 = 48_000.0;
+
+/// A bitcrusher: fewer bits makes the sound grainy, a lower rate makes it
+/// buzz and alias like an old sampler.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CrushFx {
+    pub on: bool,
+    /// Bit depth, `CRUSH_MIN_BITS..=CRUSH_MAX_BITS`; fractions step smoothly.
+    pub bits: f32,
+    /// The rate the sound is held at, in Hz.
+    pub rate: f32,
+    /// 0 (dry) .. 1 (fully crushed).
+    pub mix: f32,
+}
+
+impl Default for CrushFx {
+    fn default() -> Self {
+        Self {
+            on: false,
+            bits: 8.0,
+            rate: 11_025.0,
+            mix: 1.0,
+        }
+    }
+}
+
 pub const EQ_BANDS: usize = 5;
 /// The most a band can boost or cut, in dB.
 pub const EQ_MAX_GAIN: f32 = 18.0;
@@ -343,9 +489,15 @@ impl Default for EqFx {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrackFx {
+    /// First in the chain, as a guitar amp would be.
+    #[serde(default)]
+    pub amp: AmpFx,
     #[serde(default)]
     pub eq: EqFx,
     pub filter: FilterFx,
+    /// Projects saved before the bitcrusher existed load with it off.
+    #[serde(default)]
+    pub crush: CrushFx,
     pub delay: DelayFx,
     pub reverb: ReverbFx,
 }
@@ -353,12 +505,14 @@ pub struct TrackFx {
 impl Default for TrackFx {
     fn default() -> Self {
         Self {
+            amp: AmpFx::default(),
             eq: EqFx::default(),
             filter: FilterFx {
                 on: false,
                 cutoff: 2000.0,
                 resonance: 0.2,
             },
+            crush: CrushFx::default(),
             delay: DelayFx {
                 on: false,
                 steps: 3,

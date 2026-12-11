@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "fader": {
+      "command": "./target/release/fader-mcp",
+      "args": []
+    }
+  }
+}

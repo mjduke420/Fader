@@ -155,7 +155,7 @@ impl Project {
     pub fn auto_value(&self, target: AutoTarget) -> Option<f32> {
         let synth = |channel: usize| match &self.channels.get(channel)?.instrument {
             Instrument::Synth(synth) => Some(synth),
-            Instrument::Sampler(_) => None,
+            Instrument::Sampler(_) | Instrument::Bass(_) => None,
         };
         let switch = |on: bool| if on { 1.0 } else { 0.0 };
         Some(match target {

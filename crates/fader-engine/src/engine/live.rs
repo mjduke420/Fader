@@ -245,6 +245,7 @@ impl Engine {
                         to,
                         offset: at,
                         ticks_per_frame,
+                        rate: self.rate,
                     };
                     trigger(
                         project,

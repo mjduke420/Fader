@@ -113,6 +113,11 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
             app.view.show_channel = true;
             ui.close_menu();
         }
+        if ui.button("Bass synth").clicked() {
+            app.view.selected = app.project.add_channel(Channel::bass("Bass"));
+            app.view.show_channel = true;
+            ui.close_menu();
+        }
         if ui.button("Synth").clicked() {
             app.view.selected = app.project.add_channel(Channel::synth("Synth"));
             ui.close_menu();

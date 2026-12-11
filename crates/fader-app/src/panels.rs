@@ -5,7 +5,10 @@ use crate::app::FaderApp;
 use crate::{theme, widgets};
 use eframe::egui::{self, RichText, Slider};
 use fader_core::library::AUDIO_EXTENSIONS;
-use fader_core::{AutoTarget, Instrument, SamplerParams, SynthParams, Wave};
+use fader_core::{
+    AutoTarget, BassParams, Instrument, SamplerParams, SynthParams, Wave, BASS_MAX_DETUNE,
+    BASS_MAX_ENV_OCTAVES, BASS_MAX_GLIDE,
+};
 use fader_midi::Target;
 
 pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
@@ -30,6 +33,7 @@ pub fn channel_settings(app: &mut FaderApp, ctx: &egui::Context) {
             match &mut channel.instrument {
                 Instrument::Sampler(params) => browse = sampler(ui, params),
                 Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
+                Instrument::Bass(params) => bass(ui, params),
             }
             if let Some(target) = automate {
                 app.automate(target);
@@ -73,6 +77,65 @@ fn sampler(ui: &mut egui::Ui, params: &mut SamplerParams) -> bool {
             .small(),
     );
     browse
+}
+
+fn seconds(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {
+    ui.add(
+        Slider::new(value, 0.001..=max)
+            .logarithmic(true)
+            .suffix(" s")
+            .text(label),
+    );
+}
+
+/// The bass synth: mono, with glide between overlapping notes.
+fn bass(ui: &mut egui::Ui, p: &mut BassParams) {
+    ui.horizontal(|ui| {
+        ui.label("Wave");
+        egui::ComboBox::from_id_salt("bass-wave")
+            .selected_text(p.wave.label())
+            .width(80.0)
+            .show_ui(ui, |ui| {
+                for wave in Wave::ALL {
+                    ui.selectable_value(&mut p.wave, wave, wave.label());
+                }
+            });
+        widgets::knob(ui, &mut p.sub, 0.0..=1.0, 0.6, "Sub");
+        widgets::knob(ui, &mut p.reese, 0.0..=1.0, 0.0, "Reese");
+    });
+    ui.add(
+        Slider::new(&mut p.detune, 0.0..=BASS_MAX_DETUNE)
+            .suffix(" ct")
+            .text("Reese detune"),
+    );
+    ui.separator();
+    ui.label(RichText::new("FILTER").color(theme::TEXT_DIM).small());
+    ui.add(
+        Slider::new(&mut p.cutoff, 20.0..=8_000.0)
+            .logarithmic(true)
+            .suffix(" Hz")
+            .text("Cutoff"),
+    );
+    ui.add(Slider::new(&mut p.resonance, 0.0..=1.0).text("Resonance"));
+    ui.add(
+        Slider::new(&mut p.env_amount, 0.0..=BASS_MAX_ENV_OCTAVES)
+            .suffix(" oct")
+            .text("Env amount"),
+    );
+    seconds(ui, &mut p.env_decay, 5.0, "Env decay");
+    ui.add(Slider::new(&mut p.drive, 0.0..=1.0).text("Drive"));
+    ui.separator();
+    ui.label(RichText::new("AMP & GLIDE").color(theme::TEXT_DIM).small());
+    seconds(ui, &mut p.attack, 5.0, "Attack");
+    seconds(ui, &mut p.decay, 5.0, "Decay");
+    ui.add(Slider::new(&mut p.sustain, 0.0..=1.0).text("Sustain"));
+    seconds(ui, &mut p.release, 5.0, "Release");
+    ui.add(
+        Slider::new(&mut p.glide, 0.0..=BASS_MAX_GLIDE)
+            .suffix(" s")
+            .text("Glide"),
+    )
+    .on_hover_text("Overlap two notes to glide between them");
 }
 
 fn synth(

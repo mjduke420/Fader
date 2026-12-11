@@ -358,8 +358,10 @@ impl Project {
             channel.volume = finite_or(channel.volume, 0.8).clamp(0.0, 1.25);
             channel.pan = finite_or(channel.pan, 0.0).clamp(-1.0, 1.0);
             channel.mixer_track = channel.mixer_track.min(self.mixer.len() - 1);
-            if let Instrument::Synth(s) = &mut channel.instrument {
-                sanitize_synth(s);
+            match &mut channel.instrument {
+                Instrument::Synth(s) => sanitize_synth(s),
+                Instrument::Bass(b) => sanitize_bass(b),
+                Instrument::Sampler(_) => {}
             }
         }
         let pattern_count = self.patterns.len();
@@ -419,12 +421,40 @@ fn sanitize_fx(fx: &mut TrackFx) {
     }
     fx.filter.cutoff = finite_or(fx.filter.cutoff, 2000.0).clamp(20.0, 20_000.0);
     fx.filter.resonance = finite_or(fx.filter.resonance, 0.2).clamp(0.0, 1.0);
+    let amp = &mut fx.amp;
+    amp.gate = finite_or(amp.gate, -70.0).clamp(AMP_GATE_OFF, AMP_GATE_MAX);
+    amp.boost = finite_or(amp.boost, 0.0).clamp(0.0, 1.0);
+    amp.gain = finite_or(amp.gain, 0.5).clamp(0.0, 1.0);
+    for tone in [&mut amp.bass, &mut amp.mid, &mut amp.treble] {
+        *tone = finite_or(*tone, 0.0).clamp(-AMP_TONE_RANGE, AMP_TONE_RANGE);
+    }
+    amp.presence = finite_or(amp.presence, 0.4).clamp(0.0, 1.0);
+    amp.level = finite_or(amp.level, -6.0).clamp(AMP_LEVEL_MIN, AMP_LEVEL_MAX);
+    fx.crush.bits = finite_or(fx.crush.bits, 8.0).clamp(CRUSH_MIN_BITS, CRUSH_MAX_BITS);
+    fx.crush.rate = finite_or(fx.crush.rate, 11_025.0).clamp(CRUSH_MIN_RATE, CRUSH_MAX_RATE);
+    fx.crush.mix = finite_or(fx.crush.mix, 1.0).clamp(0.0, 1.0);
     fx.delay.steps = fx.delay.steps.clamp(1, 16);
     fx.delay.feedback = finite_or(fx.delay.feedback, 0.35).clamp(0.0, 0.9);
     fx.delay.mix = finite_or(fx.delay.mix, 0.3).clamp(0.0, 1.0);
     fx.reverb.size = finite_or(fx.reverb.size, 0.6).clamp(0.0, 1.0);
     fx.reverb.damp = finite_or(fx.reverb.damp, 0.5).clamp(0.0, 1.0);
     fx.reverb.mix = finite_or(fx.reverb.mix, 0.25).clamp(0.0, 1.0);
+}
+
+fn sanitize_bass(b: &mut BassParams) {
+    b.sub = finite_or(b.sub, 0.6).clamp(0.0, 1.0);
+    b.reese = finite_or(b.reese, 0.0).clamp(0.0, 1.0);
+    b.detune = finite_or(b.detune, 14.0).clamp(0.0, BASS_MAX_DETUNE);
+    b.cutoff = finite_or(b.cutoff, 280.0).clamp(20.0, 20_000.0);
+    b.resonance = finite_or(b.resonance, 0.45).clamp(0.0, 1.0);
+    b.env_amount = finite_or(b.env_amount, 3.0).clamp(0.0, BASS_MAX_ENV_OCTAVES);
+    b.env_decay = finite_or(b.env_decay, 0.22).clamp(0.005, 5.0);
+    b.drive = finite_or(b.drive, 0.3).clamp(0.0, 1.0);
+    b.glide = finite_or(b.glide, 0.06).clamp(0.0, BASS_MAX_GLIDE);
+    b.attack = finite_or(b.attack, 0.002).clamp(0.001, 5.0);
+    b.decay = finite_or(b.decay, 0.3).clamp(0.001, 5.0);
+    b.sustain = finite_or(b.sustain, 0.8).clamp(0.0, 1.0);
+    b.release = finite_or(b.release, 0.08).clamp(0.001, 5.0);
 }
 
 fn sanitize_synth(s: &mut SynthParams) {

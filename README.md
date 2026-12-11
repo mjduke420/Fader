@@ -11,8 +11,10 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist. Clips take the colour of the channel they play. Right-click a clip to rename its pattern, split it into one clip per channel, or delete it; right-click a track to name it.
 - **Automation**: right-click a knob, fader or mute light and choose **Automate** to put its curve on the playlist. Click to add points, drag them, drag the title to move the clip and its right end to stretch it. Curves play in SONG mode and in exports.
 - **Live mode** (the **LIVE** button beside PAT and SONG): the rack channels sit side by side with the patterns in rows under them. Click a cell to loop that pattern on that channel, or the ▶ at the left of a row to launch the whole row; changes take over at the next bar. Each channel has a stop button, and double-clicking a cell opens it in the piano roll.
-- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
-- **Instruments**: a sampler (WAV, FLAC, OGG, MP3) and a three-oscillator synth.
+- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a guitar amp (noise gate, overdrive pedal, two-stage preamp, bass / mid / treble, presence and a 4x12 cabinet), a bitcrusher (bits, rate, mix), a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
+- **Instruments**: a sampler (WAV, FLAC, OGG, MP3), a three-oscillator synth, and a mono **bass synth** (saw or square with a sine sub, a detuned "reese" oscillator, a 24 dB resonant filter with its own envelope, drive, and glide between overlapping notes).
+- **Fader Kit**: Fader's own drums and instruments, synthesised from scratch and written to `~/Fader/Library/Fader Kit` on first start: kick, boom, snare, clap, hats, ride, crash, rim, toms, cowbell, shaker, and bass pluck, sub bass, electric piano, pluck, saw lead, warm pad, organ and bell. Delete a file and it comes back; replace one and yours is kept.
+- **AI control** over MCP: an assistant can read the project, add channels, program drums and melodies, change any instrument or effect setting, arrange the song and press play, all live in the open window (see below).
 - **Browser** over your sample folders with search; click to preview, double-click to add as a channel.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
 - Save / open `.fader` projects (JSON), undo / redo, export to WAV or FLAC.
@@ -85,7 +87,34 @@ sequencer mode the selected channel's steps show in its colour with the
 playhead in white. A pad turns white while held. The light messages are also
 taken from the Launchkey guides.
 
+## AI control (MCP)
+
+`fader-mcp` is a Model Context Protocol server. While Fader is open, an AI
+assistant can use it to build beats and tweak settings, and every change shows
+in the window and can be undone with Ctrl+Z.
+
+```bash
+cargo build --release -p fader-mcp
+```
+
+Claude Code picks it up from `.mcp.json` when started in this folder. For other
+assistants (Hermes, Claude Desktop) add a stdio server whose command is the
+full path to `target/release/fader-mcp`.
+
+Tools: `get_project`, `list_sounds`, `set_tempo`, `add_channel`,
+`remove_channel`, `set_steps`, `set_notes`, `update_channel`,
+`update_mixer_track`, `add_pattern`, `set_pattern_bars`, `arrange`, `play`,
+`stop`. Settings are changed with partial objects in the shape `get_project`
+returns, so every knob, including the amp and bass synth, is reachable.
+
+Fader listens on 127.0.0.1 only, on a port the system picks, and answers only
+requests that carry the random token it writes to
+`~/.config/fader/control.json` (readable by you alone). The file is removed
+when Fader closes.
+
 ## Not built yet
+
+- Live audio input, to play a guitar through the amp (it works on any channel's sound today).
 
 - Hosting VST3 / CLAP / LV2 plugins.
 - SoundFont (`.sf2`) and WavPack (`.wv`) support.
@@ -98,6 +127,8 @@ taken from the Launchkey guides.
 | `fader-core` | Project model, editing operations, sample library lookup |
 | `fader-engine` | Realtime engine: sequencer, sampler and synth voices, effects, mixer |
 | `fader-midi` | MIDI input and MIDI-learn bindings |
+| `fader-control` | Remote-control protocol, project edits, the local control port and its client |
+| `fader-mcp` | The MCP server for AI assistants |
 | `fader-app` | The interface (egui) and audio output (cpal) |
 
 ```bash

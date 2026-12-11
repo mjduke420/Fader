@@ -14,6 +14,7 @@ rtrb = "0.3"
 fader-core = { path = "crates/fader-core" }
 fader-engine = { path = "crates/fader-engine" }
 fader-midi = { path = "crates/fader-midi" }
+fader-control = { path = "crates/fader-control" }
 
 # Audio code is unusable unoptimised, so keep some optimisation in dev builds.
 [profile.dev]

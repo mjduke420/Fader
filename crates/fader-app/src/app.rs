@@ -8,12 +8,14 @@ use crate::piano_roll::PianoState;
 use crate::playlist::PlaylistState;
 use crate::{browser, input, live, mixer, panels, piano_roll, playlist, rack, theme, toolbar};
 use eframe::egui;
+use fader_control::server::{self as control_server, ControlServer};
+use fader_control::{Response, Transport};
 use fader_core::library;
 use fader_core::{
     Channel, Clip, Instrument, Note, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
 };
 use fader_engine::{
-    render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
+    kit, render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
     layout_message, layout_report, light_message, pad_action, pad_hit, pad_lights, shift_message,
@@ -143,6 +145,8 @@ pub struct FaderApp {
     undo: Vec<Project>,
     redo: Vec<Project>,
     screenshot: Option<Screenshot>,
+    /// The port an AI assistant (through `fader-mcp`) uses to drive the app.
+    control: Option<ControlServer>,
 }
 
 mod midi;
@@ -154,7 +158,25 @@ impl FaderApp {
         midi_log: Option<PathBuf>,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
+        // Our own drum kit and instruments, written on first run so a new
+        // install makes sound without any sample packs.
+        let kit = crate::config::install_kit();
         let config = Config::load();
+        // Not for screenshot runs, which would take over a running app's port.
+        let control = if screenshot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            let file = control_server::info_path();
+            Some(control_server::start(file.as_deref(), move || {
+                ctx.request_repaint()
+            }))
+        } else {
+            None
+        };
+        let control_error = match &control {
+            Some(Err(e)) => Some(format!("AI control is off: {e}")),
+            _ => None,
+        };
+        let control = control.and_then(Result::ok);
         let shared = Arc::new(Shared::new());
         let (audio, handle) = audio::start(shared.clone());
         let (audio, audio_status) = match audio {
@@ -171,13 +193,18 @@ impl FaderApp {
             None => (None, None),
         };
         let project = starter_project(&config.library_dirs);
-        let status = if config.library_dirs.is_empty() {
+        let status = if let Err(e) = &kit {
+            format!("Could not write Fader's own sounds: {e}")
+        } else if let Some(e) = control_error {
+            e
+        } else if config.library_dirs.is_empty() {
             "No sample library found. Use File > Add sample folder.".to_string()
         } else {
             "Ready. Space plays; the computer keyboard and MIDI keys play the selected channel."
                 .to_string()
         };
         let mut app = Self {
+            control,
             committed: project.clone(),
             project,
             view: View {
@@ -333,9 +360,7 @@ impl FaderApp {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Sampler".into());
-        self.view.selected = self
-            .project
-            .add_channel(Channel::sampler(name, Some(path.to_path_buf())));
+        self.view.selected = self.project.add_channel(sampler_for(name, path));
     }
 
     /// Asks for a sample file, starting in the sample library, and adds it
@@ -503,7 +528,7 @@ impl FaderApp {
             .iter()
             .map(|c| match &c.instrument {
                 Instrument::Sampler(params) => params.path.clone(),
-                Instrument::Synth(_) => None,
+                Instrument::Synth(_) | Instrument::Bass(_) => None,
             })
             .collect();
         let samples = paths
@@ -526,6 +551,40 @@ impl FaderApp {
             self.undo
                 .push(std::mem::replace(&mut self.project, next.clone()));
             self.committed = next;
+        }
+    }
+
+    /// Carries out requests from an AI assistant. Edits replace the project
+    /// like any other change, so they show at once and Ctrl+Z undoes them.
+    fn serve_control(&mut self) {
+        let Some(server) = &self.control else {
+            return;
+        };
+        let jobs: Vec<_> = server.jobs.try_iter().collect();
+        for job in jobs {
+            // Its caller was already told it failed and may be retrying.
+            if job.is_stale() {
+                continue;
+            }
+            match fader_control::apply(&self.project, &job.op, &self.config.library_dirs) {
+                Ok(outcome) => {
+                    if let Some(project) = outcome.project {
+                        self.project = project;
+                        self.view.status = "Changed by the AI assistant (Ctrl+Z undoes it).".into();
+                    }
+                    match outcome.transport {
+                        Some(Transport::Play { song }) => {
+                            self.view.song_mode = song;
+                            self.view.live = false;
+                            self.play();
+                        }
+                        Some(Transport::Stop) => self.stop(),
+                        None => {}
+                    }
+                    job.answer(Response::success(outcome.result));
+                }
+                Err(e) => job.answer(Response::failure(e)),
+            }
         }
     }
 
@@ -631,6 +690,7 @@ impl eframe::App for FaderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.clamp_selection();
         self.poll_engine();
+        self.serve_control();
         input::handle_midi(self);
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
@@ -673,20 +733,37 @@ fn read_project(path: &Path) -> Result<Project, String> {
     Project::from_json(&text)
 }
 
-/// The project a new session starts with: a drum kit from the sample library,
-/// a synth, and a simple beat so pressing play makes sound straight away.
+/// A sampler channel for a file. Fader's own pitched instruments play at
+/// their recorded root note and stop when the key is let go; everything
+/// else plays as a one-shot.
+pub fn sampler_for(name: impl Into<String>, path: &Path) -> Channel {
+    fader_control::sampler_channel(&name.into(), path)
+}
+
+/// Finds one of Fader's own sounds in the library folders.
+fn kit_sample(library: &[PathBuf], name: &str) -> Option<PathBuf> {
+    let sound = kit::sound(name)?;
+    library
+        .iter()
+        .map(|root| sound.path_in(root))
+        .find(|path| path.is_file())
+        .or_else(|| library::find_by_name(library, &sound.file_name()))
+}
+
+/// The project a new session starts with: Fader's own drum kit, a synth,
+/// and a simple beat so pressing play makes sound straight away.
 pub fn starter_project(library: &[PathBuf]) -> Project {
     const DRUMS: [(&str, &str, &[u32]); 4] = [
-        ("Kick", "808 Kick.wav", &[0, 4, 8, 12]),
-        ("Snare", "808 Snare.wav", &[4, 12]),
-        ("Hat", "808 CH.wav", &[2, 6, 10, 14]),
-        ("Open hat", "808 OH.wav", &[]),
+        ("Kick", "Kick", &[0, 4, 8, 12]),
+        ("Snare", "Snare", &[4, 12]),
+        ("Hat", "Closed Hat", &[2, 6, 10, 14]),
+        ("Open hat", "Open Hat", &[]),
     ];
     const BASS: [(u32, u8); 4] = [(0, 36), (3, 36), (6, 39), (10, 34)];
 
     let mut project = Project::new();
-    for (name, file, steps) in DRUMS {
-        let mut channel = Channel::sampler(name, library::find_by_name(library, file));
+    for (name, sound, steps) in DRUMS {
+        let mut channel = Channel::sampler(name, kit_sample(library, sound));
         channel.mixer_track = 1;
         let index = project.add_channel(channel);
         for &step in steps {
@@ -735,6 +812,45 @@ mod tests {
         assert_eq!(checked, project);
     }
 
+    #[test]
+    fn starter_project_uses_and_plays_the_built_in_kit() {
+        let root = std::env::temp_dir().join(format!("fader-starter-kit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        kit::install(&root).expect("kit installs");
+        let project = starter_project(std::slice::from_ref(&root));
+        let samples: Vec<Option<Arc<Sample>>> = project
+            .channels
+            .iter()
+            .map(|c| match &c.instrument {
+                Instrument::Sampler(p) => p
+                    .path
+                    .as_ref()
+                    .map(|p| Arc::new(Sample::load(p).expect("kit sample loads"))),
+                Instrument::Synth(_) | Instrument::Bass(_) => None,
+            })
+            .collect();
+        assert_eq!(samples.iter().filter(|s| s.is_some()).count(), 4);
+        let audio = render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
+        let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.2 && peak <= 1.0, "peak was {peak}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kit_instruments_load_pitched_and_drums_as_one_shots() {
+        let lib = Path::new("/lib");
+        let bass = kit::sound("Bass Pluck").expect("bass").path_in(lib);
+        let Instrument::Sampler(params) = sampler_for("Bass", &bass).instrument else {
+            panic!("not a sampler");
+        };
+        assert_eq!((params.root, params.one_shot), (36, false));
+        let kick = kit::sound("Kick").expect("kick").path_in(lib);
+        let Instrument::Sampler(params) = sampler_for("Kick", &kick).instrument else {
+            panic!("not a sampler");
+        };
+        assert!(params.one_shot);
+    }
+
     /// Renders the starter beat with real samples from a library on disk:
     /// `FADER_LIBRARY=<folder> cargo test -p fader-app -- --ignored`
     #[test]
@@ -751,7 +867,7 @@ mod tests {
                 Instrument::Sampler(p) => {
                     p.path.as_ref().map(|p| Arc::new(Sample::load(p).unwrap()))
                 }
-                Instrument::Synth(_) => None,
+                Instrument::Synth(_) | Instrument::Bass(_) => None,
             })
             .collect();
         assert!(

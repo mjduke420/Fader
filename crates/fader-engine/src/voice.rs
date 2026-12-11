@@ -1,5 +1,7 @@
 //! One playing note: either a sample being read back or a synth voice.
 
+mod bass;
+
 use crate::sample::Sample;
 use fader_core::{Channel, Instrument, SamplerParams, SynthParams, Wave};
 use std::f32::consts::PI;
@@ -46,6 +48,11 @@ pub struct Voice {
     stage: Stage,
     ic1: f32,
     ic2: f32,
+    /// Second filter stage of the bass synth.
+    ic3: f32,
+    ic4: f32,
+    /// The bass synth's filter envelope, 1 at the start falling to 0.
+    fenv: f32,
     rng: u32,
 }
 
@@ -94,6 +101,9 @@ impl Voice {
             stage: Stage::Attack,
             ic1: 0.0,
             ic2: 0.0,
+            ic3: 0.0,
+            ic4: 0.0,
+            fenv: 0.0,
             rng: 1,
         }
     }
@@ -123,8 +133,37 @@ impl Voice {
             stage: Stage::Attack,
             ic1: 0.0,
             ic2: 0.0,
+            ic3: 0.0,
+            ic4: 0.0,
+            fenv: 1.0,
             rng: seed,
         };
+    }
+
+    /// True if the note is sounding and still held `frames` from now, so a
+    /// new note starting then overlaps it. A note still waiting for its own
+    /// start counts only once it has begun.
+    pub fn held_after(&self, frames: u32) -> bool {
+        self.active
+            && !self.released
+            && self.delay <= frames
+            && self
+                .hold
+                .is_none_or(|left| self.delay.saturating_add(left) > frames)
+    }
+
+    /// Takes over a new note without restarting: the pitch glides to it over
+    /// `glide` frames and the envelopes carry on, as on a mono synth.
+    pub fn legato(&mut self, note: &NoteStart, glide: u32, age: u64) {
+        let semitones = f32::from(note.pitch) - f32::from(self.pitch);
+        self.slide_by(semitones, note.delay, glide.max(1));
+        // Hold counts down only once the voice's own start delay has passed.
+        let wait = note.delay.saturating_sub(self.delay);
+        self.hold = note.hold.map(|frames| frames.saturating_add(wait));
+        self.src = note.src;
+        self.live = note.live;
+        self.age = age;
+        self.gain = (note.vel as f32 / 127.0).powf(1.5);
     }
 
     /// Glides the note to `semitones` away from its own pitch over `frames`
@@ -174,6 +213,9 @@ impl Voice {
             (Instrument::Sampler(_), None) => self.active = false,
             (Instrument::Synth(params), _) => {
                 self.render_synth(params, rate, pitch_ratio, gains, out)
+            }
+            (Instrument::Bass(params), _) => {
+                self.render_bass(params, rate, pitch_ratio, gains, out)
             }
         }
     }
@@ -262,25 +304,8 @@ impl Voice {
             if !self.gate() {
                 continue;
             }
-            if self.released {
-                self.stage = Stage::Release;
-            }
-            match self.stage {
-                Stage::Attack => {
-                    self.env += attack;
-                    if self.env >= 1.0 {
-                        self.env = 1.0;
-                        self.stage = Stage::Decay;
-                    }
-                }
-                Stage::Decay => self.env += (p.sustain - self.env) * decay,
-                Stage::Release => {
-                    self.env -= self.env * release;
-                    if self.env < 1e-4 {
-                        self.active = false;
-                        return;
-                    }
-                }
+            if !self.step_envelope(attack, decay, p.sustain, release) {
+                return;
             }
             let mut x = 0.0;
             for i in 0..3 {
@@ -302,6 +327,36 @@ impl Voice {
             frame[0] += y * gains.0;
             frame[1] += y * gains.1;
         }
+    }
+}
+
+impl Voice {
+    /// Moves the amplitude envelope on one frame. `attack` is the rise per
+    /// frame; `decay` and `release` are the fraction of the way to go per
+    /// frame. False once the note has died away.
+    #[inline]
+    fn step_envelope(&mut self, attack: f32, decay: f32, sustain: f32, release: f32) -> bool {
+        if self.released {
+            self.stage = Stage::Release;
+        }
+        match self.stage {
+            Stage::Attack => {
+                self.env += attack;
+                if self.env >= 1.0 {
+                    self.env = 1.0;
+                    self.stage = Stage::Decay;
+                }
+            }
+            Stage::Decay => self.env += (sustain - self.env) * decay,
+            Stage::Release => {
+                self.env -= self.env * release;
+                if self.env < 1e-4 {
+                    self.active = false;
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
