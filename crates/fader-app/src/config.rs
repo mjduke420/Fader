@@ -106,11 +106,9 @@ pub fn install_kit() -> Result<usize, String> {
     fader_engine::kit::install(&library)
 }
 
-/// Sample folders that exist on this machine: `~/Fader/Library`.
+/// The sample folder Fader starts with, `~/Fader/Library`, if it exists.
 fn default_library_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    dirs.extend(home_library());
-    dirs.into_iter().filter(|d| d.is_dir()).collect()
+    home_library().into_iter().filter(|d| d.is_dir()).collect()
 }
 
 #[cfg(test)]

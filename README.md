@@ -57,7 +57,8 @@ needs nothing extra.
 
 ## Samples
 
-Fader looks for samples in `~/Fader/Library`. Add other folders with **File > Add sample folder**.
+Fader looks for samples in `~/Fader/Library`, where it writes its own Fader
+Kit on first start. Add other folders with **File > Add sample folder**.
 
 Projects remember samples by path; when a project moves between machines,
 Fader finds each sample again by its folder and file name under the library.
