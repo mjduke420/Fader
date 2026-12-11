@@ -38,7 +38,10 @@ impl FaderApp {
                 if pads.live() {
                     // Live mode: pads launch the decks' patterns.
                     if velocity > 0 {
-                        let _ = to_ui.send(MidiEvent::LivePad(pad));
+                        let _ = to_ui.send(MidiEvent::LivePad {
+                            pad,
+                            shift: pads.shift(),
+                        });
                     }
                     return;
                 }
@@ -127,7 +130,8 @@ impl FaderApp {
             live_pad_lights(
                 &crate::live_control::pad_states(self),
                 &self.pad_held,
-                blink_on(),
+                blink_on(LIVE_BLINK_MS),
+                blink_on(ONE_SHOT_PULSE_MS),
             )
         } else {
             self.pattern_pad_lights(mode)
@@ -196,10 +200,13 @@ impl FaderApp {
 /// How often a pad waiting for the launch line blinks on the controller.
 const LIVE_BLINK_MS: u128 = 333;
 
-/// Whether blinking pads are lit right now.
-fn blink_on() -> bool {
+/// How often a one-shot pad pulses: slower than a queued pad's blink.
+const ONE_SHOT_PULSE_MS: u128 = 900;
+
+/// Whether pads blinking every `period` milliseconds are lit right now.
+fn blink_on(period: u128) -> bool {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    (now / LIVE_BLINK_MS).is_multiple_of(2)
+    (now / period).is_multiple_of(2)
 }

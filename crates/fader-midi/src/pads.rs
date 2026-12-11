@@ -21,6 +21,9 @@ const PADS_PER_ROW: u8 = 8;
 const LAYOUT_STATUS: u8 = 0xBF;
 const LAYOUT_CC: u8 = 3;
 const DRUM_CHANNEL: u8 = 9;
+/// In its custom pad layout an FLkey Mini sends pad N as note N - 1 on MIDI
+/// channel 7 (seen on the MIDI port, not the DAW port).
+const CUSTOM_CHANNEL: u8 = 6;
 /// The engine plays notes from here up on the drum channel as rack channels.
 const RACK_BASE_NOTE: u8 = 36;
 /// The note of the bottom-left pad in instrument mode.
@@ -211,18 +214,21 @@ pub fn pad_lights(view: &PadView) -> [u8; PAD_COUNT] {
 pub enum LivePad {
     Empty,
     Assigned(usize),
+    /// Assigned to play once; pulses slowly to tell it from a loop.
+    AssignedOnce(usize),
     /// Waiting for the next launch line; blinks.
     Queued(usize),
     Playing(usize),
 }
 
 /// The palette colour of each pad in live mode: a held pad is white, an
-/// assigned pad dim, the playing pad bright and a queued pad blinks with
-/// `blink_on`.
+/// assigned pad dim, the playing pad bright, a queued pad blinks with
+/// `blink_on` and a one-shot pad pulses with the slower `pulse_on`.
 pub fn live_pad_lights(
     pads: &[LivePad; PAD_COUNT],
     held: &[bool; PAD_COUNT],
     blink_on: bool,
+    pulse_on: bool,
 ) -> [u8; PAD_COUNT] {
     std::array::from_fn(|pad| {
         if held[pad] {
@@ -231,6 +237,8 @@ pub fn live_pad_lights(
         match pads[pad] {
             LivePad::Empty => LED_OFF,
             LivePad::Assigned(place) => channel_colour(place).led + DIM_OFFSET,
+            LivePad::AssignedOnce(place) if pulse_on => channel_colour(place).led + DIM_OFFSET,
+            LivePad::AssignedOnce(_) => LED_OFF,
             LivePad::Playing(place) => channel_colour(place).led,
             LivePad::Queued(place) if blink_on => channel_colour(place).led,
             LivePad::Queued(_) => LED_OFF,
@@ -283,11 +291,15 @@ pub fn pad_hit(daw: bool, message: [u8; 3]) -> Option<(usize, u8)> {
         let known = (2..=7).contains(&row) && column < PADS_PER_ROW;
         return known.then(|| ((column + PADS_PER_ROW * (row % 2)) as usize, velocity));
     }
-    if status & 0x0F != DRUM_CHANNEL {
-        return None;
+    match status & 0x0F {
+        // The controller's own (custom) pad layout: pad N is note N - 1.
+        CUSTOM_CHANNEL if (note as usize) < PAD_COUNT => Some((note as usize, velocity)),
+        DRUM_CHANNEL => {
+            let pad = DRUM_LAYOUT.iter().position(|&n| n == note)?;
+            Some((pad, velocity))
+        }
+        _ => None,
     }
-    let pad = DRUM_LAYOUT.iter().position(|&n| n == note)?;
-    Some((pad, velocity))
 }
 
 /// What a pad hit does.
@@ -335,16 +347,22 @@ mod tests {
         pads[1] = LivePad::Playing(2);
         pads[2] = LivePad::Queued(2);
         let held = [false; PAD_COUNT];
-        let on = live_pad_lights(&pads, &held, true);
-        let off = live_pad_lights(&pads, &held, false);
+        pads[4] = LivePad::AssignedOnce(2);
+        let on = live_pad_lights(&pads, &held, true, true);
+        let off = live_pad_lights(&pads, &held, false, false);
         let colour = channel_colour(2).led;
         assert_eq!(on[0], colour + DIM_OFFSET);
         assert_eq!(on[1], colour);
         assert_eq!((on[2], off[2]), (colour, LED_OFF), "queued blinks");
         assert_eq!(on[3], LED_OFF);
+        assert_eq!(
+            (on[4], off[4]),
+            (colour + DIM_OFFSET, LED_OFF),
+            "one-shots pulse"
+        );
         let mut held = held;
         held[3] = true;
-        assert_eq!(live_pad_lights(&pads, &held, true)[3], LED_WHITE);
+        assert_eq!(live_pad_lights(&pads, &held, true, true)[3], LED_WHITE);
     }
 
     #[test]
@@ -362,6 +380,16 @@ mod tests {
         assert_eq!(pad_hit(false, [0x89, 47, 64]), Some((15, 0)));
         assert_eq!(pad_hit(true, [0x90, 96, 100]), Some((0, 100)));
         assert_eq!(pad_hit(true, [0x90, 119, 0]), Some((15, 0)));
+    }
+
+    #[test]
+    fn the_custom_layout_sends_pads_as_notes_0_to_15_on_channel_7() {
+        // Captured from an FLkey Mini: pad 1 then pad 5.
+        assert_eq!(pad_hit(false, [0x96, 0, 127]), Some((0, 127)));
+        assert_eq!(pad_hit(false, [0x86, 4, 0]), Some((4, 0)));
+        assert_eq!(pad_hit(false, [0x96, 15, 90]), Some((15, 90)));
+        assert_eq!(pad_hit(false, [0x96, 16, 90]), None, "past the last pad");
+        assert_eq!(pad_hit(false, [0x90, 4, 90]), None, "a key on channel 1");
     }
 
     #[test]

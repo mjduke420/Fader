@@ -59,8 +59,9 @@ pub enum MidiEvent {
     Pad { pad: usize, pressed: bool },
     /// A pad asked to toggle a step of the selected channel.
     Step(usize),
-    /// Live mode: a pad was pressed; the top row is deck A, the bottom deck B.
-    LivePad(usize),
+    /// Live mode: a pad was pressed, with or without Shift held; the left
+    /// half is deck A, the right half deck B.
+    LivePad { pad: usize, shift: bool },
 }
 
 /// What the interface is showing; not part of the saved project.
@@ -81,6 +82,14 @@ pub struct View {
     pub show_flkey: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
+    /// Live mode: the pattern highlighted in the pattern list.
+    pub live_browse: usize,
+    /// The highlight moved, so the pattern list scrolls to show it.
+    pub live_browse_moved: bool,
+    /// Live mode: loading patterns onto pads (the Record button), so up and
+    /// down move through the pattern list and a pad takes the highlighted
+    /// pattern.
+    pub browsing: bool,
     /// Effect windows that are open: which mixer track, which effect.
     pub fx_windows: Vec<(usize, crate::mixer_fx::FxKind)>,
     pub status: String,
@@ -147,6 +156,11 @@ pub struct FaderApp {
     pub piano: PianoState,
     pub playlist: PlaylistState,
     pub peaks: Vec<f32>,
+    /// Rendered pattern waveforms for live mode's decks.
+    waveforms: crate::waveform::Waveforms,
+    /// Counts the project versions sent to the engine, so waveforms know
+    /// when to render again.
+    project_generation: u64,
     /// Live mode: each deck's level, falling back slowly like the meters.
     pub deck_peaks: [f32; fader_core::live_set::DECK_COUNT],
     pub held: HashMap<u8, HeldNote>,
@@ -271,6 +285,9 @@ impl FaderApp {
                 show_flkey: true,
                 show_midi: false,
                 mixer_selected: 0,
+                live_browse: 0,
+                live_browse_moved: false,
+                browsing: false,
                 fx_windows: Vec::new(),
                 status,
             },
@@ -286,6 +303,8 @@ impl FaderApp {
             playlist: PlaylistState::default(),
             peaks: vec![0.0; MAX_MIXER_TRACKS],
             deck_peaks: [0.0; fader_core::live_set::DECK_COUNT],
+            waveforms: crate::waveform::Waveforms::default(),
+            project_generation: 0,
             held: HashMap::new(),
             midi_rx,
             pads: Arc::new(PadState::default()),
@@ -343,6 +362,17 @@ impl FaderApp {
             self.view.status =
                 "Recording: pads and keys land on the nearest step of this pattern.".to_string();
         }
+    }
+
+    /// A pattern's waveform as it sounds now, or `None` while it renders.
+    pub fn waveform(&mut self, pattern: usize) -> Option<std::sync::Arc<Vec<f32>>> {
+        if pattern >= self.project.patterns.len() {
+            return None;
+        }
+        let mut waves = std::mem::take(&mut self.waveforms);
+        let found = waves.get(self.project_generation, pattern, || self.snapshot());
+        self.waveforms = waves;
+        found
     }
 
     pub fn send(&mut self, command: Command) {
@@ -512,9 +542,13 @@ impl FaderApp {
 
     pub fn open(&mut self) {
         let dialog = rfd::FileDialog::new().add_filter("Fader project", &[PROJECT_EXTENSION]);
-        let Some(path) = dialog.pick_file() else {
-            return;
-        };
+        if let Some(path) = dialog.pick_file() {
+            self.open_path(path);
+        }
+    }
+
+    /// Opens a project file, as File > Open does or `--open` asks.
+    pub fn open_path(&mut self, path: PathBuf) {
         match read_project(&path) {
             Ok(project) => {
                 self.view.status = format!("Opened {}", path.display());
@@ -735,6 +769,7 @@ impl FaderApp {
             let snapshot = Box::new(self.snapshot());
             if self.commands.push(Command::SetSnapshot(snapshot)).is_ok() {
                 self.sent_project = Some(self.project.clone());
+                self.project_generation += 1;
             }
         }
     }

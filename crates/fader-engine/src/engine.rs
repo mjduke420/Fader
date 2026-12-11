@@ -88,10 +88,12 @@ pub enum Command {
     /// Live mode: two decks, each looping a whole pattern.
     SetLive(bool),
     /// Live mode: play a whole pattern on a deck from the next launch line,
-    /// or stop the deck there with `None`.
+    /// or stop the deck there with `None`. A one-shot plays once, then the
+    /// deck goes back to the loop it was playing (or stops if there was none).
     Launch {
         deck: usize,
         pattern: Option<usize>,
+        one_shot: bool,
     },
     /// Live mode: stop both decks at the next launch line.
     StopClips,
@@ -362,7 +364,11 @@ impl Engine {
                 }
             }
             Command::SetLive(on) => self.set_live(on),
-            Command::Launch { deck, pattern } => self.launch(deck, pattern),
+            Command::Launch {
+                deck,
+                pattern,
+                one_shot,
+            } => self.launch(deck, pattern, one_shot),
             Command::SetLaunchGrid(ticks) => self.launch_grid = ticks.max(1) as f64,
             Command::SetDeckMix { deck, mix } => {
                 if deck < DECKS {

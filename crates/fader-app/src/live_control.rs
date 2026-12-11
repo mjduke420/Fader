@@ -3,7 +3,7 @@
 //! engine's launch grid and deck mixes in step, and the pad lights.
 
 use crate::app::FaderApp;
-use fader_core::live_set::{crossfade_gains, suggested_pads, DECK_COUNT, DECK_PADS};
+use fader_core::live_set::{controller_pad, crossfade_gains, suggested_pads, DECK_COUNT};
 use fader_engine::{Command, DeckMix, Queued};
 use fader_midi::{LivePad, MidiMap, PAD_COUNT};
 
@@ -64,11 +64,41 @@ pub fn press(app: &mut FaderApp, deck: usize, pad: usize) {
     if pattern >= app.project.patterns.len() {
         return;
     }
+    let (playing, queued) = deck_state(app, deck);
+    if playing == Some(pattern) && queued.is_none() {
+        // The playing pad pressed again stops the deck at the next line.
+        stop_deck(app, deck);
+        return;
+    }
+    let one_shot = app.project.live.decks[deck].one_shot[pad];
     app.send(Command::Launch {
         deck,
         pattern: Some(pattern),
+        one_shot,
     });
     app.view.pattern = pattern;
+}
+
+/// Switches a pad between looping its pattern and playing it once.
+pub fn toggle_one_shot(app: &mut FaderApp, deck: usize, pad: usize) {
+    let Some(set_deck) = app.project.live.decks.get_mut(deck) else {
+        return;
+    };
+    let (Some(once), Some(held)) = (set_deck.one_shot.get_mut(pad), set_deck.pads.get(pad)) else {
+        return;
+    };
+    if held.is_none() {
+        app.view.status = "Put a pattern on the pad first".to_string();
+        return;
+    }
+    *once = !*once;
+    let what = if *once {
+        "plays once, then back to the loop"
+    } else {
+        "loops"
+    };
+    let side = ["A", "B"][deck];
+    app.view.status = format!("Deck {side}, pad {} {what}", pad + 1);
 }
 
 /// Stops one deck at the next launch line.
@@ -76,6 +106,7 @@ pub fn stop_deck(app: &mut FaderApp, deck: usize) {
     app.send(Command::Launch {
         deck,
         pattern: None,
+        one_shot: false,
     });
 }
 
@@ -96,12 +127,17 @@ pub fn pattern_place(app: &FaderApp, pattern: usize) -> usize {
         .map_or(pattern, |channel| app.project.channel_colour(channel))
 }
 
-/// Each FLkey pad in live mode: top row deck A, bottom row deck B.
+/// Each FLkey pad in live mode: the left half deck A, the right half deck B.
 pub fn pad_states(app: &FaderApp) -> [LivePad; PAD_COUNT] {
     let states: [(Option<usize>, Option<usize>); DECK_COUNT] =
         std::array::from_fn(|deck| deck_state(app, deck));
+    if app.view.browsing {
+        // Loading: every pad blinks in the colour of the pattern it would take.
+        let place = pattern_place(app, app.view.live_browse);
+        return [LivePad::Queued(place); PAD_COUNT];
+    }
     std::array::from_fn(|pad| {
-        let (deck, slot) = (pad / DECK_PADS, pad % DECK_PADS);
+        let (deck, slot) = controller_pad(pad);
         let Some(pattern) = app.project.live.decks[deck].pads[slot] else {
             return LivePad::Empty;
         };
@@ -111,6 +147,8 @@ pub fn pad_states(app: &FaderApp) -> [LivePad; PAD_COUNT] {
             LivePad::Queued(place)
         } else if playing == Some(pattern) {
             LivePad::Playing(place)
+        } else if app.project.live.decks[deck].one_shot[slot] {
+            LivePad::AssignedOnce(place)
         } else {
             LivePad::Assigned(place)
         }
@@ -210,5 +248,79 @@ pub fn sync(app: &mut FaderApp) {
     }
     if all_sent {
         app.live_sent = Some(sent);
+    }
+}
+
+/// A highlight `delta` places on in a list of `len`, stopping at the ends.
+pub fn stepped(current: usize, delta: i32, len: usize) -> usize {
+    let last = len.saturating_sub(1) as i64;
+    (current as i64 + i64::from(delta)).clamp(0, last.max(0)) as usize
+}
+
+/// Live mode's Record button: starts or ends loading patterns onto pads.
+pub fn toggle_loading(app: &mut FaderApp) {
+    app.view.browsing = !app.view.browsing;
+    app.view.status = if app.view.browsing {
+        "Loading: choose a pattern with the channel rack buttons, then press a pad".to_string()
+    } else {
+        "Pads launch patterns".to_string()
+    };
+}
+
+/// Moves the pattern list's highlight up (-1) or down (1).
+pub fn browse(app: &mut FaderApp, delta: i32) {
+    let patterns = app.project.patterns.len();
+    app.view.live_browse = stepped(app.view.live_browse, delta, patterns);
+    app.view.live_browse_moved = true;
+}
+
+/// A controller pad was pressed: while loading it takes the highlighted
+/// pattern, with Shift held it switches between loop and one-shot, and
+/// otherwise it launches its own (or stops it, if it is playing).
+pub fn pad_pressed(app: &mut FaderApp, pad: usize, shift: bool) {
+    let (deck, slot) = controller_pad(pad);
+    if shift && !app.view.browsing {
+        toggle_one_shot(app, deck, slot);
+        return;
+    }
+    deck_pad_pressed(app, deck, slot);
+}
+
+/// A deck's pad was pressed, on the controller or on screen.
+pub fn deck_pad_pressed(app: &mut FaderApp, deck: usize, slot: usize) {
+    if !app.view.browsing {
+        press(app, deck, slot);
+        return;
+    }
+    let pattern = app.view.live_browse;
+    let Some(name) = app.project.patterns.get(pattern).map(|p| p.name.clone()) else {
+        return;
+    };
+    let Some(pad) = app
+        .project
+        .live
+        .decks
+        .get_mut(deck)
+        .and_then(|d| d.pads.get_mut(slot))
+    else {
+        return;
+    };
+    *pad = Some(pattern);
+    // One pattern loaded; the pads launch again.
+    app.view.browsing = false;
+    let side = ["A", "B"][deck];
+    app.view.status = format!("{name} is on deck {side}, pad {}", slot + 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browsing_stops_at_both_ends_of_the_list() {
+        assert_eq!(stepped(0, -1, 5), 0);
+        assert_eq!(stepped(2, 1, 5), 3);
+        assert_eq!(stepped(4, 1, 5), 4);
+        assert_eq!(stepped(3, -1, 0), 0, "an empty list stays at the top");
     }
 }
