@@ -12,10 +12,10 @@ use fader_control::server::{self as control_server, ControlServer};
 use fader_control::{Response, Transport};
 use fader_core::library;
 use fader_core::{
-    Channel, Clip, Instrument, Note, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
+    Channel, Instrument, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
 };
 use fader_engine::{
-    kit, render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
+    render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
     layout_message, layout_report, light_message, pad_action, pad_hit, pad_lights, shift_message,
@@ -155,6 +155,9 @@ pub struct FaderApp {
 
 mod audio_tools;
 mod midi;
+mod starter;
+
+pub use starter::starter_project;
 
 impl FaderApp {
     pub fn new(
@@ -749,151 +752,5 @@ pub fn sampler_for(name: impl Into<String>, path: &Path) -> Channel {
     fader_control::sampler_channel(&name.into(), path)
 }
 
-/// Finds one of Fader's own sounds in the library folders.
-fn kit_sample(library: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let sound = kit::sound(name)?;
-    library
-        .iter()
-        .map(|root| sound.path_in(root))
-        .find(|path| path.is_file())
-        .or_else(|| library::find_by_name(library, &sound.file_name()))
-}
-
-/// The project a new session starts with: Fader's own drum kit, a synth,
-/// and a simple beat so pressing play makes sound straight away.
-pub fn starter_project(library: &[PathBuf]) -> Project {
-    const DRUMS: [(&str, &str, &[u32]); 4] = [
-        ("Kick", "Kick", &[0, 4, 8, 12]),
-        ("Snare", "Snare", &[4, 12]),
-        ("Hat", "Closed Hat", &[2, 6, 10, 14]),
-        ("Open hat", "Open Hat", &[]),
-    ];
-    const BASS: [(u32, u8); 4] = [(0, 36), (3, 36), (6, 39), (10, 34)];
-
-    let mut project = Project::new();
-    for (name, sound, steps) in DRUMS {
-        let mut channel = Channel::sampler(name, kit_sample(library, sound));
-        channel.mixer_track = 1;
-        let index = project.add_channel(channel);
-        for &step in steps {
-            project.toggle_step(0, index, step);
-        }
-    }
-    let mut synth = Channel::synth("Synth");
-    synth.mixer_track = 2;
-    let synth = project.add_channel(synth);
-    for (step, pitch) in BASS {
-        let note = Note {
-            start: step * TICKS_PER_STEP,
-            len: 2 * TICKS_PER_STEP,
-            pitch,
-            vel: 100,
-            pan: 0.0,
-            slide: false,
-        };
-        project.patterns[0].notes_mut(synth).push(note);
-    }
-    project.mixer[1].name = "Drums".to_string();
-    project.mixer[2].name = "Synth".to_string();
-    project.clips = (0..4)
-        .map(|bar| Clip {
-            pattern: 0,
-            track: 0,
-            bar,
-        })
-        .collect();
-    project
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn starter_project_has_a_beat_even_without_a_library() {
-        let project = starter_project(&[]);
-        assert_eq!(project.channels.len(), 5);
-        assert!(project.step_on(0, 0, 0));
-        assert!(!project.patterns[0].notes(4).is_empty());
-        assert_eq!(project.clips.len(), 4);
-        let mut checked = project.clone();
-        checked.sanitize();
-        assert_eq!(checked, project);
-    }
-
-    #[test]
-    fn starter_project_uses_and_plays_the_built_in_kit() {
-        let root = std::env::temp_dir().join(format!("fader-starter-kit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        kit::install(&root).expect("kit installs");
-        let project = starter_project(std::slice::from_ref(&root));
-        let samples: Vec<Option<Arc<Sample>>> = project
-            .channels
-            .iter()
-            .map(|c| match &c.instrument {
-                Instrument::Sampler(p) => p
-                    .path
-                    .as_ref()
-                    .map(|p| Arc::new(Sample::load(p).expect("kit sample loads"))),
-                Instrument::Synth(_) | Instrument::Bass(_) => None,
-            })
-            .collect();
-        assert_eq!(samples.iter().filter(|s| s.is_some()).count(), 4);
-        let audio = render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
-        let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.2 && peak <= 1.0, "peak was {peak}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn kit_instruments_load_pitched_and_drums_as_one_shots() {
-        let lib = Path::new("/lib");
-        let bass = kit::sound("Bass Pluck").expect("bass").path_in(lib);
-        let Instrument::Sampler(params) = sampler_for("Bass", &bass).instrument else {
-            panic!("not a sampler");
-        };
-        assert_eq!((params.root, params.one_shot), (36, false));
-        let kick = kit::sound("Kick").expect("kick").path_in(lib);
-        let Instrument::Sampler(params) = sampler_for("Kick", &kick).instrument else {
-            panic!("not a sampler");
-        };
-        assert!(params.one_shot);
-    }
-
-    /// Renders the starter beat with real samples from a library on disk:
-    /// `FADER_LIBRARY=<folder> cargo test -p fader-app -- --ignored`
-    #[test]
-    #[ignore = "needs a sample library on disk"]
-    fn starter_project_renders_audibly_with_a_real_library() {
-        let root = PathBuf::from(
-            std::env::var("FADER_LIBRARY").expect("set FADER_LIBRARY to a sample folder"),
-        );
-        let project = starter_project(&[root]);
-        let samples: Vec<Option<Arc<Sample>>> = project
-            .channels
-            .iter()
-            .map(|c| match &c.instrument {
-                Instrument::Sampler(p) => {
-                    p.path.as_ref().map(|p| Arc::new(Sample::load(p).unwrap()))
-                }
-                Instrument::Synth(_) | Instrument::Bass(_) => None,
-            })
-            .collect();
-        assert!(
-            samples.iter().filter(|s| s.is_some()).count() >= 4,
-            "drum samples were not found"
-        );
-        let audio = render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
-        let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 0.2 && peak <= 1.0, "peak was {peak}");
-        let out = std::env::temp_dir().join("fader-starter.wav");
-        write_wav(&out, &audio, 48_000).unwrap();
-        assert!(Sample::load(&out).unwrap().frames() > 48_000);
-        let _ = std::fs::remove_file(out);
-    }
-
-    #[test]
-    fn read_project_reports_a_missing_file() {
-        assert!(read_project(Path::new("/no/such/song.fader")).is_err());
-    }
-}
+mod tests;
