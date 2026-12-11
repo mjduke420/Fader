@@ -92,7 +92,8 @@ window to leave the keyboard alone). Novation has not published the FLkey's
 messages, so Fader uses the ones from their published Launchkey guides, which
 the FLkey answers to. The MIDI window shows the last messages received, and
 `fader --midi-log file.txt` writes them all to a file, to check what a control
-sends.
+sends. To watch a controller live, run `tools/midi-capture.sh FLkey` (or any
+part of its name) and press its controls.
 
 **Pad lights.** The pads light to match the mode: in channel rack mode each
 pad shows its channel's colour, in instrument mode they are blue, and in
