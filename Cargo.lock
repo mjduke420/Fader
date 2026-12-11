@@ -1389,6 +1389,7 @@ dependencies = [
  "fader-core",
  "flacenc",
  "rtrb",
+ "serde_json",
  "symphonia",
 ]
 
