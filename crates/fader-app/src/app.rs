@@ -81,8 +81,8 @@ pub struct View {
     pub show_flkey: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
-    /// The selected mixer track's EQ is open in its own window.
-    pub eq_popped: bool,
+    /// Effect windows that are open: which mixer track, which effect.
+    pub fx_windows: Vec<(usize, crate::mixer_fx::FxKind)>,
     pub status: String,
 }
 
@@ -147,6 +147,8 @@ pub struct FaderApp {
     pub piano: PianoState,
     pub playlist: PlaylistState,
     pub peaks: Vec<f32>,
+    /// Live mode: each deck's level, falling back slowly like the meters.
+    pub deck_peaks: [f32; fader_core::live_set::DECK_COUNT],
     pub held: HashMap<u8, HeldNote>,
     pub midi_rx: Receiver<MidiEvent>,
     pub pads: Arc<PadState>,
@@ -269,7 +271,7 @@ impl FaderApp {
                 show_flkey: true,
                 show_midi: false,
                 mixer_selected: 0,
-                eq_popped: false,
+                fx_windows: Vec::new(),
                 status,
             },
             config,
@@ -283,6 +285,7 @@ impl FaderApp {
             piano: PianoState::default(),
             playlist: PlaylistState::default(),
             peaks: vec![0.0; MAX_MIXER_TRACKS],
+            deck_peaks: [0.0; fader_core::live_set::DECK_COUNT],
             held: HashMap::new(),
             midi_rx,
             pads: Arc::new(PadState::default()),
@@ -701,6 +704,9 @@ impl FaderApp {
         while self.garbage.pop().is_ok() {}
         for (track, peak) in self.peaks.iter_mut().enumerate() {
             *peak = self.shared.take_peak(track).max(*peak * 0.88);
+        }
+        for (deck, peak) in self.deck_peaks.iter_mut().enumerate() {
+            *peak = self.shared.take_deck_peak(deck).max(*peak * 0.88);
         }
     }
 

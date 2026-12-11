@@ -476,10 +476,12 @@ fn a_slide_moves_a_chord_together() {
     assert!(sounding.iter().all(|v| v.slide_target() == 2.0));
 }
 
-/// Two click channels: pattern 0 has a hit on the first, pattern 1 on the second.
+/// Two click channels. Pattern 0 has a hit on both, pattern 1 only on the
+/// second.
 fn live_engine() -> (Engine, EngineHandle) {
     let mut project = drum_project(&[0]);
     project.add_channel(Channel::sampler("Click 2", None));
+    project.toggle_step(0, 1, 0);
     let second = project.add_pattern();
     project.toggle_step(second, 1, 0);
     let samples = vec![Some(click_sample()), Some(click_sample())];
@@ -488,103 +490,62 @@ fn live_engine() -> (Engine, EngineHandle) {
     (engine, handle)
 }
 
-/// Frames in one bar at 120 bpm.
+/// Frames in one bar at 120 bpm, as interleaved stereo samples.
 const BAR: usize = RATE as usize * 2;
 
+fn launch(deck: usize, pattern: Option<usize>) -> Command {
+    Command::Launch { deck, pattern }
+}
+
+/// The channels of the notes a deck is sounding.
+fn deck_channels(engine: &Engine, deck: u8) -> Vec<usize> {
+    let mut channels: Vec<usize> = engine
+        .voices
+        .iter()
+        .filter(|v| v.active && v.deck == Some(deck))
+        .map(|v| v.channel)
+        .collect();
+    channels.sort_unstable();
+    channels
+}
+
 #[test]
-fn launching_a_pattern_starts_it_at_once_when_nothing_plays() {
+fn a_deck_plays_every_channel_of_its_pattern_at_once_when_stopped() {
     let (mut engine, mut handle) = live_engine();
-    let launch = Command::Launch {
-        channel: 0,
-        pattern: Some(0),
-    };
-    handle.commands.push(launch).ok().unwrap();
-    let mut out = vec![0.0; 2_000];
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    // Short enough that the clicks are still sounding.
+    let mut out = vec![0.0; 128];
     engine.process(&mut out);
     assert!(engine.playing);
     assert!(peak(&out) > 0.1);
     assert_eq!(engine.shared.live.playing(0), Some(0));
     assert_eq!(engine.shared.live.playing(1), None);
+    assert_eq!(deck_channels(&engine, 0), vec![0, 1]);
+}
+
+#[test]
+fn both_decks_can_play_the_same_channel_together() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    handle.commands.push(launch(1, Some(1))).ok().unwrap();
+    engine.process(&mut vec![0.0; 128]);
+    assert_eq!(deck_channels(&engine, 0), vec![0, 1]);
+    assert_eq!(deck_channels(&engine, 1), vec![1]);
 }
 
 #[test]
 fn a_launch_while_playing_waits_for_the_next_bar() {
     let (mut engine, mut handle) = live_engine();
-    let launch = |channel, pattern| Command::Launch { channel, pattern };
     handle.commands.push(launch(0, Some(0))).ok().unwrap();
     engine.process(&mut vec![0.0; BAR]);
-    handle.commands.push(launch(1, Some(1))).ok().unwrap();
-    handle.commands.push(launch(0, None)).ok().unwrap();
+    handle.commands.push(launch(0, Some(1))).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR / 2]);
+    assert_eq!(engine.shared.live.playing(0), Some(0));
+    assert_eq!(engine.shared.live.queued(0), Queued::Play(1));
+    // The bar line is at the end of the first bar.
     engine.process(&mut vec![0.0; BAR]);
-    assert_eq!(engine.shared.live.playing(0), Some(0));
-    assert_eq!(engine.shared.live.queued(0), Queued::Stop);
-    assert_eq!(engine.shared.live.queued(1), Queued::Play(1));
-    // The bar line is at the end of the second bar.
-    let mut out = vec![0.0; BAR];
-    engine.process(&mut out);
-    assert_eq!(engine.shared.live.playing(0), None);
-    assert_eq!(engine.shared.live.playing(1), Some(1));
-    assert_eq!(engine.shared.live.queued(1), Queued::Nothing);
-    assert!(
-        peak(&out[..2_000]) > 0.1,
-        "the new pattern starts on the bar"
-    );
-}
-
-#[test]
-fn a_row_plays_its_channels_and_stops_the_others() {
-    let (mut engine, mut handle) = live_engine();
-    handle.commands.push(Command::LaunchRow(0)).ok().unwrap();
-    engine.process(&mut vec![0.0; 2_000]);
-    assert_eq!(engine.shared.live.playing(0), Some(0));
-    handle.commands.push(Command::LaunchRow(1)).ok().unwrap();
-    engine.process(&mut vec![0.0; BAR * 2]);
-    assert_eq!(engine.shared.live.playing(0), None);
-    assert_eq!(engine.shared.live.playing(1), Some(1));
-}
-
-#[test]
-fn a_live_pattern_loops_on_its_own_length() {
-    let (mut engine, mut handle) = live_engine();
-    handle.commands.push(Command::LaunchRow(0)).ok().unwrap();
-    let mut out = vec![0.0; BAR * 6];
-    engine.process(&mut out);
-    // A hit at the start of each one-bar loop.
-    for bar in 0..3 {
-        let at = bar * BAR * 2;
-        assert!(peak(&out[at..at + 2_000]) > 0.1, "bar {bar}");
-    }
-}
-
-#[test]
-fn removing_a_channel_stops_live_playback_instead_of_shifting_it() {
-    let (mut engine, mut handle) = live_engine();
-    handle.commands.push(Command::LaunchRow(1)).ok().unwrap();
-    engine.process(&mut vec![0.0; 2_000]);
-    assert_eq!(engine.shared.live.playing(1), Some(1));
-    let mut project = engine.snap.project().clone();
-    project.remove_channel(0);
-    let snapshot = Snapshot::new(project, vec![Some(click_sample())]);
-    handle
-        .commands
-        .push(Command::SetSnapshot(Box::new(snapshot)))
-        .ok()
-        .unwrap();
-    engine.process(&mut vec![0.0; 2_000]);
-    assert_eq!(engine.shared.live.playing(0), None);
-}
-
-#[test]
-fn a_launch_of_a_pattern_that_is_not_there_is_ignored() {
-    let (mut engine, mut handle) = live_engine();
-    let launch = Command::Launch {
-        channel: 0,
-        pattern: Some(40),
-    };
-    handle.commands.push(launch).ok().unwrap();
-    engine.process(&mut vec![0.0; 2_000]);
-    assert!(!engine.playing);
-    assert_eq!(engine.shared.live.playing(0), None);
+    assert_eq!(engine.shared.live.playing(0), Some(1));
+    assert_eq!(engine.shared.live.queued(0), Queued::Nothing);
 }
 
 #[test]
@@ -595,7 +556,6 @@ fn a_launch_waits_only_for_the_next_beat_when_the_grid_is_a_beat() {
         .push(Command::SetLaunchGrid(fader_core::PPQ))
         .ok()
         .unwrap();
-    let launch = |channel, pattern| Command::Launch { channel, pattern };
     handle.commands.push(launch(0, Some(0))).ok().unwrap();
     // A little past the first beat line.
     engine.process(&mut vec![0.0; BAR / 2 + 200]);
@@ -609,33 +569,76 @@ fn a_launch_waits_only_for_the_next_beat_when_the_grid_is_a_beat() {
 }
 
 #[test]
-fn a_launch_waits_for_the_bar_by_default() {
+fn a_deck_pattern_loops_on_its_own_length() {
     let (mut engine, mut handle) = live_engine();
-    let launch = |channel, pattern| Command::Launch { channel, pattern };
     handle.commands.push(launch(0, Some(0))).ok().unwrap();
-    engine.process(&mut vec![0.0; BAR / 2 + 200]);
-    handle.commands.push(launch(1, Some(1))).ok().unwrap();
-    engine.process(&mut vec![0.0; BAR / 2]);
-    assert_eq!(engine.shared.live.queued(1), Queued::Play(1));
+    let mut out = vec![0.0; BAR * 6];
+    engine.process(&mut out);
+    // A hit at the start of each one-bar loop.
+    for bar in 0..3 {
+        let at = bar * BAR * 2;
+        assert!(peak(&out[at..at + 2_000]) > 0.1, "bar {bar}");
+    }
 }
 
 #[test]
-fn a_deck_gain_of_zero_silences_its_mixer_track_in_live_mode() {
-    let mut project = drum_project(&[0]);
-    // A deck is a mixer insert, never the master.
-    let track = 1;
-    project.channels[0].mixer_track = track;
-    let (mut engine, mut handle) = engine_with(project, vec![Some(click_sample())]);
-    handle.commands.push(Command::SetLive(true)).ok().unwrap();
-    let gain = |gain| Command::SetDeckGain { track, gain };
-    handle.commands.push(gain(0.0)).ok().unwrap();
-    handle.commands.push(Command::LaunchRow(0)).ok().unwrap();
+fn stopping_a_deck_leaves_the_other_playing() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    handle.commands.push(launch(1, Some(1))).ok().unwrap();
+    engine.process(&mut vec![0.0; 2_000]);
+    handle.commands.push(launch(0, None)).ok().unwrap();
+    engine.process(&mut vec![0.0; BAR * 2]);
+    assert_eq!(engine.shared.live.playing(0), None);
+    assert_eq!(engine.shared.live.playing(1), Some(1));
+}
+
+#[test]
+fn a_launch_of_a_pattern_that_is_not_there_is_ignored() {
+    let (mut engine, mut handle) = live_engine();
+    handle.commands.push(launch(0, Some(40))).ok().unwrap();
+    engine.process(&mut vec![0.0; 2_000]);
+    assert!(!engine.playing);
+    assert_eq!(engine.shared.live.playing(0), None);
+}
+
+#[test]
+fn a_deck_with_no_gain_is_silent_and_the_other_deck_is_not() {
+    let (mut engine, mut handle) = live_engine();
+    let quiet = DeckMix {
+        gain: 0.0,
+        ..DeckMix::default()
+    };
+    let mix = |deck| Command::SetDeckMix { deck, mix: quiet };
+    handle.commands.push(mix(0)).ok().unwrap();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
     let mut out = vec![0.0; 2_000];
     engine.process(&mut out);
-    assert!(peak(&out) < 1e-6, "faded out");
-    handle.commands.push(gain(1.0)).ok().unwrap();
-    // The next loop's hit, one bar on.
+    assert!(peak(&out) < 1e-6, "deck A faded out");
+    handle.commands.push(launch(1, Some(1))).ok().unwrap();
+    // Deck B starts on the next bar.
     let mut out = vec![0.0; BAR * 2 + 2_000];
     engine.process(&mut out);
-    assert!(peak(&out[BAR * 2 - 2_000..]) > 0.1, "faded back in");
+    assert!(peak(&out[BAR * 2 - 2_000..]) > 0.1, "deck B plays");
+}
+
+#[test]
+fn a_deck_send_keeps_sounding_after_its_notes() {
+    let (mut engine, mut handle) = live_engine();
+    let wet = DeckMix {
+        reverb: 1.0,
+        ..DeckMix::default()
+    };
+    handle
+        .commands
+        .push(Command::SetDeckMix { deck: 0, mix: wet })
+        .ok()
+        .unwrap();
+    handle.commands.push(launch(0, Some(0))).ok().unwrap();
+    engine.process(&mut vec![0.0; 2_000]);
+    handle.commands.push(Command::Stop).ok().unwrap();
+    // The click is long gone; the reverb tail is not.
+    let mut out = vec![0.0; 4_000];
+    engine.process(&mut out);
+    assert!(peak(&out) > 1e-4, "reverb tail");
 }

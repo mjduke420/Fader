@@ -1,8 +1,8 @@
-//! Live mode's two decks, as on a DJ controller. Each deck is a mixer
-//! insert: the rack channels routed to it make up the deck. A deck has eight
-//! pads, each holding a pattern; pressing a pad plays that pattern on the
-//! deck's channels from the next launch line (a beat, a bar or a phrase), and
-//! the crossfader blends the two decks.
+//! Live mode's two decks, as on a DJ controller. Each deck has eight pads,
+//! each holding a pattern; pressing a pad plays that whole pattern (every
+//! channel in it) on the deck from the next launch line (a beat, a bar or a
+//! phrase). Each deck has its own filter, delay and reverb sends and volume,
+//! and the crossfader blends the two.
 
 use crate::model::Project;
 use crate::{PPQ, TICKS_PER_BAR};
@@ -54,21 +54,27 @@ impl LaunchGrid {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Deck {
-    /// The mixer insert whose channels make up the deck.
-    pub track: usize,
     /// The pattern on each pad, if any.
     pub pads: [Option<usize>; DECK_PADS],
     /// The deck's volume, 0 to 1, before the crossfader.
     pub volume: f32,
+    /// -1 is a low-pass all the way down, 0 no filter, 1 a high-pass all the way up.
+    pub filter: f32,
+    /// How much of the deck goes to its delay and its reverb, 0 to 1.
+    pub delay: f32,
+    pub reverb: f32,
 }
 
-impl Deck {
-    fn new(track: usize) -> Self {
+impl Default for Deck {
+    fn default() -> Self {
         Self {
-            track,
             pads: [None; DECK_PADS],
             volume: 1.0,
+            filter: 0.0,
+            delay: 0.0,
+            reverb: 0.0,
         }
     }
 }
@@ -82,10 +88,9 @@ pub struct LiveSet {
 }
 
 impl Default for LiveSet {
-    /// Deck A on insert 1, deck B on insert 2, crossfader in the middle.
     fn default() -> Self {
         Self {
-            decks: [Deck::new(1), Deck::new(2)],
+            decks: [Deck::default(), Deck::default()],
             grid: LaunchGrid::Bar,
             crossfade: 0.5,
         }
@@ -105,31 +110,26 @@ impl LiveSet {
         }
     }
 
-    /// Makes a loaded set safe to use: pads only hold patterns that exist,
-    /// each deck is a real insert (never the master, never both decks the
-    /// same one when there is a choice), and levels are finite.
-    pub fn sanitize(&mut self, patterns: usize, mixer_tracks: usize) {
-        let inserts = mixer_tracks.saturating_sub(1).max(1);
-        for (place, deck) in self.decks.iter_mut().enumerate() {
+    /// Makes a loaded set safe to use: pads only hold patterns that exist
+    /// and every level is a finite number in its range.
+    pub fn sanitize(&mut self, patterns: usize) {
+        for deck in &mut self.decks {
             for pad in &mut deck.pads {
                 *pad = pad.filter(|&p| p < patterns);
             }
-            if deck.track == 0 || deck.track >= mixer_tracks {
-                deck.track = 1 + place % inserts;
-            }
-            deck.volume = finite_in_unit(deck.volume, 1.0);
+            deck.volume = finite_in(deck.volume, 0.0, 1.0, 1.0);
+            deck.filter = finite_in(deck.filter, -1.0, 1.0, 0.0);
+            deck.delay = finite_in(deck.delay, 0.0, 1.0, 0.0);
+            deck.reverb = finite_in(deck.reverb, 0.0, 1.0, 0.0);
         }
-        if self.decks[0].track == self.decks[1].track && inserts > 1 {
-            self.decks[1].track = 1 + self.decks[0].track % inserts;
-        }
-        self.crossfade = finite_in_unit(self.crossfade, 0.5);
+        self.crossfade = finite_in(self.crossfade, 0.0, 1.0, 0.5);
     }
 }
 
-/// `value` kept within 0 to 1, or `fallback` when it is not a number.
-fn finite_in_unit(value: f32, fallback: f32) -> f32 {
+/// `value` kept within `lo..=hi`, or `fallback` when it is not a number.
+fn finite_in(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
     if value.is_finite() {
-        value.clamp(0.0, 1.0)
+        value.clamp(lo, hi)
     } else {
         fallback
     }
@@ -142,41 +142,14 @@ pub fn crossfade_gains(position: f32) -> [f32; DECK_COUNT] {
     [angle.cos(), angle.sin()]
 }
 
-/// The rack channels routed to a deck's insert.
-pub fn deck_channels(project: &Project, deck: &Deck) -> Vec<usize> {
-    project
-        .channels
-        .iter()
-        .enumerate()
-        .filter(|(_, channel)| channel.mixer_track == deck.track)
-        .map(|(index, _)| index)
-        .collect()
-}
-
-/// What pressing a pad does to each of the deck's channels: play the
-/// pattern where it has notes for the channel, stop the channel where not.
-pub fn launch_plan(project: &Project, deck: &Deck, pattern: usize) -> Vec<(usize, Option<usize>)> {
-    let Some(notes) = project.patterns.get(pattern) else {
-        return Vec::new();
-    };
-    deck_channels(project, deck)
-        .into_iter()
-        .map(|channel| {
-            let plays = !notes.notes(channel).is_empty();
-            (channel, plays.then_some(pattern))
-        })
-        .collect()
-}
-
-/// Pads for a deck nobody has set up yet: the first patterns with notes for
-/// any of its channels, in order.
-pub fn suggested_pads(project: &Project, deck: &Deck) -> [Option<usize>; DECK_PADS] {
-    let channels = deck_channels(project, deck);
+/// Pads for a deck nobody has set up yet: the first patterns with any
+/// notes, in order.
+pub fn suggested_pads(project: &Project) -> [Option<usize>; DECK_PADS] {
     let mut found = project
         .patterns
         .iter()
         .enumerate()
-        .filter(|(_, pattern)| channels.iter().any(|&c| !pattern.notes(c).is_empty()))
+        .filter(|(_, pattern)| pattern.notes.iter().any(|notes| !notes.is_empty()))
         .map(|(index, _)| index);
     std::array::from_fn(|_| found.next())
 }
@@ -186,46 +159,46 @@ mod tests {
     use super::*;
     use crate::model::Channel;
 
-    /// Kick and snare on insert 1 (deck A), a synth on insert 2 (deck B).
-    /// Pattern 0 has kick and synth, pattern 1 only the snare.
+    /// Two channels. Pattern 0 has both, pattern 1 is empty, pattern 2 only
+    /// the second.
     fn project() -> Project {
         let mut p = Project::new();
-        for (name, track) in [("Kick", 1), ("Snare", 1), ("Synth", 2)] {
-            p.add_channel(Channel::sampler(name, None));
-            p.channels.last_mut().unwrap().mixer_track = track;
-        }
+        p.add_channel(Channel::sampler("Kick", None));
+        p.add_channel(Channel::sampler("Snare", None));
         p.toggle_step(0, 0, 0);
-        p.toggle_step(0, 2, 0);
-        let second = p.add_pattern();
-        p.toggle_step(second, 1, 4);
+        p.toggle_step(0, 1, 4);
+        p.add_pattern();
+        let third = p.add_pattern();
+        p.toggle_step(third, 1, 0);
         p
     }
 
     #[test]
-    fn a_deck_is_the_channels_routed_to_its_insert() {
-        let p = project();
-        let set = LiveSet::default();
-        assert_eq!(deck_channels(&p, &set.decks[0]), vec![0, 1]);
-        assert_eq!(deck_channels(&p, &set.decks[1]), vec![2]);
+    fn suggested_pads_are_the_patterns_with_notes() {
+        let pads = suggested_pads(&project());
+        assert_eq!(&pads[..3], &[Some(0), Some(2), None]);
     }
 
     #[test]
-    fn a_pad_plays_its_pattern_where_it_has_notes_and_stops_the_rest() {
-        let p = project();
-        let deck = &LiveSet::default().decks[0];
-        assert_eq!(launch_plan(&p, deck, 0), vec![(0, Some(0)), (1, None)]);
-        assert_eq!(launch_plan(&p, deck, 1), vec![(0, None), (1, Some(1))]);
-        assert!(launch_plan(&p, deck, 9).is_empty(), "no such pattern");
+    fn deleting_a_pattern_clears_its_pads_and_keeps_the_others_on_theirs() {
+        let mut p = project();
+        p.live.decks[0].pads[..3].copy_from_slice(&[Some(0), Some(1), Some(2)]);
+        p.remove_pattern(1);
+        assert_eq!(&p.live.decks[0].pads[..3], &[Some(0), None, Some(1)]);
     }
 
     #[test]
-    fn suggested_pads_are_the_patterns_the_deck_plays_in() {
-        let p = project();
-        let set = LiveSet::default();
-        let a = suggested_pads(&p, &set.decks[0]);
-        assert_eq!(&a[..3], &[Some(0), Some(1), None]);
-        let b = suggested_pads(&p, &set.decks[1]);
-        assert_eq!(&b[..2], &[Some(0), None]);
+    fn sanitize_drops_missing_patterns_and_fixes_levels() {
+        let mut set = LiveSet::default();
+        set.decks[0].pads[0] = Some(7);
+        set.decks[1].volume = f32::NAN;
+        set.decks[1].filter = -9.0;
+        set.crossfade = f32::INFINITY;
+        set.sanitize(2);
+        assert_eq!(set.decks[0].pads[0], None);
+        assert_eq!(set.decks[1].volume, 1.0);
+        assert_eq!(set.decks[1].filter, -1.0);
+        assert_eq!(set.crossfade, 0.5);
     }
 
     #[test]
@@ -240,36 +213,21 @@ mod tests {
     }
 
     #[test]
-    fn deleting_a_pattern_clears_its_pads_and_keeps_the_others_on_theirs() {
-        let mut p = project();
-        let third = p.add_pattern();
-        p.live.decks[0].pads[..3].copy_from_slice(&[Some(0), Some(1), Some(third)]);
-        p.remove_pattern(1);
-        assert_eq!(&p.live.decks[0].pads[..3], &[Some(0), None, Some(1)]);
-    }
-
-    #[test]
-    fn sanitize_drops_missing_patterns_and_fixes_inserts_and_levels() {
-        let mut set = LiveSet::default();
-        set.decks[0].pads[0] = Some(7);
-        set.decks[0].track = 40;
-        set.decks[1].track = 0;
-        set.decks[1].volume = f32::NAN;
-        set.crossfade = f32::INFINITY;
-        set.sanitize(2, 9);
-        assert_eq!(set.decks[0].pads[0], None);
-        assert!((1..9).contains(&set.decks[0].track));
-        assert!((1..9).contains(&set.decks[1].track));
-        assert_ne!(set.decks[0].track, set.decks[1].track, "decks stay apart");
-        assert_eq!(set.decks[1].volume, 1.0);
-        assert_eq!(set.crossfade, 0.5);
-    }
-
-    #[test]
     fn launch_grids_count_in_ticks() {
         assert_eq!(LaunchGrid::Beat.ticks(), PPQ);
         assert_eq!(LaunchGrid::Bar.ticks(), TICKS_PER_BAR);
         assert_eq!(LaunchGrid::Phrase.ticks(), TICKS_PER_BAR * 8);
+    }
+
+    #[test]
+    fn sets_saved_with_an_insert_per_deck_still_load() {
+        let old = r#"{"decks":[{"track":1,"pads":[0,null,null,null,null,null,null,null],"volume":0.5},
+            {"track":2,"pads":[null,null,null,null,null,null,null,null],"volume":1.0}],
+            "grid":"Bar","crossfade":0.3}"#;
+        let set: LiveSet = serde_json::from_str(old).unwrap();
+        assert_eq!(set.decks[0].pads[0], Some(0));
+        assert_eq!(set.decks[0].volume, 0.5);
+        assert_eq!(set.decks[0].filter, 0.0);
     }
 
     #[test]

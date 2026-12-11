@@ -12,6 +12,7 @@ mod input;
 mod live;
 mod live_control;
 mod mixer;
+mod mixer_fx;
 mod note_lane;
 mod panels;
 mod piano_roll;

@@ -317,7 +317,7 @@ impl Project {
                 .push(MixTrack::new(mix_track_name(self.mixer.len())));
         }
         self.sanitize_routing();
-        self.live.sanitize(self.patterns.len(), self.mixer.len());
+        self.live.sanitize(self.patterns.len());
         self.track_names.truncate(PLAYLIST_TRACKS);
         let names = self
             .track_names

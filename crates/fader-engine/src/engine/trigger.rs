@@ -35,6 +35,7 @@ pub fn trigger(
     pattern: usize,
     only: Option<usize>,
     span: Span,
+    deck: Option<u8>,
 ) {
     let Some(pattern) = project.patterns.get(pattern) else {
         return;
@@ -49,6 +50,7 @@ pub fn trigger(
         let due = |n: &&Note| (span.from..span.to).contains(&(n.start as f64));
         for n in notes.iter().filter(due).filter(|n| !n.slide) {
             let note = NoteStart {
+                deck,
                 channel,
                 pitch: n.pitch,
                 src: n.pitch,
@@ -139,7 +141,7 @@ mod tests {
             ticks_per_frame: 0.01,
             rate: 48_000.0,
         };
-        trigger(&project, &mut voices, &mut 0, 0, None, span);
+        trigger(&project, &mut voices, &mut 0, 0, None, span, None);
         voices
     }
 

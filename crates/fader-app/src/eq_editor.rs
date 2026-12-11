@@ -10,8 +10,6 @@ use fader_core::{
 };
 use fader_engine::eq_response_db;
 
-/// The graph's size inside the mixer's effects panel.
-pub const SMALL: egui::Vec2 = vec2(210.0, 110.0);
 /// Graphs at least this wide get the finer frequency and dB marks.
 const ROOMY: f32 = 400.0;
 const HANDLE_RADIUS: f32 = 6.0;

@@ -6,7 +6,7 @@
 //! modulation strip is the crossfader.
 
 use crate::app::FaderApp;
-use crate::live_control::{self, deck_knob, deck_state, pattern_place, set_deck_knob};
+use crate::live_control::{self, deck_knob, deck_state, pattern_place, set_deck_knob, DeckKnob};
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
 use fader_core::live_set::{LaunchGrid, DECK_COUNT, DECK_PADS};
@@ -23,7 +23,6 @@ const PAD_HEIGHT: f32 = 84.0;
 const PAD_GAP: f32 = 10.0;
 const PAD_ROUNDING: f32 = 12.0;
 const MIDDLE_WIDTH: f32 = 190.0;
-const KNOB_NAMES: [&str; 4] = ["Filter", "Delay", "Reverb", "Volume"];
 /// How often a pattern waiting for the launch line flashes.
 const BLINKS_PER_SECOND: f64 = 3.0;
 /// How much of its colour an assigned pad that is not playing keeps.
@@ -155,34 +154,8 @@ fn deck_header(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut
             if ui.button("■").on_hover_text("Stop this deck").clicked() {
                 actions.push(Action::StopDeck(deck));
             }
-            insert_picker(app, ui, deck);
         });
     });
-}
-
-/// Which mixer insert the deck is: the channels routed there play on it.
-fn insert_picker(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize) {
-    let current = app.project.live.decks[deck].track;
-    // Two decks on one insert would play the same channels and fight over
-    // its gain, so the other deck's insert is not offered.
-    let other = app.project.live.decks[1 - deck].track;
-    let name = |track: usize| {
-        app.project
-            .mixer
-            .get(track)
-            .map_or_else(|| format!("Insert {track}"), |t| t.name.clone())
-    };
-    let mut chosen = current;
-    egui::ComboBox::from_id_salt(("deck_insert", deck))
-        .selected_text(name(current))
-        .show_ui(ui, |ui| {
-            for track in (1..app.project.mixer.len()).filter(|&t| t != other) {
-                ui.selectable_value(&mut chosen, track, name(track));
-            }
-        })
-        .response
-        .on_hover_text("The mixer insert this deck plays: every channel routed to it");
-    app.project.live.decks[deck].track = chosen;
 }
 
 /// Where the deck is in its pattern, with a line at each bar.
@@ -197,7 +170,8 @@ fn progress(app: &FaderApp, ui: &mut egui::Ui, deck: usize) {
     };
     let length = pattern.ticks().max(1);
     let tick = app.shared.tick.load(Ordering::Relaxed);
-    let done = (tick % length) as f32 / length as f32;
+    let into = tick.saturating_sub(app.shared.live.started(deck));
+    let done = (into % length) as f32 / length as f32;
     let mut filled = rect;
     filled.set_width(rect.width() * done);
     painter.rect_filled(filled, 5.0, DECK_COLOURS[deck]);
@@ -222,7 +196,7 @@ fn pads(app: &FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action
                     playing: pattern.is_some() && pattern == playing,
                     queued: pattern.is_some() && pattern == queued && blink,
                 };
-                let response = pad_button(app, ui, vec2(width, PAD_HEIGHT), deck, pad, &look);
+                let response = pad_button(app, ui, vec2(width, PAD_HEIGHT), pad, &look);
                 if response.clicked() {
                     actions.push(Action::Press { deck, pad });
                 }
@@ -243,7 +217,6 @@ fn pad_button(
     app: &FaderApp,
     ui: &mut egui::Ui,
     size: egui::Vec2,
-    deck: usize,
     pad: usize,
     look: &PadLook,
 ) -> egui::Response {
@@ -260,7 +233,7 @@ fn pad_button(
         );
         return response.on_hover_text("Right-click to put a pattern on this pad");
     };
-    let colour = widgets::palette_colour(pattern_place(app, deck, pattern));
+    let colour = widgets::palette_colour(pattern_place(app, pattern));
     let fill = if look.playing {
         colour
     } else {
@@ -344,18 +317,27 @@ fn pad_menu(
 }
 
 fn knobs(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize) {
-    let first_knob = deck * KNOB_NAMES.len() + 1;
-    ui.columns(KNOB_NAMES.len(), |columns| {
-        for (knob, ui) in columns.iter_mut().enumerate() {
+    let first_knob = deck * DeckKnob::ALL.len() + 1;
+    ui.columns(DeckKnob::ALL.len(), |columns| {
+        for (index, (knob, ui)) in DeckKnob::ALL.into_iter().zip(columns).enumerate() {
             ui.vertical_centered(|ui| {
-                let label = format!("K{}", first_knob + knob);
+                let label = format!("K{}", first_knob + index);
                 ui.label(RichText::new(label).color(theme::TEXT_DIM).small());
-                let mut value = deck_knob(app, deck, knob as u8);
-                let tip = KNOB_NAMES[knob];
-                if widgets::knob(ui, &mut value, 0.0..=1.0, 1.0, tip).changed() {
-                    set_deck_knob(app, deck, knob as u8, value);
+                let mut value = deck_knob(app, deck, knob);
+                // The filter rests in the middle; the others at their default.
+                let default = match knob {
+                    DeckKnob::Filter => 0.5,
+                    DeckKnob::Volume => 1.0,
+                    DeckKnob::Delay | DeckKnob::Reverb => 0.0,
+                };
+                let tip = match knob {
+                    DeckKnob::Filter => "Filter: left low-pass, right high-pass",
+                    _ => knob.label(),
+                };
+                if widgets::knob(ui, &mut value, 0.0..=1.0, default, tip).changed() {
+                    set_deck_knob(app, deck, knob, value);
                 }
-                ui.label(KNOB_NAMES[knob]);
+                ui.label(knob.label());
             });
         }
     });
@@ -375,8 +357,7 @@ fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
                 ui.horizontal(|ui| {
                     ui.add_space(ui.available_width() / 2.0 - 40.0);
                     for deck in 0..DECK_COUNT {
-                        let track = app.project.live.decks[deck].track;
-                        let level = app.peaks.get(track).copied().unwrap_or(0.0);
+                        let level = app.deck_peaks[deck];
                         ui.vertical(|ui| {
                             widgets::meter(ui, level, vec2(14.0, 200.0));
                             ui.label(RichText::new(DECK_NAMES[deck]).color(DECK_COLOURS[deck]));

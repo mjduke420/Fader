@@ -104,6 +104,7 @@ mod tests {
 
     fn note(pitch: u8) -> NoteStart {
         NoteStart {
+            deck: None,
             channel: 0,
             pitch,
             src: pitch,

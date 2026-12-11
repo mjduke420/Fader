@@ -1,10 +1,10 @@
 //! What live mode's decks do, apart from drawing them: launching a pad's
-//! pattern on its deck, the FLkey's knobs and mod strip, keeping the engine's
-//! launch grid and deck gains in step, and the pad lights.
+//! whole pattern on its deck, the FLkey's knobs and mod strip, keeping the
+//! engine's launch grid and deck mixes in step, and the pad lights.
 
 use crate::app::FaderApp;
-use fader_core::live_set::{crossfade_gains, launch_plan, suggested_pads, DECK_COUNT, DECK_PADS};
-use fader_engine::{Command, Queued};
+use fader_core::live_set::{crossfade_gains, suggested_pads, DECK_COUNT, DECK_PADS};
+use fader_engine::{Command, DeckMix, Queued};
 use fader_midi::{LivePad, MidiMap, PAD_COUNT};
 
 /// The FLkey's knobs send control changes 21 to 28; 1 to 4 drive deck A,
@@ -13,79 +13,87 @@ const FIRST_KNOB: u8 = 21;
 const KNOBS_PER_DECK: u8 = 4;
 /// The modulation strip, which works the crossfader in live mode.
 const MOD_STRIP: u8 = 1;
-const CUTOFF_RANGE: (f32, f32) = (40.0, 18_000.0);
+
+/// A deck's knobs, in the order they sit on screen and on the FLkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeckKnob {
+    Filter,
+    Delay,
+    Reverb,
+    Volume,
+}
+
+impl DeckKnob {
+    pub const ALL: [DeckKnob; 4] = [
+        DeckKnob::Filter,
+        DeckKnob::Delay,
+        DeckKnob::Reverb,
+        DeckKnob::Volume,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DeckKnob::Filter => "Filter",
+            DeckKnob::Delay => "Delay",
+            DeckKnob::Reverb => "Reverb",
+            DeckKnob::Volume => "Volume",
+        }
+    }
+}
 
 /// What was last sent to the engine, so it hears only about changes.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Sent {
     grid: u32,
-    gains: [(usize, f32); DECK_COUNT],
+    mixes: [DeckMix; DECK_COUNT],
 }
 
 /// Plays a pad's pattern on its deck from the next launch line. An empty
 /// pad does nothing but say how to fill it.
 pub fn press(app: &mut FaderApp, deck: usize, pad: usize) {
-    let Some(set_deck) = app.project.live.decks.get(deck) else {
-        return;
-    };
-    let Some(pattern) = set_deck.pads.get(pad).copied().flatten() else {
+    let Some(pattern) = app
+        .project
+        .live
+        .decks
+        .get(deck)
+        .and_then(|d| d.pads.get(pad).copied().flatten())
+    else {
         app.view.status = "Right-click a pad to put a pattern on it".to_string();
         return;
     };
     if pattern >= app.project.patterns.len() {
         return;
     }
-    for (channel, plays) in launch_plan(&app.project, set_deck, pattern) {
-        app.send(Command::Launch {
-            channel,
-            pattern: plays,
-        });
-    }
+    app.send(Command::Launch {
+        deck,
+        pattern: Some(pattern),
+    });
     app.view.pattern = pattern;
 }
 
-/// Stops one deck's channels at the next launch line.
+/// Stops one deck at the next launch line.
 pub fn stop_deck(app: &mut FaderApp, deck: usize) {
-    let Some(set_deck) = app.project.live.decks.get(deck) else {
-        return;
-    };
-    for channel in fader_core::live_set::deck_channels(&app.project, set_deck) {
-        app.send(Command::Launch {
-            channel,
-            pattern: None,
-        });
-    }
+    app.send(Command::Launch {
+        deck,
+        pattern: None,
+    });
 }
 
-/// The pattern a deck is playing and the one waiting to take over, read
-/// from its channels.
+/// The pattern a deck is playing and the one waiting to take over.
 pub fn deck_state(app: &FaderApp, deck: usize) -> (Option<usize>, Option<usize>) {
-    let Some(set_deck) = app.project.live.decks.get(deck) else {
-        return (None, None);
-    };
     let live = &app.shared.live;
-    let channels = fader_core::live_set::deck_channels(&app.project, set_deck);
-    let playing = channels.iter().find_map(|&c| live.playing(c));
-    let queued = channels.iter().find_map(|&c| match live.queued(c) {
+    let queued = match live.queued(deck) {
         Queued::Play(pattern) => Some(pattern),
         _ => None,
-    });
-    (playing, queued)
+    };
+    (live.playing(deck), queued)
 }
 
-/// The colour a pattern shows on a deck's pads: that of the deck's first
-/// channel with notes in it, or of the pattern's first channel overall.
-pub fn pattern_place(app: &FaderApp, deck: usize, pattern: usize) -> usize {
-    let project = &app.project;
-    let on_deck = project.live.decks.get(deck).and_then(|set_deck| {
-        let notes = project.patterns.get(pattern)?;
-        fader_core::live_set::deck_channels(project, set_deck)
-            .into_iter()
-            .find(|&c| !notes.notes(c).is_empty())
-    });
-    on_deck
-        .or_else(|| project.pattern_channel(pattern))
-        .map_or(pattern, |channel| project.channel_colour(channel))
+/// The colour a pattern shows on pads: that of its first channel.
+pub fn pattern_place(app: &FaderApp, pattern: usize) -> usize {
+    app.project
+        .pattern_channel(pattern)
+        .map_or(pattern, |channel| app.project.channel_colour(channel))
 }
 
 /// Each FLkey pad in live mode: top row deck A, bottom row deck B.
@@ -97,7 +105,7 @@ pub fn pad_states(app: &FaderApp) -> [LivePad; PAD_COUNT] {
         let Some(pattern) = app.project.live.decks[deck].pads[slot] else {
             return LivePad::Empty;
         };
-        let place = pattern_place(app, deck, pattern);
+        let place = pattern_place(app, pattern);
         let (playing, queued) = states[deck];
         if queued == Some(pattern) {
             LivePad::Queued(place)
@@ -125,59 +133,38 @@ pub fn controller(app: &mut FaderApp, message: [u8; 3]) -> bool {
         return false;
     }
     let deck = usize::from(knob / KNOBS_PER_DECK);
-    set_deck_knob(app, deck, knob % KNOBS_PER_DECK, amount);
+    let which = DeckKnob::ALL[usize::from(knob % KNOBS_PER_DECK)];
+    set_deck_knob(app, deck, which, amount);
     true
 }
 
-/// Sets one of a deck's four knobs (filter, delay, reverb, volume) from 0 to 1.
-pub fn set_deck_knob(app: &mut FaderApp, deck: usize, knob: u8, amount: f32) {
+/// Sets one of a deck's knobs from 0 to 1 (the filter's middle is off).
+pub fn set_deck_knob(app: &mut FaderApp, deck: usize, knob: DeckKnob, amount: f32) {
     let Some(set_deck) = app.project.live.decks.get_mut(deck) else {
         return;
     };
-    if knob == 3 {
-        set_deck.volume = amount;
-        return;
-    }
-    let track = set_deck.track;
-    let Some(fx) = app.project.mixer.get_mut(track).map(|t| &mut t.fx) else {
-        return;
-    };
+    let amount = amount.clamp(0.0, 1.0);
     match knob {
-        0 => {
-            // Fully open is no filter at all.
-            fx.filter.on = amount < 1.0;
-            fx.filter.cutoff = CUTOFF_RANGE.0 * (CUTOFF_RANGE.1 / CUTOFF_RANGE.0).powf(amount);
-        }
-        1 => {
-            fx.delay.on = amount > 0.0;
-            fx.delay.mix = amount;
-        }
-        _ => {
-            fx.reverb.on = amount > 0.0;
-            fx.reverb.mix = amount;
-        }
+        DeckKnob::Filter => set_deck.filter = amount * 2.0 - 1.0,
+        DeckKnob::Delay => set_deck.delay = amount,
+        DeckKnob::Reverb => set_deck.reverb = amount,
+        DeckKnob::Volume => set_deck.volume = amount,
     }
 }
 
-/// Where a deck's knob sits, 0 to 1, read back from the insert it drives.
-pub fn deck_knob(app: &FaderApp, deck: usize, knob: u8) -> f32 {
+/// Where a deck's knob sits, 0 to 1.
+pub fn deck_knob(app: &FaderApp, deck: usize, knob: DeckKnob) -> f32 {
     let set_deck = &app.project.live.decks[deck];
-    if knob == 3 {
-        return set_deck.volume;
-    }
-    let Some(fx) = app.project.mixer.get(set_deck.track).map(|t| &t.fx) else {
-        return 0.0;
-    };
     match knob {
-        0 if !fx.filter.on => 1.0,
-        0 => (fx.filter.cutoff / CUTOFF_RANGE.0).ln() / (CUTOFF_RANGE.1 / CUTOFF_RANGE.0).ln(),
-        1 if fx.delay.on => fx.delay.mix,
-        2 if fx.reverb.on => fx.reverb.mix,
-        _ => 0.0,
+        DeckKnob::Filter => (set_deck.filter + 1.0) / 2.0,
+        DeckKnob::Delay => set_deck.delay,
+        DeckKnob::Reverb => set_deck.reverb,
+        DeckKnob::Volume => set_deck.volume,
     }
 }
 
-/// Fills the pads of a deck nobody has set up with the patterns it plays in.
+/// Fills the pads of a deck nobody has set up with the patterns that have
+/// notes in them.
 pub fn fill_empty_decks(app: &mut FaderApp) {
     for deck in 0..DECK_COUNT {
         if app.project.live.decks[deck]
@@ -185,39 +172,42 @@ pub fn fill_empty_decks(app: &mut FaderApp) {
             .iter()
             .all(Option::is_none)
         {
-            let pads = suggested_pads(&app.project, &app.project.live.decks[deck]);
-            app.project.live.decks[deck].pads = pads;
+            app.project.live.decks[deck].pads = suggested_pads(&app.project);
         }
     }
 }
 
-/// Tells the engine the launch grid and each deck's gain (its volume times
-/// the crossfader) when they change, and the pads whether live mode is on.
-pub fn sync(app: &mut FaderApp) {
-    app.pads.set_live(app.view.live);
+/// How the engine should mix each deck, from its knobs and the crossfader.
+fn deck_mixes(app: &FaderApp) -> [DeckMix; DECK_COUNT] {
     let set = &app.project.live;
     let fade = crossfade_gains(set.crossfade);
+    std::array::from_fn(|deck| {
+        let d = &set.decks[deck];
+        DeckMix {
+            gain: d.volume * fade[deck],
+            filter: d.filter,
+            delay: d.delay,
+            reverb: d.reverb,
+        }
+    })
+}
+
+/// Tells the engine the launch grid and each deck's mix when they change,
+/// and the pads whether live mode is on. Anything the engine could not take
+/// is sent again next frame.
+pub fn sync(app: &mut FaderApp) {
+    app.pads.set_live(app.view.live);
     let sent = Sent {
-        grid: set.grid.ticks(),
-        gains: std::array::from_fn(|d| (set.decks[d].track, set.decks[d].volume * fade[d])),
+        grid: app.project.live.grid.ticks(),
+        mixes: deck_mixes(app),
     };
     if app.live_sent == Some(sent) {
         return;
     }
-    let mut all_sent = true;
-    if let Some(old) = app.live_sent {
-        // A deck moved to another insert: the one it left plays as normal.
-        for (track, _) in old.gains {
-            if sent.gains.iter().all(|(t, _)| *t != track) {
-                all_sent &= app.try_send(Command::SetDeckGain { track, gain: 1.0 });
-            }
-        }
+    let mut all_sent = app.try_send(Command::SetLaunchGrid(sent.grid));
+    for (deck, mix) in sent.mixes.into_iter().enumerate() {
+        all_sent &= app.try_send(Command::SetDeckMix { deck, mix });
     }
-    all_sent &= app.try_send(Command::SetLaunchGrid(sent.grid));
-    for (track, gain) in sent.gains {
-        all_sent &= app.try_send(Command::SetDeckGain { track, gain });
-    }
-    // Anything the engine missed is sent again next frame.
     if all_sent {
         app.live_sent = Some(sent);
     }

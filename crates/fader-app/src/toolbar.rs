@@ -10,6 +10,9 @@ use fader_midi::PadMode;
 /// Size of the Play, Rec and Mic buttons, and their text.
 const TRANSPORT_BUTTON: [f32; 2] = [96.0, 38.0];
 const TRANSPORT_TEXT: f32 = 20.0;
+/// The PAT, SONG and LIVE buttons: as tall as the transport buttons.
+const MODE_BUTTON: [f32; 2] = [72.0, 38.0];
+const MODE_TEXT: f32 = 17.0;
 
 /// Room on the left of a transport button for its drawn icon.
 const ICON_SPACE: &str = "     ";
@@ -219,16 +222,27 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
             "LIVE",
             false,
             true,
-            "Each channel loops a pattern of its own; launch them from the Live window",
+            "Two decks: each plays whole patterns, blended with the crossfader",
         ),
     ];
     for (label, song, live, hint) in modes {
         let chosen = app.view.live == live && (live || app.view.song_mode == song);
-        if ui
-            .selectable_label(chosen, label)
-            .on_hover_text(hint)
-            .clicked()
-        {
+        let text = RichText::new(label)
+            .strong()
+            .size(MODE_TEXT)
+            .color(if chosen {
+                egui::Color32::BLACK
+            } else {
+                theme::TEXT
+            });
+        let button = Button::new(text)
+            .min_size(vec2(MODE_BUTTON[0], MODE_BUTTON[1]))
+            .fill(if chosen {
+                theme::ACCENT
+            } else {
+                theme::ROW_LIGHT
+            });
+        if ui.add(button).on_hover_text(hint).clicked() {
             app.view.song_mode = song;
             app.view.live = live;
         }
