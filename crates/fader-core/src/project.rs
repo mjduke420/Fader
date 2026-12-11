@@ -475,6 +475,19 @@ fn sanitize_synth(s: &mut SynthParams) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn amp_presets_are_on_and_already_within_range() {
+        for (name, amp) in AmpFx::presets() {
+            let mut fx = TrackFx {
+                amp: amp.clone(),
+                ..TrackFx::default()
+            };
+            sanitize_fx(&mut fx);
+            assert!(amp.on, "{name} is off");
+            assert_eq!(fx.amp, amp, "{name} has values out of range");
+        }
+    }
+
     fn two_channel_project() -> Project {
         let mut p = Project::new();
         p.add_channel(Channel::sampler("Kick", None));

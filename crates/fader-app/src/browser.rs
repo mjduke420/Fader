@@ -19,7 +19,16 @@ pub struct BrowserState {
     folders: HashMap<PathBuf, Rc<Vec<Entry>>>,
 }
 
+impl BrowserState {
+    /// Forgets folder listings and search results, so new files show.
+    pub fn refresh(&mut self) {
+        self.folders.clear();
+        self.searched.clear();
+    }
+}
+
 enum Action {
+    Edit(PathBuf),
     Preview(PathBuf),
     AddChannel(PathBuf),
     LoadIntoSelected(PathBuf),
@@ -28,6 +37,7 @@ enum Action {
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     let mut state = std::mem::take(&mut app.browser);
     let mut actions = Vec::new();
+    let mut plugin_actions = Vec::new();
     egui::SidePanel::left("browser")
         .default_width(230.0)
         .show(ctx, |ui| {
@@ -42,6 +52,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    plugin_actions = crate::plugins::list(ui);
                     if app.config.library_dirs.is_empty() {
                         ui.label("No sample folders yet.");
                         ui.label("Use File > Add sample folder.");
@@ -76,8 +87,12 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                 });
         });
     app.browser = state;
+    for pick in plugin_actions {
+        crate::plugins::apply(app, pick);
+    }
     for action in actions {
         match action {
+            Action::Edit(path) => app.open_editor(&path),
             Action::Preview(path) => app.preview(&path),
             Action::AddChannel(path) => app.add_sampler_channel(&path),
             Action::LoadIntoSelected(path) => app.load_into_selected(&path),
@@ -146,6 +161,10 @@ fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
         }
         if ui.button("Load into selected channel").clicked() {
             actions.push(Action::LoadIntoSelected(path.to_path_buf()));
+            ui.close_menu();
+        }
+        if ui.button("Edit and chop…").clicked() {
+            actions.push(Action::Edit(path.to_path_buf()));
             ui.close_menu();
         }
     });

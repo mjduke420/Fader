@@ -388,6 +388,40 @@ impl Default for AmpFx {
     }
 }
 
+impl AmpFx {
+    /// Ready-made amp settings, by name, each switched on.
+    pub fn presets() -> [(&'static str, AmpFx); 5] {
+        let preset = |gate, boost, gain, bass, mid, treble, presence, level| AmpFx {
+            on: true,
+            gate,
+            boost,
+            gain,
+            bass,
+            mid,
+            treble,
+            presence,
+            cab: true,
+            level,
+        };
+        [
+            (
+                "Clean",
+                preset(AMP_GATE_OFF, 0.0, 0.08, 2.0, 0.0, 3.0, 0.3, -2.0),
+            ),
+            ("Crunch", preset(-70.0, 0.0, 0.45, 1.0, 2.0, 1.0, 0.4, -6.0)),
+            ("Lead", preset(-62.0, 0.5, 0.75, 0.0, 4.0, 2.0, 0.6, -9.0)),
+            (
+                "Djent",
+                preset(-50.0, 0.9, 0.9, -2.0, -4.0, 4.0, 0.8, -10.0),
+            ),
+            (
+                "Fuzz bass",
+                preset(-65.0, 0.6, 0.6, 6.0, -2.0, -6.0, 0.2, -8.0),
+            ),
+        ]
+    }
+}
+
 pub const CRUSH_MIN_BITS: f32 = 1.0;
 pub const CRUSH_MAX_BITS: f32 = 16.0;
 pub const CRUSH_MIN_RATE: f32 = 200.0;

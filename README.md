@@ -11,11 +11,13 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Playlist**: arrange patterns on 12 tracks; **PAT** plays the current pattern and **SONG** the whole playlist. Clips take the colour of the channel they play. Right-click a clip to rename its pattern, split it into one clip per channel, or delete it; right-click a track to name it.
 - **Automation**: right-click a knob, fader or mute light and choose **Automate** to put its curve on the playlist. Click to add points, drag them, drag the title to move the clip and its right end to stretch it. Curves play in SONG mode and in exports.
 - **Live mode** (the **LIVE** button beside PAT and SONG): the rack channels sit side by side with the patterns in rows under them. Click a cell to loop that pattern on that channel, or the ▶ at the left of a row to launch the whole row; changes take over at the next bar. Each channel has a stop button, and double-clicking a cell opens it in the piano roll.
-- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with a guitar amp (noise gate, overdrive pedal, two-stage preamp, bass / mid / treble, presence and a 4x12 cabinet), a bitcrusher (bits, rate, mix), a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
+- **Mixer**: master plus 8 inserts, growing to 100 with **+ Add**, each with the **Forge Amp** guitar amp (presets Clean, Crunch, Lead, Djent and Fuzz bass; noise gate, overdrive pedal, two-stage preamp, bass / mid / treble, presence and a 4x12 cabinet), a bitcrusher (bits, rate, mix), a five-band parametric EQ (drag the coloured handles, scroll to change a band's width; **Pop out** opens it in a bigger, resizable window), a low-pass filter, tempo-synced delay and reverb, and level meters. Any insert can play into another (the **Output** picker) to share its effects.
 - **Instruments**: a sampler (WAV, FLAC, OGG, MP3), a three-oscillator synth, and a mono **bass synth** (saw or square with a sine sub, a detuned "reese" oscillator, a 24 dB resonant filter with its own envelope, drive, and glide between overlapping notes).
 - **Fader Kit**: Fader's own drums and instruments, synthesised from scratch and written to `~/Fader/Library/Fader Kit` on first start: kick, boom, snare, clap, hats, ride, crash, rim, toms, cowbell, shaker, and bass pluck, sub bass, electric piano, pluck, saw lead, warm pad, organ and bell. Delete a file and it comes back; replace one and yours is kept.
 - **AI control** over MCP: an assistant can read the project, add channels, program drums and melodies, change any instrument or effect setting, arrange the song and press play, all live in the open window (see below).
-- **Browser** over your sample folders with search; click to preview, double-click to add as a channel.
+- **Browser** over your sample folders with search; click to preview, double-click to add as a channel, right-click > **Edit and chop…** to open a sample in the editor. Its **Plugins** list adds the synth or bass synth to the rack, or puts the Forge Amp (pick a preset), bitcrusher, delay, reverb, EQ or low-pass on the mixer track selected in the mixer.
+- **Recording**: **● Mic** records the default audio input (time and level show beside it). Stopping saves `Take NNN.wav` to `~/Fader/Library/Recordings` and opens it in the sample editor.
+- **Sample editor**: waveform; drag to select, play all or the selection, trim to sound; split evenly or **Auto-chop** where each word or hit starts; **Save … → rack** writes each piece (faded, optionally normalised) to `Recordings/Chops/<name>/` and adds it as a channel, ready for the step sequencer, piano roll and FLkey pads. The original take is never changed.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
 - Save / open `.fader` projects (JSON), undo / redo, export to WAV or FLAC.
 
@@ -120,7 +122,7 @@ when Fader closes.
 
 ## Not built yet
 
-- Live audio input, to play a guitar through the amp (it works on any channel's sound today).
+- Live audio monitoring, to hear a guitar through the Forge Amp while playing (record it with ● Mic, then put the take through the amp).
 
 - Hosting VST3 / CLAP / LV2 plugins.
 - SoundFont (`.sf2`) and WavPack (`.wv`) support.

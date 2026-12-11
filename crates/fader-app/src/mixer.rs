@@ -276,7 +276,20 @@ fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
 
 /// The guitar amp: gate, pedal, preamp, tone stack, power amp and cab.
 fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx) {
-    ui.checkbox(&mut amp.on, "Guitar amp");
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut amp.on, crate::plugins::AMP_NAME)
+            .on_hover_text("Guitar amp: gate, pedal, preamp, tone stack, power amp and cabinet");
+        egui::ComboBox::from_id_salt("amp-preset")
+            .selected_text("Preset")
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for (name, preset) in AmpFx::presets() {
+                    if ui.selectable_label(false, name).clicked() {
+                        *amp = preset;
+                    }
+                }
+            });
+    });
     ui.add_enabled_ui(amp.on, |ui| {
         ui.horizontal(|ui| {
             widgets::knob(ui, &mut amp.boost, 0.0..=1.0, 0.0, "Boost");

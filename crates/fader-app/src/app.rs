@@ -147,8 +147,13 @@ pub struct FaderApp {
     screenshot: Option<Screenshot>,
     /// The port an AI assistant (through `fader-mcp`) uses to drive the app.
     control: Option<ControlServer>,
+    /// A microphone take in progress.
+    recorder: Option<crate::recorder::Recorder>,
+    /// The sample editor window, when open.
+    editor: Option<crate::sample_editor::SampleEditor>,
 }
 
+mod audio_tools;
 mod midi;
 
 impl FaderApp {
@@ -205,6 +210,8 @@ impl FaderApp {
         };
         let mut app = Self {
             control,
+            recorder: None,
+            editor: None,
             committed: project.clone(),
             project,
             view: View {
@@ -691,6 +698,7 @@ impl eframe::App for FaderApp {
         self.clamp_selection();
         self.poll_engine();
         self.serve_control();
+        self.poll_recorder();
         input::handle_midi(self);
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
@@ -702,6 +710,7 @@ impl eframe::App for FaderApp {
         live::show(self, ctx);
         panels::channel_settings(self, ctx);
         panels::midi_settings(self, ctx);
+        self.show_editor(ctx);
         self.clamp_selection();
         self.sync_engine();
         self.update_pad_lights();

@@ -7,6 +7,41 @@ use eframe::egui::{self, vec2, Button, RichText};
 use fader_core::{Channel, MAX_BPM, MIN_BPM};
 use fader_midi::PadMode;
 
+/// Width of the input level meter beside the mic button.
+const MIC_METER_WIDTH: f32 = 46.0;
+
+/// Records the microphone to a new take, with time and level while it runs.
+fn mic_button(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let recording = app.is_recording_audio();
+    let colour = if recording {
+        theme::RECORD
+    } else {
+        theme::TEXT_DIM
+    };
+    let label = if recording { "● Stop mic" } else { "● Mic" };
+    let button = Button::new(RichText::new(label).color(colour).strong()).selected(recording);
+    if ui
+        .add(button)
+        .on_hover_text("Record your voice or an instrument from the audio input. Stopping saves the take to Recordings and opens it in the sample editor to chop.")
+        .clicked()
+    {
+        app.toggle_audio_recording();
+    }
+    if let Some((seconds, level)) = app.recording_progress() {
+        ui.label(RichText::new(format!("{seconds:.1} s")).color(theme::RECORD));
+        let (rect, _) = ui.allocate_exact_size(vec2(MIC_METER_WIDTH, 8.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, theme::WELL);
+        let mut lit = rect;
+        lit.set_width(rect.width() * level.clamp(0.0, 1.0));
+        let colour = if level > 0.95 {
+            theme::RECORD
+        } else {
+            theme::PLAYHEAD
+        };
+        ui.painter().rect_filled(lit, 2.0, colour);
+    }
+}
+
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
         ui.add_space(3.0);
@@ -175,6 +210,7 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
     {
         app.toggle_record();
     }
+    mic_button(app, ui);
     ui.add(
         egui::DragValue::new(&mut app.project.bpm)
             .range(MIN_BPM..=MAX_BPM)

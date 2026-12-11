@@ -2,6 +2,7 @@
 //! the mixer. `Engine::process` never allocates, locks or does I/O, so it is
 //! safe to call from an audio callback.
 
+pub mod chop;
 mod engine;
 mod fx;
 pub mod kit;
