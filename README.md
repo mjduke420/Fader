@@ -4,6 +4,10 @@ A pattern-based digital audio workstation, written in
 Rust for Ubuntu (it also builds and runs on Windows). It works with a Novation
 FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 
+![The main window: browser, channel rack, piano roll, playlist, FLkey and channel panels docked together, with the mixer across the bottom](docs/screenshots/main-window.png)
+
+![Live mode: two decks of pattern pads with filter, delay, reverb and volume knobs, and a crossfader between them](docs/screenshots/live-decks.png)
+
 ## What it does
 
 - **Channel rack** with a step sequencer: mute, pan, volume, mixer routing, 1 to 8 bars per pattern. Each channel has a colour (click it to change), drag samples in from the browser, and **+** adds a channel.
