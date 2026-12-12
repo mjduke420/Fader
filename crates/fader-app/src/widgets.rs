@@ -107,65 +107,11 @@ pub fn automate_menu(response: &Response, target: AutoTarget, wanted: &mut Optio
     });
 }
 
-/// Fader caps are this tall; the rest of the fader's height is its travel.
-const FADER_CAP_HEIGHT: f32 = 22.0;
-const FADER_GROOVE_WIDTH: f32 = 6.0;
-
 /// Where a fader ends up after a vertical drag of `delta_y` pixels over a
 /// travel of `travel` pixels: up is louder, and it stops at the ends.
 pub fn fader_drag(value: f32, delta_y: f32, range: &RangeInclusive<f32>, travel: f32) -> f32 {
     let (lo, hi) = (*range.start(), *range.end());
     (value - delta_y * (hi - lo) / travel.max(1.0)).clamp(lo, hi)
-}
-
-/// A mixing-desk fader as big as `size`: drag the cap up and down,
-/// double-click to put it back at `default`. A line marks `unity`.
-pub fn fader(
-    ui: &mut Ui,
-    value: &mut f32,
-    range: RangeInclusive<f32>,
-    default: f32,
-    unity: f32,
-    size: egui::Vec2,
-) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let travel = rect.height() - FADER_CAP_HEIGHT;
-    if response.dragged() {
-        *value = fader_drag(*value, response.drag_delta().y, &range, travel);
-        response.mark_changed();
-    }
-    if response.double_clicked() {
-        *value = default;
-        response.mark_changed();
-    }
-    let (lo, hi) = (*range.start(), *range.end());
-    let height_of = |v: f32| {
-        let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-        rect.bottom() - FADER_CAP_HEIGHT / 2.0 - t * travel
-    };
-    let painter = ui.painter();
-    let groove = egui::Rect::from_center_size(rect.center(), vec2(FADER_GROOVE_WIDTH, travel));
-    painter.rect_filled(groove, FADER_GROOVE_WIDTH / 2.0, theme::WELL);
-    let unity_y = height_of(unity);
-    painter.hline(
-        rect.x_range().shrink(4.0),
-        unity_y,
-        theme::stroke(1.0, theme::TEXT_DIM),
-    );
-    let cap_centre = egui::pos2(rect.center().x, height_of(*value));
-    let cap = egui::Rect::from_center_size(cap_centre, vec2(rect.width() - 4.0, FADER_CAP_HEIGHT));
-    let fill = if response.dragged() || response.hovered() {
-        theme::TEXT
-    } else {
-        Color32::from_rgb(0xb8, 0xbd, 0xc6)
-    };
-    painter.rect_filled(cap, 4.0, fill);
-    painter.hline(
-        cap.x_range().shrink(3.0),
-        cap.center().y,
-        theme::stroke(2.0, theme::WELL),
-    );
-    response
 }
 
 #[cfg(test)]

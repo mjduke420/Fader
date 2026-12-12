@@ -16,6 +16,27 @@ impl Default for Project {
     }
 }
 
+/// What colour a mixer track is, from the rack channels reaching it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackColour {
+    /// No channel plays into it.
+    Unused,
+    /// Every channel reaching it has this palette colour.
+    One(usize),
+    /// Channels of more than one colour reach it.
+    Mixed,
+}
+
+impl TrackColour {
+    fn with(self, place: usize) -> TrackColour {
+        match self {
+            TrackColour::Unused => TrackColour::One(place),
+            TrackColour::One(own) if own == place => self,
+            _ => TrackColour::Mixed,
+        }
+    }
+}
+
 impl Project {
     /// An empty project with one empty pattern.
     pub fn new() -> Self {
@@ -154,6 +175,27 @@ impl Project {
         self.mixer
             .push(MixTrack::new(mix_track_name(self.mixer.len())));
         Some(self.mixer.len() - 1)
+    }
+
+    /// The colour each mixer track shows: that of the rack channels whose
+    /// sound reaches it, directly or through other inserts playing into it.
+    pub fn track_colours(&self) -> Vec<TrackColour> {
+        let mut colours = vec![TrackColour::Unused; self.mixer.len()];
+        for (channel, settings) in self.channels.iter().enumerate() {
+            let place = self.channel_colour(channel);
+            let mut track = settings.mixer_track.min(self.mixer.len().saturating_sub(1));
+            // Follow the sound to the master; routing never loops, but stop anyway.
+            for _ in 0..=self.mixer.len() {
+                if let Some(colour) = colours.get_mut(track) {
+                    *colour = colour.with(place);
+                }
+                if track == 0 {
+                    break;
+                }
+                track = self.mixer.get(track).map_or(0, |t| t.output);
+            }
+        }
+        colours
     }
 
     /// Sends a mixer track's output to another track. Refused if it would
@@ -477,6 +519,41 @@ fn sanitize_synth(s: &mut SynthParams) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn routed(tracks: &[usize]) -> Project {
+        let mut p = Project::new();
+        for (i, &track) in tracks.iter().enumerate() {
+            p.add_channel(Channel::sampler(format!("C{i}"), None));
+            p.channels[i].mixer_track = track;
+            p.channels[i].colour = Some(i);
+        }
+        p
+    }
+
+    #[test]
+    fn an_insert_with_nothing_playing_into_it_is_unused() {
+        let p = routed(&[1]);
+        let colours = p.track_colours();
+        assert_eq!(colours[2], TrackColour::Unused);
+        assert_eq!(colours[1], TrackColour::One(0));
+    }
+
+    #[test]
+    fn channels_of_different_colours_on_one_insert_mix_to_white() {
+        let mut p = routed(&[1, 1]);
+        assert_eq!(p.track_colours()[1], TrackColour::Mixed);
+        p.channels[1].colour = Some(0);
+        assert_eq!(p.track_colours()[1], TrackColour::One(0), "same colour");
+    }
+
+    #[test]
+    fn an_insert_takes_the_colours_of_the_inserts_playing_into_it() {
+        let mut p = routed(&[1, 3]);
+        p.route_track(1, 2);
+        let colours = p.track_colours();
+        assert_eq!(colours[2], TrackColour::One(0), "the bus gets channel 0");
+        assert_eq!(colours[0], TrackColour::Mixed, "the master hears both");
+    }
 
     #[test]
     fn amp_presets_are_on_and_already_within_range() {

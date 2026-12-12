@@ -82,6 +82,8 @@ pub struct View {
     pub show_flkey: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
+    /// A mixer channel waiting for a click on the channel to play into.
+    pub side_chain_from: Option<usize>,
     /// Live mode: the pattern highlighted in the pattern list.
     pub live_browse: usize,
     /// The highlight moved, so the pattern list scrolls to show it.
@@ -285,6 +287,7 @@ impl FaderApp {
                 show_flkey: true,
                 show_midi: false,
                 mixer_selected: 0,
+                side_chain_from: None,
                 live_browse: 0,
                 live_browse_moved: false,
                 browsing: false,
@@ -551,7 +554,8 @@ impl FaderApp {
     pub fn open_path(&mut self, path: PathBuf) {
         match read_project(&path) {
             Ok(project) => {
-                self.view.status = format!("Opened {}", path.display());
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                self.view.status = format!("Opened {}", name.to_string_lossy());
                 self.replace_project(project, Some(path));
             }
             Err(e) => self.view.status = e,

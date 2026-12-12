@@ -14,6 +14,8 @@ pub const AMP_NAME: &str = "Forge Amp";
 pub enum Pick {
     Synth,
     Bass,
+    /// A Fader Kit instrument, by its kit name, played by the sampler.
+    Kit(&'static str),
     /// The Forge Amp with the preset at this index of `AmpFx::presets`.
     Amp(usize),
     Crusher,
@@ -54,6 +56,11 @@ pub fn list(ui: &mut egui::Ui) -> Vec<Pick> {
             ) {
                 picks.push(Pick::Bass);
             }
+            for (kit_name, label, tip) in KIT_INSTRUMENTS {
+                if entry(ui, label, tip) {
+                    picks.push(Pick::Kit(kit_name));
+                }
+            }
             ui.label(
                 RichText::new("Effects · click to put on the selected mixer track")
                     .color(theme::TEXT_DIM)
@@ -92,6 +99,37 @@ pub fn list(ui: &mut egui::Ui) -> Vec<Pick> {
     picks
 }
 
+/// Fader Kit instruments offered in the Plugins list: kit name, label, tip.
+const KIT_INSTRUMENTS: [(&str, &str, &str); 3] = [
+    (
+        "Choir",
+        "Choir",
+        "Six voices singing \"aah\", with vibrato and breath",
+    ),
+    (
+        "Horns",
+        "Horns",
+        "A brass section that scoops into each note",
+    ),
+    (
+        "80s Bass",
+        "80s bass",
+        "Detuned saws through a snappy resonant filter",
+    ),
+];
+
+/// A sampler channel playing a Fader Kit instrument, writing the kit's
+/// sounds first if this one is missing.
+fn kit_channel(kit_name: &str) -> Result<Channel, String> {
+    let library = crate::config::home_library().ok_or("no home folder for the sample library")?;
+    let sound = fader_engine::kit::sound(kit_name).ok_or("that instrument is not in the kit")?;
+    let path = sound.path_in(&library);
+    if !path.is_file() {
+        crate::config::install_kit()?;
+    }
+    Ok(crate::app::sampler_for(kit_name, &path))
+}
+
 /// Carries out a click in the Plugins list.
 pub fn apply(app: &mut FaderApp, pick: Pick) {
     let added = |app: &mut FaderApp, channel: Channel| {
@@ -102,6 +140,13 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
     match pick {
         Pick::Synth => return added(app, Channel::synth("Synth")),
         Pick::Bass => return added(app, Channel::bass("Bass")),
+        Pick::Kit(kit_name) => {
+            match kit_channel(kit_name) {
+                Ok(channel) => added(app, channel),
+                Err(e) => app.view.status = e,
+            }
+            return;
+        }
         _ => {}
     }
     let track = app.view.mixer_selected;
@@ -138,7 +183,7 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
             fx.filter.on = true;
             "Low-pass filter".into()
         }
-        Pick::Synth | Pick::Bass => return,
+        Pick::Synth | Pick::Bass | Pick::Kit(_) => return,
     };
     let track_name = if track == 0 {
         "the master".to_string()

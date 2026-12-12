@@ -155,12 +155,17 @@ fn row(
         name
     };
     let response = ui.add_sized([NAME_WIDTH, STEP_SIZE.y], name);
-    ui.add(
-        egui::DragValue::new(&mut channel.mixer_track)
-            .range(0..=last_mixer_track)
-            .prefix("Mix "),
-    )
-    .on_hover_text("Mixer track (0 is the master)");
+    let mix = ui
+        .add(
+            egui::DragValue::new(&mut channel.mixer_track)
+                .range(0..=last_mixer_track)
+                .prefix("Mix "),
+        )
+        .on_hover_text("Mixer track (0 is the master) · mouse wheel to change");
+    if mix.hovered() {
+        channel.mixer_track =
+            wheel_through_mixer(ui, mix.id, channel.mixer_track, last_mixer_track);
+    }
     if let Some(target) = automate {
         app.automate(target);
     }
@@ -242,5 +247,56 @@ fn steps(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, playing_step: Op
             app.project.toggle_step(pattern, channel, step);
             app.view.selected = channel;
         }
+    }
+}
+
+/// Wheel movement, in points, that moves the Mix box one mixer channel.
+const WHEEL_STEP: f32 = 40.0;
+
+/// Moves `track` with the mouse wheel over the Mix box (up for the next
+/// channel), keeping what the wheel moved toward the next step. The wheel is
+/// used up here, so the rack does not scroll at the same time.
+fn wheel_through_mixer(ui: &egui::Ui, id: egui::Id, track: usize, last: usize) -> usize {
+    let delta = ui.input(|i| i.raw_scroll_delta.y);
+    if delta == 0.0 {
+        return track;
+    }
+    ui.ctx().input_mut(|i| {
+        i.raw_scroll_delta = egui::Vec2::ZERO;
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+    });
+    let held: f32 = ui.data(|d| d.get_temp(id).unwrap_or(0.0));
+    let (moved, kept) = wheel_steps(held + delta, WHEEL_STEP);
+    ui.data_mut(|d| d.insert_temp(id, kept));
+    stepped_track(track, moved, last)
+}
+
+/// Whole steps in `wheel` points of wheel movement, and what is left over.
+fn wheel_steps(wheel: f32, step: f32) -> (i64, f32) {
+    let steps = (wheel / step).trunc();
+    (steps as i64, wheel - steps * step)
+}
+
+/// `track` moved `steps` channels, staying between the master and `last`.
+fn stepped_track(track: usize, steps: i64, last: usize) -> usize {
+    (track as i64 + steps).clamp(0, last as i64) as usize
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    #[test]
+    fn a_wheel_notch_moves_one_channel_and_small_moves_add_up() {
+        assert_eq!(wheel_steps(40.0, 40.0), (1, 0.0));
+        assert_eq!(wheel_steps(-85.0, 40.0), (-2, -5.0));
+        assert_eq!(wheel_steps(15.0, 40.0), (0, 15.0), "kept for next time");
+    }
+
+    #[test]
+    fn the_mix_box_stops_at_the_master_and_the_last_channel() {
+        assert_eq!(stepped_track(3, 1, 8), 4);
+        assert_eq!(stepped_track(0, -1, 8), 0);
+        assert_eq!(stepped_track(8, 2, 8), 8);
     }
 }
