@@ -4,6 +4,7 @@
 
 mod drums;
 mod dsp;
+mod ensemble;
 mod tonal;
 
 use crate::sample::write_wav;
@@ -66,7 +67,7 @@ const fn instrument(name: &'static str, root: u8, render: fn() -> Vec<f32>) -> K
 /// The sample rate kit sounds are rendered and written at.
 pub const RATE: u32 = dsp::RATE as u32;
 
-static SOUNDS: [KitSound; 21] = [
+static SOUNDS: [KitSound; 24] = [
     drum("Kick", drums::kick),
     drum("Boom", drums::boom),
     drum("Snare", drums::snare),
@@ -88,6 +89,9 @@ static SOUNDS: [KitSound; 21] = [
     instrument("Warm Pad", tonal::KEYS_ROOT, tonal::warm_pad),
     instrument("Organ", tonal::KEYS_ROOT, tonal::organ),
     instrument("Bell", tonal::BELL_ROOT, tonal::bell),
+    instrument("Choir", tonal::KEYS_ROOT, ensemble::choir),
+    instrument("Horns", tonal::KEYS_ROOT, ensemble::horns),
+    instrument("80s Bass", tonal::BASS_ROOT, ensemble::eighties_bass),
 ];
 
 /// Every sound in the kit.
@@ -242,6 +246,9 @@ mod tests {
             "Electric Piano",
             "Pluck",
             "Saw Lead",
+            "Choir",
+            "Horns",
+            "80s Bass",
         ] {
             let kit_sound = sound(name).expect(name);
             let measured = pitch(&left(&kit_sound.render()));

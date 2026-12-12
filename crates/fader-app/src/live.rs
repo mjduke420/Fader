@@ -7,7 +7,7 @@
 
 use crate::app::FaderApp;
 use crate::live_control::{self, deck_knob, deck_state, pattern_place, set_deck_knob, DeckKnob};
-use crate::{theme, widgets};
+use crate::{gauges, theme, widgets};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
 use fader_core::live_set::{LaunchGrid, DECK_COUNT, DECK_PADS};
 use fader_engine::Command;
@@ -26,7 +26,12 @@ const MIDDLE_WIDTH: f32 = 190.0;
 /// How often a pattern waiting for the launch line flashes.
 const BLINKS_PER_SECOND: f64 = 3.0;
 /// How much of its colour an assigned pad that is not playing keeps.
-const IDLE_SHADE: f32 = 0.35;
+const IDLE_SHADE: f32 = 0.12;
+/// How much colour the top of a waiting pad has, fading down to IDLE_SHADE.
+const IDLE_TOP: f32 = 0.42;
+const KNOB_DIAMETER: f32 = 46.0;
+/// Size of each deck's volume ladder in the middle.
+const DECK_FADER: egui::Vec2 = vec2(44.0, 230.0);
 /// Height of a row in the pattern list.
 const LIST_ROW: f32 = 36.0;
 /// Height of a deck's waveform.
@@ -293,12 +298,22 @@ fn pad_button(
         return response.on_hover_text("Right-click to put a pattern on this pad");
     };
     let colour = widgets::palette_colour(pattern_place(app, pattern));
-    let fill = if look.playing {
-        colour
+    if look.playing {
+        // Lit: bright at the top, glowing in its own colour.
+        gauges::glow(painter, rect, PAD_ROUNDING, colour, 22.0);
+        let top = gauges::blend(Color32::WHITE, colour, 0.35);
+        gauges::fade_rect(painter, rect, PAD_ROUNDING, top, colour);
     } else {
-        colour.gamma_multiply(IDLE_SHADE)
-    };
-    painter.rect_filled(rect, PAD_ROUNDING, fill);
+        // Waiting: the colour fades from the top down into the panel.
+        let top = gauges::blend(colour, theme::PANEL, IDLE_TOP);
+        let bottom = gauges::blend(colour, theme::PANEL, IDLE_SHADE);
+        gauges::fade_rect(painter, rect, PAD_ROUNDING, top, bottom);
+        painter.rect_stroke(
+            rect,
+            PAD_ROUNDING,
+            theme::stroke(1.0, gauges::blend(colour, theme::PANEL, 0.45)),
+        );
+    }
     if look.queued {
         painter.rect_stroke(rect.shrink(1.0), PAD_ROUNDING, theme::stroke(3.0, colour));
     }
@@ -402,23 +417,42 @@ fn knobs(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize) {
                 let label = format!("K{}", first_knob + index);
                 ui.label(RichText::new(label).color(theme::TEXT_DIM).small());
                 let mut value = deck_knob(app, deck, knob);
-                // The filter rests in the middle; the others at their default.
-                let default = match knob {
-                    DeckKnob::Filter => 0.5,
-                    DeckKnob::Volume => 1.0,
-                    DeckKnob::Delay | DeckKnob::Reverb => 0.0,
+                let (default, centred) = match knob {
+                    DeckKnob::Filter => (0.5, true),
+                    DeckKnob::Volume => (1.0, false),
+                    DeckKnob::Delay | DeckKnob::Reverb => (0.0, false),
                 };
-                let tip = match knob {
-                    DeckKnob::Filter => "Filter: left low-pass, right high-pass",
-                    _ => knob.label(),
-                };
-                if widgets::knob(ui, &mut value, 0.0..=1.0, default, tip).changed() {
+                let turned = gauges::ring_knob(
+                    ui,
+                    &mut value,
+                    0.0..=1.0,
+                    default,
+                    centred,
+                    DECK_COLOURS[deck],
+                    KNOB_DIAMETER,
+                )
+                .on_hover_text("Drag up and down · double-click to reset");
+                if turned.changed() {
                     set_deck_knob(app, deck, knob, value);
                 }
-                ui.label(knob.label());
+                ui.label(RichText::new(knob.label()).strong());
+                let reading = knob_reading(knob, value);
+                ui.label(RichText::new(reading).color(theme::TEXT_DIM).small());
             });
         }
     });
+}
+
+/// What a deck knob is set to, in words: "LP 40%", "32%", "-3.1 dB".
+fn knob_reading(knob: DeckKnob, value: f32) -> String {
+    match knob {
+        DeckKnob::Filter if (value - 0.5).abs() < 0.01 => "off".to_string(),
+        DeckKnob::Filter if value < 0.5 => format!("LP {:.0}%", (0.5 - value) * 200.0),
+        DeckKnob::Filter => format!("HP {:.0}%", (value - 0.5) * 200.0),
+        DeckKnob::Delay | DeckKnob::Reverb => format!("{:.0}%", value * 100.0),
+        DeckKnob::Volume if value <= 0.001 => "-inf dB".to_string(),
+        DeckKnob::Volume => format!("{:.1} dB", 20.0 * value.log10()),
+    }
 }
 
 /// Every pattern, for putting on pads. Press Record on the FLkey (or Load
@@ -542,7 +576,8 @@ fn mini_wave(ui: &egui::Ui, rect: Rect, peaks: &[f32], colour: Color32) {
     }
 }
 
-/// The two decks' meters and the crossfader between them.
+/// The two decks' volumes as LED ladders lit by their levels, and the
+/// crossfader between them.
 fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
     egui::Frame::group(ui.style())
         .fill(theme::PANEL)
@@ -552,16 +587,44 @@ fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
             ui.set_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("MIXER").color(theme::TEXT_DIM).small());
-                ui.add_space(8.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(ui.available_width() / 2.0 - 40.0);
+                    let gap = 18.0;
+                    let used = DECK_COUNT as f32 * DECK_FADER.x + gap;
+                    ui.add_space(((ui.available_width() - used) / 2.0).max(0.0));
                     for deck in 0..DECK_COUNT {
-                        let level = app.deck_peaks[deck];
-                        ui.vertical(|ui| {
-                            widgets::meter(ui, level, vec2(14.0, 200.0));
-                            ui.label(RichText::new(DECK_NAMES[deck]).color(DECK_COLOURS[deck]));
+                        ui.vertical_centered(|ui| {
+                            ui.set_width(DECK_FADER.x);
+                            let mut volume = app.project.live.decks[deck].volume;
+                            let level = app.deck_peaks[deck];
+                            // Grey while the deck is stopped; the colour of
+                            // its pattern while it plays, as on its pads.
+                            let colour = deck_state(app, deck).0.map_or(gauges::UNUSED, |p| {
+                                widgets::palette_colour(pattern_place(app, p))
+                            });
+                            let moved = gauges::ladder_fader(
+                                ui,
+                                &mut volume,
+                                0.0..=1.0,
+                                1.0,
+                                1.0,
+                                level,
+                                colour,
+                                DECK_FADER,
+                            )
+                            .on_hover_text("Deck volume · also knob K4 / K8");
+                            if moved.changed() {
+                                set_deck_knob(app, deck, DeckKnob::Volume, volume);
+                            }
+                            ui.label(
+                                RichText::new(DECK_NAMES[deck])
+                                    .strong()
+                                    .color(DECK_COLOURS[deck]),
+                            );
                         });
-                        ui.add_space(20.0);
+                        if deck == 0 {
+                            ui.add_space(gap);
+                        }
                     }
                 });
                 ui.add_space(16.0);
@@ -572,7 +635,7 @@ fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
 
 fn crossfader(app: &mut FaderApp, ui: &mut egui::Ui) {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click_and_drag());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click_and_drag());
     if let Some(pointer) = response.interact_pointer_pos() {
         app.project.live.crossfade = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
     }
@@ -580,11 +643,18 @@ fn crossfader(app: &mut FaderApp, ui: &mut egui::Ui) {
         app.project.live.crossfade = 0.5;
     }
     let painter = ui.painter();
-    let groove = Rect::from_center_size(rect.center(), vec2(width, 8.0));
-    painter.rect_filled(groove, 4.0, theme::WELL);
+    let groove = Rect::from_center_size(rect.center(), vec2(width, 10.0));
+    let dark = Color32::from_rgb(0x2a, 0x2d, 0x35);
+    gauges::fade_across(painter, groove, DECK_COLOURS[0], dark, DECK_COLOURS[1]);
     let x = rect.left() + rect.width() * app.project.live.crossfade;
-    let handle = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(14.0, 26.0));
-    painter.rect_filled(handle, 4.0, theme::TEXT);
+    let handle = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(16.0, 28.0));
+    gauges::glow(painter, handle, 4.0, Color32::BLACK, 10.0);
+    painter.rect_filled(handle, 4.0, Color32::WHITE);
+    painter.vline(
+        x,
+        (handle.top() + 6.0)..=(handle.bottom() - 6.0),
+        theme::stroke(2.0, theme::PANEL),
+    );
     ui.horizontal(|ui| {
         ui.label(RichText::new("A").color(DECK_COLOURS[0]).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
