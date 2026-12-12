@@ -554,7 +554,8 @@ impl FaderApp {
     pub fn open_path(&mut self, path: PathBuf) {
         match read_project(&path) {
             Ok(project) => {
-                self.view.status = format!("Opened {}", path.display());
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                self.view.status = format!("Opened {}", name.to_string_lossy());
                 self.replace_project(project, Some(path));
             }
             Err(e) => self.view.status = e,
