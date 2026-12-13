@@ -1,13 +1,11 @@
 //! One playing note: either a sample being read back or a synth voice.
 
 mod bass;
+mod sampler;
 
 use crate::sample::Sample;
-use fader_core::{Channel, Instrument, SamplerParams, SynthParams, Wave};
+use fader_core::{Channel, Instrument, SynthParams, Wave};
 use std::f32::consts::PI;
-
-/// Release time of a sampler note that is not a one-shot, in seconds.
-const SAMPLER_RELEASE: f32 = 0.05;
 /// Headroom so several synth voices do not clip the bus.
 const SYNTH_GAIN: f32 = 0.3;
 
@@ -58,6 +56,16 @@ pub struct Voice {
     /// The bass synth's filter envelope, 1 at the start falling to 0.
     fenv: f32,
     rng: u32,
+    /// The sampler has set its start position and envelope.
+    primed: bool,
+    /// Frames of the block until another note cuts this one off.
+    cut_in: Option<u32>,
+    /// Fades from 1 to 0 once the note has been cut off.
+    cut_level: f32,
+    cutting: bool,
+    /// Frames into the block that the note last began: its start, or a
+    /// glide onto it. Read in the block it happens, for duckers.
+    began: u32,
 }
 
 /// What starts a voice.
@@ -113,6 +121,11 @@ impl Voice {
             ic4: 0.0,
             fenv: 0.0,
             rng: 1,
+            primed: false,
+            cut_in: None,
+            cut_level: 1.0,
+            cutting: false,
+            began: 0,
         }
     }
 
@@ -147,6 +160,11 @@ impl Voice {
             ic4: 0.0,
             fenv: 1.0,
             rng: seed,
+            primed: false,
+            cut_in: None,
+            cut_level: 1.0,
+            cutting: false,
+            began: note.delay,
         };
     }
 
@@ -162,6 +180,30 @@ impl Voice {
                 .is_none_or(|left| self.delay.saturating_add(left) > frames)
     }
 
+    /// Frames into the block that the note began, or glided onto a new
+    /// pitch, read in the block that happened.
+    pub fn began(&self) -> u32 {
+        self.began
+    }
+
+    /// True if the note has begun, or begins, by `frames` into the block.
+    pub fn starts_by(&self, frames: u32) -> bool {
+        self.delay <= frames
+    }
+
+    /// Cuts the note off with a quick fade, `frames` into the block (a cut
+    /// group or a mono channel's next note).
+    pub fn cut_after(&mut self, frames: u32) {
+        // Starting on the very frame it is cut: it never sounds at all.
+        if !self.primed && self.delay >= frames {
+            self.active = false;
+            return;
+        }
+        if !self.cutting {
+            self.cut_in = Some(self.cut_in.map_or(frames, |at| at.min(frames)));
+        }
+    }
+
     /// Takes over a new note without restarting: the pitch glides to it over
     /// `glide` frames and the envelopes carry on, as on a mono synth.
     pub fn legato(&mut self, note: &NoteStart, glide: u32, age: u64) {
@@ -173,6 +215,7 @@ impl Voice {
         self.src = note.src;
         self.live = note.live;
         self.age = age;
+        self.began = note.delay;
         self.gain = (note.vel as f32 / 127.0).powf(1.5);
     }
 
@@ -246,46 +289,6 @@ impl Voice {
             None => {}
         }
         true
-    }
-
-    fn render_sampler(
-        &mut self,
-        p: &SamplerParams,
-        s: &Sample,
-        rate: f32,
-        gains: (f32, f32),
-        out: &mut [f32],
-    ) {
-        let frames = s.frames();
-        let semitones = self.pitch as f64 - p.root as f64;
-        let step = (s.rate as f64 / rate as f64) * 2f64.powf(semitones / 12.0);
-        let release = (-1.0 / (SAMPLER_RELEASE * rate)).exp();
-        if self.env == 0.0 {
-            self.env = 1.0;
-        }
-        for frame in out.chunks_exact_mut(2) {
-            if !self.gate() {
-                continue;
-            }
-            let index = self.pos as usize;
-            if index + 1 >= frames {
-                self.active = false;
-                return;
-            }
-            if self.released && !p.one_shot {
-                self.env *= release;
-                if self.env < 1e-3 {
-                    self.active = false;
-                    return;
-                }
-            }
-            let t = (self.pos - index as f64) as f32;
-            let l = s.data[index * 2] + (s.data[index * 2 + 2] - s.data[index * 2]) * t;
-            let r = s.data[index * 2 + 1] + (s.data[index * 2 + 3] - s.data[index * 2 + 1]) * t;
-            frame[0] += l * gains.0 * self.env;
-            frame[1] += r * gains.1 * self.env;
-            self.pos += step;
-        }
     }
 
     fn render_synth(

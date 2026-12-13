@@ -5,7 +5,7 @@
 //! channel they play.
 
 use crate::app::FaderApp;
-use crate::{automation_clips, theme, widgets};
+use crate::{automation_clips, gauges, theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect, RichText, Sense,
 };
@@ -22,6 +22,9 @@ const MIN_BARS: u32 = 64;
 /// Empty bars kept after the end of the song, to build into.
 const SPARE_BARS: u32 = 16;
 
+/// Corner rounding of a clip.
+const CLIP_ROUNDING: f32 = 4.0;
+
 #[derive(Default)]
 pub struct PlaylistState {
     /// Index of the clip being dragged and the bar offset it was grabbed at.
@@ -30,6 +33,8 @@ pub struct PlaylistState {
     pub auto_drag: Option<automation_clips::Drag>,
     /// What the open right-click menu is about.
     menu: Option<Menu>,
+    /// A drag that began on an empty spot, painting the current pattern.
+    painting: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -80,7 +85,7 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         .get(app.view.pattern)
         .map_or("", |p| p.name.as_str());
     let hint = format!(
-        "Click to place \"{pattern}\" · drag to move · right-click a clip or track for more"
+        "Click or drag across empty bars to paint \"{pattern}\" · drag a clip to move it · right-click for more"
     );
     ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
     egui::ScrollArea::both()
@@ -165,7 +170,11 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
             .map_or(theme::TEXT_DIM, |c| {
                 widgets::channel_colour(&app.project, c)
             });
-        painter.rect_filled(clip_rect, 3.0, colour);
+        // The channel's colour fading down into the track, as on the pads.
+        let top = gauges::blend(colour, theme::PANEL, 0.9);
+        let bottom = gauges::blend(colour, theme::PANEL, 0.4);
+        gauges::fade_rect(&painter, clip_rect, CLIP_ROUNDING, top, bottom);
+        painter.rect_stroke(clip_rect, CLIP_ROUNDING, theme::stroke(1.0, colour));
         let name = app
             .project
             .patterns
@@ -187,6 +196,31 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Whether a clip of `pattern` fits at `bar` on `track` without running
+/// into another clip there.
+fn clip_fits(project: &Project, pattern: usize, track: usize, bar: u32) -> bool {
+    let bars = |p: usize| project.patterns.get(p).map_or(1, |p| p.bars.max(1));
+    let (start, end) = (bar, bar + bars(pattern));
+    project
+        .clips
+        .iter()
+        .filter(|c| c.track == track)
+        .all(|c| c.bar + bars(c.pattern) <= start || c.bar >= end)
+}
+
+/// Painting: puts the current pattern at a point of the grid if it fits.
+fn paint_clip(app: &mut FaderApp, grid: Grid, point: Pos2) {
+    let (pattern, track) = (app.view.pattern, grid.track(point.y));
+    let bar = grid.bar(point.x).max(0) as u32;
+    if clip_fits(&app.project, pattern, track, bar) {
+        app.project.clips.push(Clip {
+            pattern,
+            track,
+            bar,
+        });
+    }
+}
+
 fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: Grid) {
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let press = ui.input(|i| i.pointer.press_origin());
@@ -205,11 +239,7 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
             } else if let Some(index) = grid.hit(&app.project, point) {
                 app.view.pattern = app.project.clips[index].pattern;
             } else {
-                app.project.clips.push(Clip {
-                    pattern: app.view.pattern,
-                    track: grid.track(point.y),
-                    bar,
-                });
+                paint_clip(app, grid, point);
             }
         }
     }
@@ -224,6 +254,7 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
             }
         });
     }
+    let in_tracks = |point: &Pos2| in_grid(point) && point.y >= grid.origin.y;
     if response.drag_started_by(PointerButton::Primary) {
         app.playlist.drag = press.filter(in_grid).and_then(|point| {
             let index = grid.hit(&app.project, point)?;
@@ -232,6 +263,11 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
                 grid.bar(point.x) - app.project.clips[index].bar as i64,
             ))
         });
+        // A drag from an empty spot paints the current pattern.
+        app.playlist.painting = app.playlist.drag.is_none() && press.is_some_and(|p| in_tracks(&p));
+        if let Some(point) = press.filter(|_| app.playlist.painting) {
+            paint_clip(app, grid, point);
+        }
     }
     if response.dragged_by(PointerButton::Primary) {
         if let (Some((index, grab)), Some(point)) = (app.playlist.drag, pointer) {
@@ -239,10 +275,13 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
                 clip.bar = (grid.bar(point.x) - grab).max(0) as u32;
                 clip.track = grid.track(point.y);
             }
+        } else if let Some(point) = pointer.filter(|p| app.playlist.painting && in_tracks(p)) {
+            paint_clip(app, grid, point);
         }
     }
     if response.drag_stopped() {
         app.playlist.drag = None;
+        app.playlist.painting = false;
     }
 }
 
@@ -302,6 +341,23 @@ fn context_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_fits_where_nothing_on_its_track_overlaps_it() {
+        let mut p = Project::new();
+        p.clips.push(Clip {
+            pattern: 0,
+            track: 0,
+            bar: 4,
+        });
+        // Pattern 0 is one bar long.
+        assert!(clip_fits(&p, 0, 0, 3));
+        assert!(!clip_fits(&p, 0, 0, 4), "taken");
+        assert!(clip_fits(&p, 0, 0, 5));
+        assert!(clip_fits(&p, 0, 1, 4), "another track is free");
+        p.patterns[0].bars = 2;
+        assert!(!clip_fits(&p, 0, 0, 3), "a two-bar clip would run into it");
+    }
 
     const GRID: Grid = Grid {
         origin: pos2(70.0, 20.0),

@@ -8,6 +8,15 @@ fn starter_project_has_a_beat_even_without_a_library() {
     assert!(project.step_on(0, 0, 0));
     assert!(!project.patterns[0].notes(4).is_empty());
     assert_eq!(project.clips.len(), 4);
+    let cut = |c: usize| match &project.channels[c].instrument {
+        Instrument::Sampler(p) => p.cut,
+        _ => 0,
+    };
+    assert_eq!(
+        (cut(0), cut(2), cut(3)),
+        (0, 1, 1),
+        "the hats cut each other"
+    );
     let mut checked = project.clone();
     checked.sanitize();
     assert_eq!(checked, project);

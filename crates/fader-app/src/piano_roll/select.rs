@@ -5,6 +5,7 @@ use super::{snap, Grid, PianoState, Tool, KEYS_WIDTH};
 use crate::app::FaderApp;
 use crate::theme;
 use eframe::egui::{self, PointerButton, Pos2, Rect};
+use fader_core::groove::Ramp;
 use fader_core::note_edit;
 use fader_core::Note;
 
@@ -239,6 +240,25 @@ pub fn delete(app: &mut FaderApp) {
     if let Some(notes) = notes_on_show(app) {
         *notes = note_edit::without(notes, &selected);
     }
+}
+
+/// Cuts the selected notes into repeats the snap size long, selecting them.
+pub fn chop(app: &mut FaderApp) {
+    let unit = app.piano.unit();
+    let picked = app.piano.selected.clone();
+    if picked.is_empty() {
+        return;
+    }
+    let Some(notes) = notes_on_show(app) else {
+        return;
+    };
+    let (all, pieces) = fader_core::groove::chopped(notes, &picked, unit, Ramp::Flat);
+    if all.len() > fader_core::MAX_NOTES_PER_CHANNEL {
+        app.view.status = "That chop makes too many notes: pick a coarser snap".to_string();
+        return;
+    }
+    *notes = all;
+    app.piano.selected = pieces;
 }
 
 pub fn cut(app: &mut FaderApp, ctx: &egui::Context) {

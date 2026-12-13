@@ -33,9 +33,17 @@ fn first_sound(buf: &[f32]) -> Option<usize> {
     buf.chunks_exact(2).position(|f| f[0].abs() > 1e-4)
 }
 
+/// A new project without the master limiter, whose look-ahead would
+/// delay every sound by a millisecond and a half.
+fn unlimited() -> Project {
+    let mut p = Project::new();
+    p.mixer[0].fx.limiter.on = false;
+    p
+}
+
 /// 120 bpm so one step is 6000 frames at 48 kHz.
 fn drum_project(steps: &[u32]) -> Project {
-    let mut p = Project::new();
+    let mut p = unlimited();
     p.bpm = 120.0;
     p.add_channel(Channel::sampler("Click", None));
     for &step in steps {
@@ -204,7 +212,7 @@ fn replaced_snapshot_comes_back_as_garbage() {
 
 #[test]
 fn preview_plays_and_finishes() {
-    let (mut engine, mut handle) = engine_with(Project::new(), vec![]);
+    let (mut engine, mut handle) = engine_with(unlimited(), vec![]);
     handle
         .commands
         .push(Command::Preview(click_sample()))

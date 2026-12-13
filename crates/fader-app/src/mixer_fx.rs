@@ -5,9 +5,13 @@
 use crate::app::FaderApp;
 use crate::{eq_editor, theme, widgets};
 use eframe::egui::{self, vec2, RichText, Slider};
+use fader_core::dynamics::{
+    DUCK_MAX_RELEASE, DUCK_MIN_RELEASE, LIMITER_MAX_GAIN_DB, LIMITER_MAX_RELEASE,
+    LIMITER_MIN_CEILING_DB, LIMITER_MIN_RELEASE,
+};
 use fader_core::{
-    AmpFx, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF, AMP_LEVEL_MAX, AMP_LEVEL_MIN, AMP_TONE_RANGE,
-    CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
+    AmpFx, DuckFx, LimiterFx, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF, AMP_LEVEL_MAX, AMP_LEVEL_MIN,
+    AMP_TONE_RANGE, CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
 };
 
 const EQ_WINDOW_SIZE: [f32; 2] = [680.0, 400.0];
@@ -27,16 +31,20 @@ pub enum FxKind {
     Crush,
     Delay,
     Reverb,
+    Duck,
+    Limiter,
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 6] = [
+    pub const ALL: [FxKind; 8] = [
         FxKind::Amp,
         FxKind::Eq,
         FxKind::Filter,
         FxKind::Crush,
         FxKind::Delay,
         FxKind::Reverb,
+        FxKind::Duck,
+        FxKind::Limiter,
     ];
 
     pub fn title(self) -> &'static str {
@@ -47,6 +55,8 @@ impl FxKind {
             FxKind::Crush => "Bitcrusher",
             FxKind::Delay => "Delay",
             FxKind::Reverb => "Reverb",
+            FxKind::Duck => "Ducker",
+            FxKind::Limiter => "Limiter",
         }
     }
 
@@ -58,6 +68,8 @@ impl FxKind {
             FxKind::Crush => &mut fx.crush.on,
             FxKind::Delay => &mut fx.delay.on,
             FxKind::Reverb => &mut fx.reverb.on,
+            FxKind::Duck => &mut fx.duck.on,
+            FxKind::Limiter => &mut fx.limiter.on,
         }
     }
 
@@ -78,6 +90,11 @@ impl FxKind {
             FxKind::Crush => format!("{:.0} bits", fx.crush.bits),
             FxKind::Delay => format!("{} steps", fx.delay.steps),
             FxKind::Reverb => format!("mix {:.0}%", fx.reverb.mix * 100.0),
+            FxKind::Duck => match fx.duck.source {
+                Some(channel) => format!("dips on channel {}", channel + 1),
+                None => "dips every beat".to_string(),
+            },
+            FxKind::Limiter => format!("ceiling {:.1} dB", fx.limiter.ceiling_db),
         }
     }
 }
@@ -124,6 +141,12 @@ pub fn list(app: &mut FaderApp, ui: &mut egui::Ui) {
 /// Every open effect window, each for the track it was opened on.
 pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
     let open = std::mem::take(&mut app.view.fx_windows);
+    let channels: Vec<String> = app
+        .project
+        .channels
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
     let mut still_open = Vec::with_capacity(open.len());
     for (track, kind) in open {
         let Some(settings) = app.project.mixer.get_mut(track) else {
@@ -142,7 +165,7 @@ pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
         };
         window.show(ctx, |ui| {
             ui.push_id(("fx", track, kind), |ui| {
-                controls(ui, kind, &mut settings.fx)
+                controls(ui, kind, &mut settings.fx, &channels)
             });
         });
         if keep {
@@ -152,7 +175,7 @@ pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
     app.view.fx_windows = still_open;
 }
 
-fn controls(ui: &mut egui::Ui, kind: FxKind, fx: &mut TrackFx) {
+fn controls(ui: &mut egui::Ui, kind: FxKind, fx: &mut TrackFx, channels: &[String]) {
     ui.checkbox(kind.switch(fx), "On");
     let on = *kind.switch(fx);
     ui.add_enabled_ui(on, |ui| match kind {
@@ -203,7 +226,91 @@ fn controls(ui: &mut egui::Ui, kind: FxKind, fx: &mut TrackFx) {
             ui.add(Slider::new(&mut reverb.damp, 0.0..=1.0).text("Damping"));
             ui.add(Slider::new(&mut reverb.mix, 0.0..=1.0).text("Mix"));
         }
+        FxKind::Duck => duck_controls(ui, &mut fx.duck, channels),
+        FxKind::Limiter => limiter_controls(ui, &mut fx.limiter),
     });
+}
+
+/// The ducker: what triggers it, how deep, and how it comes back up.
+fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String]) {
+    let name = |source: Option<usize>| match source {
+        None => "Every beat".to_string(),
+        Some(c) => channels.get(c).map_or_else(
+            || format!("Channel {}", c + 1),
+            |n| format!("{} · {}", c + 1, n),
+        ),
+    };
+    ui.horizontal(|ui| {
+        ui.label("Trigger");
+        egui::ComboBox::from_id_salt("duck-source")
+            .selected_text(name(duck.source))
+            .width(160.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut duck.source, None, name(None));
+                for c in 0..channels.len() {
+                    ui.selectable_value(&mut duck.source, Some(c), name(Some(c)));
+                }
+            });
+    })
+    .response
+    .on_hover_text(
+        "Pick the kick: the track dips each time it plays, even if the kick itself is \
+         muted on the mixer. Every beat pumps in time without one",
+    );
+    ui.add(Slider::new(&mut duck.depth, 0.0..=1.0).text("Depth"));
+    ui.add(
+        Slider::new(&mut duck.release, DUCK_MIN_RELEASE..=DUCK_MAX_RELEASE)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Release"),
+    )
+    .on_hover_text("How long it takes to come back up");
+    ui.add(Slider::new(&mut duck.shape, 0.0..=1.0).text("Shape"))
+        .on_hover_text("Higher stays down longer, then swells back: more pump");
+    curve_preview(ui, duck);
+}
+
+/// Draws how the ducker's level runs from the trigger to its release.
+fn curve_preview(ui: &mut egui::Ui, duck: &DuckFx) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, theme::WELL);
+    let points: Vec<egui::Pos2> = (0..=64)
+        .map(|i| {
+            let t = i as f32 / 64.0;
+            let gain = duck.gain_after(t * duck.release);
+            egui::pos2(
+                rect.left() + t * rect.width(),
+                rect.bottom() - gain * rect.height(),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(points, theme::stroke(1.5, theme::ACCENT)));
+}
+
+/// The limiter: boost into it, the ceiling and how fast it recovers.
+fn limiter_controls(ui: &mut egui::Ui, limiter: &mut LimiterFx) {
+    ui.add(
+        Slider::new(&mut limiter.gain_db, 0.0..=LIMITER_MAX_GAIN_DB)
+            .suffix(" dB")
+            .text("Gain"),
+    )
+    .on_hover_text("Turns the sound up into the limiter: louder, with the peaks held down");
+    ui.add(
+        Slider::new(&mut limiter.ceiling_db, LIMITER_MIN_CEILING_DB..=0.0)
+            .suffix(" dB")
+            .text("Ceiling"),
+    )
+    .on_hover_text("No peak goes over this");
+    ui.add(
+        Slider::new(
+            &mut limiter.release,
+            LIMITER_MIN_RELEASE..=LIMITER_MAX_RELEASE,
+        )
+        .logarithmic(true)
+        .suffix(" s")
+        .text("Release"),
+    );
 }
 
 /// The guitar amp: gate, pedal, preamp, tone stack, power amp and cab.
@@ -266,6 +373,10 @@ mod tests {
         fx.filter.cutoff = 2_000.0;
         assert_eq!(FxKind::Delay.summary(&fx), "3 steps");
         assert_eq!(FxKind::Filter.summary(&fx), "2000 Hz");
+        assert_eq!(FxKind::Duck.summary(&fx), "dips every beat");
+        fx.duck.source = Some(0);
+        assert_eq!(FxKind::Duck.summary(&fx), "dips on channel 1");
+        assert_eq!(FxKind::Limiter.summary(&fx), "ceiling -0.3 dB");
         for kind in FxKind::ALL {
             assert!(!kind.summary(&fx).is_empty(), "{kind:?}");
         }

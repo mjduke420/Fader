@@ -1,8 +1,9 @@
 //! The channel rack: one row per instrument with a step sequencer.
 
 use crate::app::FaderApp;
-use crate::{theme, widgets};
+use crate::{gauges, theme, widgets};
 use eframe::egui::{self, vec2, Button, Sense};
+use fader_core::groove::{Ramp, ROLLS};
 use fader_core::{AutoTarget, Channel, MAX_PATTERN_BARS, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -61,6 +62,11 @@ fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
                     .suffix(" bar(s)"),
             )
             .on_hover_text("Pattern length");
+            widgets::knob(ui, &mut p.swing, 0.0..=1.0, 0.0, "Swing").on_hover_text(
+                "Pushes every second 16th late: about 66% is a triplet shuffle. \
+                 Double-click to reset",
+            );
+            ui.label(format!("Swing {:.0}%", p.swing * 100.0));
         });
     }
     ui.separator();
@@ -230,23 +236,123 @@ fn steps(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, playing_step: Op
         if step > 0 && step % 4 == 0 {
             ui.add_space(3.0);
         }
-        let on = app.project.step_on(pattern, channel, step);
+        let hits = app.project.step_hits(pattern, channel, step);
+        let on = hits > 0;
         let (rect, response) = ui.allocate_exact_size(STEP_SIZE, Sense::click());
         let beat_group = (step / 4 % 2) as usize;
-        let colour = if on {
-            widgets::channel_colour(&app.project, channel).gamma_multiply([1.0, 0.8][beat_group])
-        } else {
-            theme::STEP_OFF[beat_group]
-        };
-        ui.painter().rect_filled(rect, 2.0, colour);
+        draw_step(
+            ui,
+            rect,
+            on,
+            beat_group,
+            widgets::channel_colour(&app.project, channel),
+        );
+        draw_roll(ui, rect, hits);
+        response.context_menu(|ui| roll_menu(app, ui, channel, step));
         if playing_step == Some(step) {
             ui.painter()
-                .rect_stroke(rect, 2.0, theme::stroke(1.5, theme::PLAYHEAD));
+                .rect_stroke(rect, STEP_ROUNDING, theme::stroke(1.5, theme::PLAYHEAD));
         }
-        if response.clicked() {
-            app.project.toggle_step(pattern, channel, step);
+        if let Some(on) = paint_stroke(ui, &response, rect, on) {
+            app.project.set_step(pattern, channel, step, on);
             app.view.selected = channel;
         }
+    }
+}
+
+const STEP_ROUNDING: f32 = 3.0;
+
+/// Marks a rolled step with a notch between each of its hits.
+fn draw_roll(ui: &egui::Ui, rect: egui::Rect, hits: usize) {
+    if hits < 2 {
+        return;
+    }
+    let stroke = theme::stroke(1.0, theme::PANEL);
+    let inner = rect.shrink2(vec2(0.0, rect.height() * 0.25));
+    for i in 1..hits {
+        let x = rect.left() + rect.width() * i as f32 / hits as f32;
+        ui.painter().vline(x, inner.y_range(), stroke);
+    }
+}
+
+/// Right-click on a step: roll it into even repeats, rising or falling.
+fn roll_menu(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, step: u32) {
+    let id = egui::Id::new("roll_ramp");
+    let mut ramp: Ramp = ui.data(|d| d.get_temp(id)).unwrap_or(Ramp::Flat);
+    ui.label(egui::RichText::new("Roll this step").strong());
+    ui.horizontal(|ui| {
+        for choice in Ramp::ALL {
+            ui.selectable_value(&mut ramp, choice, choice.label())
+                .on_hover_text("How the hits' velocity runs across the roll");
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, ramp));
+    ui.horizontal(|ui| {
+        for count in ROLLS {
+            let label = if count == 1 {
+                "1".to_string()
+            } else {
+                format!("×{count}")
+            };
+            let tip = match count {
+                1 => "One hit",
+                3 | 6 => "Triplet roll",
+                _ => "Even roll",
+            };
+            if ui.button(label).on_hover_text(tip).clicked() {
+                app.project
+                    .roll_step(app.view.pattern, channel, step, count, ramp);
+                app.view.selected = channel;
+                ui.close_menu();
+            }
+        }
+    });
+}
+
+/// A step lit in its channel's colour, fading from a light top, or dark
+/// with the beat's shade when off.
+fn draw_step(ui: &egui::Ui, rect: egui::Rect, on: bool, beat_group: usize, colour: egui::Color32) {
+    let painter = ui.painter();
+    if on {
+        let colour = colour.gamma_multiply([1.0, 0.85][beat_group]);
+        gauges::glow(painter, rect, STEP_ROUNDING, colour, 6.0);
+        let top = gauges::blend(egui::Color32::WHITE, colour, 0.3);
+        let bottom = gauges::blend(colour, theme::PANEL, 0.7);
+        gauges::fade_rect(painter, rect, STEP_ROUNDING, top, bottom);
+    } else {
+        let off = theme::STEP_OFF[beat_group];
+        let top = gauges::blend(egui::Color32::WHITE, off, 0.12);
+        let bottom = gauges::blend(off, theme::PANEL, 0.6);
+        gauges::fade_rect(painter, rect, STEP_ROUNDING, top, bottom);
+    }
+}
+
+/// Painting steps: pressing a step starts a stroke that turns steps on (if
+/// it was off) or off (if it was on); every step the pointer then passes
+/// over while the button is held is set the same way. Returns what to set
+/// this step to, if anything.
+fn paint_stroke(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    rect: egui::Rect,
+    on: bool,
+) -> Option<bool> {
+    let id = egui::Id::new("rack_paint");
+    let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+    let stroke: Option<bool> = ui.data(|d| d.get_temp(id)).flatten();
+    if !down {
+        if stroke.is_some() {
+            ui.data_mut(|d| d.insert_temp::<Option<bool>>(id, None));
+        }
+        return None;
+    }
+    match stroke {
+        None if response.is_pointer_button_down_on() => {
+            ui.data_mut(|d| d.insert_temp(id, Some(!on)));
+            Some(!on)
+        }
+        Some(paint) if pointer.is_some_and(|p| rect.contains(p)) && on != paint => Some(paint),
+        _ => None,
     }
 }
 

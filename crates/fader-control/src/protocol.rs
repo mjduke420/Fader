@@ -68,6 +68,11 @@ pub enum Op {
         pattern: usize,
         bars: u32,
     },
+    /// How far every second 16th of a pattern is pushed late, 0 to 1.
+    SetSwing {
+        pattern: usize,
+        swing: f32,
+    },
     Arrange {
         clips: Vec<Clip>,
     },

@@ -100,7 +100,7 @@ pub fn list() -> Value {
         ),
         tool(
             "update_channel",
-            "Change a channel's settings with a partial object of just the fields to change, in the shape get_project shows. Examples: {\"volume\": 0.6, \"pan\": -0.2, \"mute\": false, \"mixer_track\": 3}; bass synth: {\"instrument\": {\"Bass\": {\"cutoff\": 400, \"resonance\": 0.6, \"glide\": 0.1, \"reese\": 0.7}}}; synth: {\"instrument\": {\"Synth\": {\"cutoff\": 1200}}}.",
+            "Change a channel's settings with a partial object of just the fields to change, in the shape get_project shows. Examples: {\"volume\": 0.6, \"pan\": -0.2, \"mute\": false, \"mixer_track\": 3}; bass synth: {\"instrument\": {\"Bass\": {\"cutoff\": 400, \"resonance\": 0.6, \"glide\": 0.1, \"reese\": 0.7}}}; synth: {\"instrument\": {\"Synth\": {\"cutoff\": 1200}}}; sampler: tune (semitones, fractions allowed), start (0-1), reverse, attack/decay/release (seconds; decay 0 plays the sample whole), cut (cut group 1-8, 0 none: open and closed hats in one group), mono and glide (808 slides with overlapping notes), e.g. {\"instrument\": {\"Sampler\": {\"tune\": -2, \"mono\": true, \"glide\": 0.08, \"cut\": 1}}}. Hat rolls: set_notes with fractional steps and short lengths.",
             json!({
                 "channel": {"type": INDEX},
                 "changes": {"type": "object"},
@@ -109,7 +109,7 @@ pub fn list() -> Value {
         ),
         tool(
             "update_mixer_track",
-            "Change a mixer track's volume, pan, mute, name, output or effects with a partial object. Effects under `fx`: amp (guitar amp: on, gate dB, boost, gain 0-1, bass/mid/treble dB, presence, cab, level dB), eq, crush (bitcrusher: on, bits 1-16, rate Hz, mix), filter (low-pass), delay (steps, feedback, mix), reverb (size, damp, mix). Example: {\"fx\": {\"reverb\": {\"on\": true, \"mix\": 0.3}, \"crush\": {\"on\": true, \"bits\": 8}}}.",
+            "Change a mixer track's volume, pan, mute, name, output or effects with a partial object. Effects under `fx`: amp (guitar amp: on, gate dB, boost, gain 0-1, bass/mid/treble dB, presence, cab, level dB), eq, crush (bitcrusher: on, bits 1-16, rate Hz, mix), filter (low-pass), delay (steps, feedback, mix), reverb (size, damp, mix), duck (side-chain pump: on, source = the kick's channel index or null for every beat, depth 0-1, release seconds, shape 0-1), limiter (on, gain_db 0-24, ceiling_db -12-0, release seconds; on the master by default). Example: {\"fx\": {\"reverb\": {\"on\": true, \"mix\": 0.3}, \"crush\": {\"on\": true, \"bits\": 8}}}.",
             json!({
                 "track": {"type": INDEX, "description": "0 is the master."},
                 "changes": {"type": "object"},
@@ -127,6 +127,12 @@ pub fn list() -> Value {
             "Set how many bars (1-8) a pattern loops over.",
             json!({"pattern": {"type": INDEX}, "bars": {"type": "integer", "minimum": 1, "maximum": 8}}),
             &["pattern", "bars"],
+        ),
+        tool(
+            "set_swing",
+            "Swing a pattern: push every second 16th late. 0 is straight, about 0.5 a light shuffle, 0.66 a triplet feel, 1 the most (half a step).",
+            json!({"pattern": {"type": INDEX}, "swing": {"type": "number", "minimum": 0, "maximum": 1}}),
+            &["pattern", "swing"],
         ),
         tool(
             "arrange",

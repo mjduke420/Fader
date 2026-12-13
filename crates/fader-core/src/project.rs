@@ -46,7 +46,14 @@ impl Project {
             patterns: vec![Pattern::new("Pattern 1")],
             clips: Vec::new(),
             mixer: (0..MIXER_TRACKS)
-                .map(|i| MixTrack::new(mix_track_name(i)))
+                .map(|i| {
+                    let mut track = MixTrack::new(mix_track_name(i));
+                    if i == 0 {
+                        // Keeps a loud mix clean instead of clipping it.
+                        track.fx.limiter = crate::dynamics::LimiterFx::master();
+                    }
+                    track
+                })
                 .collect(),
             automation: Vec::new(),
             track_names: Vec::new(),
@@ -255,6 +262,7 @@ impl Project {
         }
         self.channels.remove(index);
         self.shift_automation(index, false);
+        self.shift_duck_sources(index, false);
         for pattern in &mut self.patterns {
             if index < pattern.notes.len() {
                 pattern.notes.remove(index);
@@ -268,12 +276,21 @@ impl Project {
         copy.name = format!("{} #2", copy.name);
         self.channels.insert(index + 1, copy);
         self.shift_automation(index + 1, true);
+        self.shift_duck_sources(index + 1, true);
         for pattern in &mut self.patterns {
             let notes = pattern.notes(index).to_vec();
             pattern.notes_mut(index);
             pattern.notes.insert(index + 1, notes);
         }
         Some(index + 1)
+    }
+
+    /// Keeps every ducker triggered by the same channel after a channel at
+    /// `index` was removed or inserted.
+    fn shift_duck_sources(&mut self, index: usize, inserted: bool) {
+        for track in &mut self.mixer {
+            track.fx.duck.channel_moved(index, inserted);
+        }
     }
 
     pub fn add_pattern(&mut self) -> usize {
@@ -324,6 +341,40 @@ impl Project {
             .is_some_and(|p| p.notes(channel).iter().any(|n| range.contains(&n.start)))
     }
 
+    /// Turns a step on or off, whatever it was, as painting does.
+    pub fn set_step(&mut self, pattern: usize, channel: usize, step: u32, on: bool) {
+        if self.step_on(pattern, channel, step) != on {
+            self.toggle_step(pattern, channel, step);
+        }
+    }
+
+    /// Turns a step into a roll of `count` even hits (a hat roll); 1 puts
+    /// back a single hit.
+    pub fn roll_step(
+        &mut self,
+        pattern: usize,
+        channel: usize,
+        step: u32,
+        count: u32,
+        ramp: crate::groove::Ramp,
+    ) {
+        if channel >= self.channels.len() {
+            return;
+        }
+        let Some(pattern) = self.patterns.get_mut(pattern) else {
+            return;
+        };
+        let notes = pattern.notes_mut(channel);
+        *notes = crate::groove::rolled(notes, step, count, ramp);
+    }
+
+    /// How many hits start in a step: 2 or more is a roll.
+    pub fn step_hits(&self, pattern: usize, channel: usize, step: u32) -> usize {
+        self.patterns
+            .get(pattern)
+            .map_or(0, |p| crate::groove::hits_in_step(p.notes(channel), step))
+    }
+
     /// Channel-rack step button: clears the step if anything starts in it,
     /// otherwise adds a one-step note at the root pitch.
     pub fn toggle_step(&mut self, pattern: usize, channel: usize, step: u32) {
@@ -372,10 +423,12 @@ impl Project {
                 *name = name.chars().take(MAX_NAME_LEN).collect();
             }
         }
+        let channel_count = self.channels.len().min(MAX_CHANNELS);
         for track in &mut self.mixer {
             track.volume = finite_or(track.volume, 0.8).clamp(0.0, 1.25);
             track.pan = finite_or(track.pan, 0.0).clamp(-1.0, 1.0);
             sanitize_fx(&mut track.fx);
+            track.fx.duck.sanitize(channel_count);
         }
         if self.patterns.is_empty() {
             self.patterns.push(Pattern::new("Pattern 1"));
@@ -387,6 +440,7 @@ impl Project {
         let max_ticks = MAX_PATTERN_BARS * TICKS_PER_BAR;
         for pattern in &mut self.patterns {
             pattern.bars = pattern.bars.clamp(1, MAX_PATTERN_BARS);
+            pattern.swing = finite_or(pattern.swing, 0.0).clamp(0.0, 1.0);
             pattern.notes.truncate(channel_count);
             for notes in &mut pattern.notes {
                 notes.truncate(MAX_NOTES_PER_CHANNEL);
@@ -406,7 +460,7 @@ impl Project {
             match &mut channel.instrument {
                 Instrument::Synth(s) => sanitize_synth(s),
                 Instrument::Bass(b) => sanitize_bass(b),
-                Instrument::Sampler(_) => {}
+                Instrument::Sampler(s) => sanitize_sampler(s),
             }
         }
         let pattern_count = self.patterns.len();
@@ -484,6 +538,18 @@ fn sanitize_fx(fx: &mut TrackFx) {
     fx.reverb.size = finite_or(fx.reverb.size, 0.6).clamp(0.0, 1.0);
     fx.reverb.damp = finite_or(fx.reverb.damp, 0.5).clamp(0.0, 1.0);
     fx.reverb.mix = finite_or(fx.reverb.mix, 0.25).clamp(0.0, 1.0);
+    fx.limiter.sanitize();
+}
+
+fn sanitize_sampler(s: &mut SamplerParams) {
+    s.root = s.root.min(127);
+    s.tune = finite_or(s.tune, 0.0).clamp(-SAMPLER_MAX_TUNE, SAMPLER_MAX_TUNE);
+    s.start = finite_or(s.start, 0.0).clamp(0.0, 0.99);
+    s.attack = finite_or(s.attack, 0.0).clamp(0.0, SAMPLER_MAX_ATTACK);
+    s.decay = finite_or(s.decay, 0.0).clamp(0.0, SAMPLER_MAX_DECAY);
+    s.release = finite_or(s.release, 0.05).clamp(0.001, SAMPLER_MAX_RELEASE);
+    s.cut = s.cut.min(CUT_GROUPS);
+    s.glide = finite_or(s.glide, 0.0).clamp(0.0, SAMPLER_MAX_GLIDE);
 }
 
 fn sanitize_bass(b: &mut BassParams) {
@@ -553,6 +619,101 @@ mod tests {
         let colours = p.track_colours();
         assert_eq!(colours[2], TrackColour::One(0), "the bus gets channel 0");
         assert_eq!(colours[0], TrackColour::Mixed, "the master hears both");
+    }
+
+    #[test]
+    fn a_rolled_step_counts_its_hits_and_stays_lit() {
+        let mut p = Project::new();
+        p.add_channel(Channel::sampler("Hat", None));
+        p.roll_step(0, 0, 4, 3, crate::groove::Ramp::Flat);
+        assert_eq!(p.step_hits(0, 0, 4), 3);
+        assert!(p.step_on(0, 0, 4));
+        p.toggle_step(0, 0, 4);
+        assert_eq!(p.step_hits(0, 0, 4), 0, "a click clears the whole roll");
+        p.roll_step(0, 5, 4, 3, crate::groove::Ramp::Flat);
+        assert_eq!(p.step_hits(0, 5, 4), 0, "no such channel");
+    }
+
+    #[test]
+    fn a_ducker_keeps_its_kick_when_channels_come_and_go() {
+        let mut p = Project::new();
+        for name in ["Hat", "Kick", "Bass"] {
+            p.add_channel(Channel::sampler(name, None));
+        }
+        p.mixer[2].fx.duck.source = Some(1);
+        p.remove_channel(0);
+        assert_eq!(p.mixer[2].fx.duck.source, Some(0));
+        p.clone_channel(0);
+        assert_eq!(p.mixer[2].fx.duck.source, Some(0), "the copy goes after it");
+        p.remove_channel(0);
+        p.remove_channel(0);
+        assert_eq!(p.mixer[2].fx.duck.source, None);
+    }
+
+    #[test]
+    fn a_new_project_limits_its_master_only() {
+        let p = Project::new();
+        assert!(p.mixer[0].fx.limiter.on);
+        assert!(p.mixer[1..].iter().all(|t| !t.fx.limiter.on));
+    }
+
+    #[test]
+    fn older_projects_load_with_the_new_settings_at_rest() {
+        let mut p = Project::new();
+        p.add_channel(Channel::sampler("Kick", None));
+        let mut json: serde_json::Value = serde_json::from_str(&p.to_json().unwrap()).unwrap();
+        let sampler = &mut json["channels"][0]["instrument"]["Sampler"];
+        for key in [
+            "tune", "start", "reverse", "attack", "decay", "release", "cut", "mono",
+        ] {
+            sampler.as_object_mut().unwrap().remove(key);
+        }
+        json["patterns"][0].as_object_mut().unwrap().remove("swing");
+        json["mixer"][0]["fx"]
+            .as_object_mut()
+            .unwrap()
+            .remove("limiter");
+        let loaded = Project::from_json(&json.to_string()).unwrap();
+        let Instrument::Sampler(s) = &loaded.channels[0].instrument else {
+            panic!("not a sampler");
+        };
+        assert_eq!(*s, SamplerParams::default());
+        assert_eq!(loaded.patterns[0].swing, 0.0);
+        assert!(!loaded.mixer[0].fx.limiter.on, "old songs keep their sound");
+    }
+
+    #[test]
+    fn sanitize_clamps_the_sampler_and_swing() {
+        let mut p = Project::new();
+        p.add_channel(Channel::sampler("Kick", None));
+        if let Instrument::Sampler(s) = &mut p.channels[0].instrument {
+            s.tune = 99.0;
+            s.start = 2.0;
+            s.decay = f32::NAN;
+            s.cut = 40;
+        }
+        p.patterns[0].swing = -1.0;
+        p.sanitize();
+        let Instrument::Sampler(s) = &p.channels[0].instrument else {
+            panic!("not a sampler");
+        };
+        assert_eq!(s.tune, SAMPLER_MAX_TUNE);
+        assert!(s.start < 1.0);
+        assert_eq!(s.decay, 0.0);
+        assert_eq!(s.cut, CUT_GROUPS);
+        assert_eq!(p.patterns[0].swing, 0.0);
+    }
+
+    #[test]
+    fn set_step_turns_a_step_on_or_off_whatever_it_was() {
+        let mut p = Project::new();
+        p.add_channel(Channel::sampler("Kick", None));
+        p.set_step(0, 0, 3, true);
+        p.set_step(0, 0, 3, true);
+        assert!(p.step_on(0, 0, 3), "painting over a lit step keeps it lit");
+        p.set_step(0, 0, 3, false);
+        p.set_step(0, 0, 3, false);
+        assert!(!p.step_on(0, 0, 3));
     }
 
     #[test]
