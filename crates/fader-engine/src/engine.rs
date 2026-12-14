@@ -5,7 +5,9 @@
 use crate::fx::FxState;
 use crate::sample::Sample;
 use crate::voice::{pan_gains, NoteStart, Voice};
-use fader_core::{Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR};
+use fader_core::{
+    Project, MAX_CHANNELS, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR,
+};
 
 mod deck;
 mod live;
@@ -18,7 +20,7 @@ pub use live::{LiveState, Queued};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
-use trigger::{mono_glide, start_voice, trigger, Span};
+use trigger::{play_note, trigger, Span};
 
 const MAX_VOICES: usize = 64;
 /// Frames per internal processing block.
@@ -254,6 +256,13 @@ pub struct Engine {
     /// Modulation wheel position, 0 to 1.
     modulation: f32,
     vibrato_phase: f32,
+    /// Frames into this block that each rack channel's newest note starts,
+    /// for duckers triggered by it.
+    hits: Vec<Option<u32>>,
+    /// Voices started after this age are new since the last block.
+    hit_age: u64,
+    /// Frames into this block that a beat falls, while playing.
+    beat_hit: Option<u32>,
 }
 
 impl Engine {
@@ -296,6 +305,9 @@ impl Engine {
             bend: 0.0,
             modulation: 0.0,
             vibrato_phase: 0.0,
+            hits: vec![None; MAX_CHANNELS],
+            hit_age: 0,
+            beat_hit: None,
         };
         engine.grow_fx(MIXER_TRACKS);
         (
@@ -397,8 +409,13 @@ impl Engine {
                     hold: None,
                     live: true,
                 };
-                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
-                start_voice(&mut self.voices, &mut self.age, &note, glide);
+                play_note(
+                    &self.snap.project,
+                    &mut self.voices,
+                    &mut self.age,
+                    &note,
+                    self.rate,
+                );
             }
             Command::NoteOff { pitch } => self.note_off(pitch),
             Command::Tap {
@@ -419,8 +436,13 @@ impl Engine {
                     hold,
                     live: false,
                 };
-                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
-                start_voice(&mut self.voices, &mut self.age, &note, glide);
+                play_note(
+                    &self.snap.project,
+                    &mut self.voices,
+                    &mut self.age,
+                    &note,
+                    self.rate,
+                );
             }
             Command::Preview(sample) => {
                 if let Some(old) = self.preview.replace(Preview { sample, pos: 0.0 }) {
@@ -468,8 +490,13 @@ impl Engine {
                     hold: None,
                     live: true,
                 };
-                let glide = mono_glide(self.snap.project(), note.channel, self.rate);
-                start_voice(&mut self.voices, &mut self.age, &note, glide);
+                play_note(
+                    &self.snap.project,
+                    &mut self.voices,
+                    &mut self.age,
+                    &note,
+                    self.rate,
+                );
             }
             0x80 | 0x90 => self.note_off(key),
             0xE0 => {
@@ -510,18 +537,55 @@ impl Engine {
             self.snap.restore_base();
             self.automated = automating;
         }
+        self.beat_hit = None;
         if self.playing {
             if automating {
                 self.snap.project.apply_automation(self.pos);
             }
+            self.beat_hit = self.next_beat(frames);
             self.sequence(frames);
         }
+        self.collect_hits();
         for bus in &mut self.bus {
             bus[..frames * 2].fill(0.0);
         }
         self.render_voices(frames);
         self.render_preview(frames);
         self.mix(out);
+    }
+
+    /// Frames into the coming block of `frames` frames that a beat falls, if
+    /// one does. Loops are whole bars, so wrapping always lands on a beat.
+    fn next_beat(&self, frames: usize) -> Option<u32> {
+        let ticks_per_frame = self.snap.project.bpm as f64 * PPQ as f64 / (60.0 * self.rate as f64);
+        let beat = PPQ as f64;
+        let into = self.pos % beat;
+        let to_beat = if into < 1e-6 { 0.0 } else { beat - into };
+        // Any beat inside this block's span belongs to it, even one that
+        // falls between its last frame and the next block's first. One right
+        // at the end is the next block's (it sees it as its frame 0).
+        if to_beat >= frames as f64 * ticks_per_frame - 1e-6 {
+            return None;
+        }
+        let frame = (to_beat / ticks_per_frame).round() as usize;
+        Some(frame.min(frames - 1) as u32)
+    }
+
+    /// Notes each channel started since the last block, by when in this
+    /// block they sound, for duckers that follow a channel.
+    fn collect_hits(&mut self) {
+        self.hits.fill(None);
+        for voice in self
+            .voices
+            .iter()
+            .filter(|v| v.active && v.age > self.hit_age)
+        {
+            if let Some(hit) = self.hits.get_mut(voice.channel) {
+                let at = voice.began();
+                *hit = Some(hit.map_or(at, |h| h.min(at)));
+            }
+        }
+        self.hit_age = self.age;
     }
 
     /// Starts every note whose start falls inside the next `frames` frames,
@@ -703,6 +767,12 @@ impl Engine {
             let (bus, target) = pair_mut(&mut self.bus, track, output);
             let (bus, target) = (&mut bus[..frames * 2], &mut target[..frames * 2]);
             self.fx[track].process(&settings.fx, project.bpm, self.rate, bus);
+            let hit = match settings.fx.duck.source {
+                None => self.beat_hit,
+                Some(channel) => self.hits.get(channel).copied().flatten(),
+            };
+            self.fx[track].duck(&settings.fx.duck, hit, self.rate, bus);
+            self.fx[track].limit(&settings.fx.limiter, self.rate, bus);
             let (left, right) = pan_gains(settings.pan);
             let volume = if settings.mute { 0.0 } else { settings.volume };
             let mut peak = 0.0f32;
@@ -721,10 +791,23 @@ impl Engine {
         self.fx[0].process(&settings.fx, project.bpm, self.rate, master);
         let (left, right) = pan_gains(settings.pan);
         let volume = if settings.mute { 0.0 } else { settings.volume };
+        for frame in master.chunks_exact_mut(2) {
+            frame[0] *= volume * left;
+            frame[1] *= volume * right;
+        }
+        // After the fader, so the master's ceiling holds however loud it is.
+        self.fx[0].limit(&settings.fx.limiter, self.rate, master);
+        // A limited master is already under its ceiling: clipping it softly
+        // as well would only colour it.
+        let finish = if settings.fx.limiter.on {
+            |x: f32| x.clamp(-1.0, 1.0)
+        } else {
+            soft_clip
+        };
         let mut peak = 0.0f32;
         for (dst, src) in out.chunks_exact_mut(2).zip(master.chunks_exact(2)) {
-            dst[0] = soft_clip(src[0] * volume * left);
-            dst[1] = soft_clip(src[1] * volume * right);
+            dst[0] = finish(src[0]);
+            dst[1] = finish(src[1]);
             peak = peak.max(dst[0].abs()).max(dst[1].abs());
         }
         self.shared.raise_peak(0, peak);
@@ -804,3 +887,5 @@ pub fn render_offline(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_drums;

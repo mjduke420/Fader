@@ -3,9 +3,11 @@
 //! All buffers are allocated up front so processing never allocates.
 
 mod amp;
+mod dynamics;
 
 use amp::AmpState;
-use fader_core::{CrushFx, EqBand, EqFx, EqShape, TrackFx, EQ_BANDS};
+use dynamics::{DuckState, LimiterState};
+use fader_core::{CrushFx, DuckFx, EqBand, EqFx, EqShape, LimiterFx, TrackFx, EQ_BANDS};
 use std::f32::consts::PI;
 
 const MAX_DELAY_SECONDS: usize = 2;
@@ -180,6 +182,8 @@ pub struct FxState {
     delay: Vec<f32>,
     delay_pos: usize,
     reverb: Reverb,
+    duck: DuckState,
+    limiter: LimiterState,
 }
 
 impl FxState {
@@ -195,6 +199,8 @@ impl FxState {
             delay: vec![0.0; delay_frames.max(2) * 2],
             delay_pos: 0,
             reverb: Reverb::new(rate),
+            duck: DuckState::new(),
+            limiter: LimiterState::new(rate),
         }
     }
 
@@ -227,6 +233,26 @@ impl FxState {
         if fx.reverb.on {
             self.reverb
                 .process(fx.reverb.size, fx.reverb.damp, fx.reverb.mix, buf);
+        }
+    }
+
+    /// The limiter, kept out of [`FxState::process`] so the master can run it
+    /// after its fader and nothing turns the mix up past the ceiling.
+    pub fn limit(&mut self, limiter: &LimiterFx, rate: f32, buf: &mut [f32]) {
+        if limiter.on {
+            self.limiter.process(limiter, rate, buf);
+        } else {
+            self.limiter.reset();
+        }
+    }
+
+    /// Dips the track after its trigger, `hit` frames into this block if it
+    /// sounded. Runs after the rest of the chain, so echoes dip too.
+    pub fn duck(&mut self, duck: &DuckFx, hit: Option<u32>, rate: f32, buf: &mut [f32]) {
+        if duck.on {
+            self.duck.process(duck, hit, rate, buf);
+        } else {
+            self.duck.reset();
         }
     }
 

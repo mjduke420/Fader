@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 
 mod select;
 
-pub use select::{copy, cut, delete, paste, select_all};
+pub use select::{chop, copy, cut, delete, paste, select_all};
 
 /// What a click and drag on the notes does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,8 +37,16 @@ const RESIZE_GRIP: f32 = 6.0;
 const MIN_ZOOM: f32 = 0.5;
 const MAX_ZOOM: f32 = 6.0;
 const ZOOM_STEP: f32 = 1.25;
-/// How finely notes snap: parts of a step, and the note length that makes.
-const SNAPS: [(u32, &str); 3] = [(1, "1/16"), (2, "1/32"), (4, "1/64")];
+/// How finely notes snap, in ticks, and the note length that makes. The
+/// "T" sizes are triplets: three in the time of two, for trap hat rolls.
+const SNAPS: [(u32, &str); 6] = [
+    (TICKS_PER_STEP, "1/16"),
+    (TICKS_PER_STEP / 2, "1/32"),
+    (TICKS_PER_STEP / 4, "1/64"),
+    (TICKS_PER_STEP * 4 / 3, "1/8T"),
+    (TICKS_PER_STEP * 2 / 3, "1/16T"),
+    (TICKS_PER_STEP / 3, "1/32T"),
+];
 /// Grid lines closer together than this are left out.
 const MIN_LINE_GAP: f32 = 6.0;
 const LANE_GAP: f32 = 6.0;
@@ -59,7 +67,7 @@ pub struct PianoState {
     scrolled_to_root: bool,
     /// How far the time axis is stretched; 1 is the usual size.
     zoom: f32,
-    /// How many parts of a step notes snap to.
+    /// The snap size in ticks.
     snap: u32,
     /// New notes are slide notes.
     slide: bool,
@@ -82,7 +90,7 @@ impl Default for PianoState {
             last_len: 0,
             scrolled_to_root: false,
             zoom: 1.0,
-            snap: 1,
+            snap: TICKS_PER_STEP,
             slide: false,
             lane: Lane::default(),
             scroll_x: 0.0,
@@ -93,7 +101,7 @@ impl Default for PianoState {
 impl PianoState {
     /// The snap size in ticks: the smallest move and the shortest note.
     fn unit(&self) -> u32 {
-        TICKS_PER_STEP / self.snap.clamp(1, 4)
+        self.snap.clamp(1, TICKS_PER_STEP * 4)
     }
 }
 
@@ -202,7 +210,7 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
 fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32) -> f32 {
     let (pattern, channel) = (app.view.pattern, app.view.selected);
     let step_width = STEP_WIDTH * app.piano.zoom;
-    let snap_parts = app.piano.snap;
+    let snap_unit = app.piano.unit();
     let total_ticks = bars * STEPS_PER_BAR * TICKS_PER_STEP;
     let roll = egui::ScrollArea::both()
         .id_salt("piano_notes")
@@ -233,7 +241,7 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
             }
 
             let painter = ui.painter_at(rect);
-            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_parts);
+            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit);
             let notes = app
                 .project
                 .patterns
@@ -313,6 +321,14 @@ fn tools(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
     if tool_button(ui, some, "Delete", "Delete") {
         delete(app);
+    }
+    if tool_button(
+        ui,
+        some,
+        "Chop",
+        "Cut the selected notes into repeats the snap size long: draw a long hat, pick 1/32T, chop",
+    ) {
+        chop(app);
     }
     if tool_button(ui, true, "All", "Ctrl+A") {
         select_all(app);
@@ -483,7 +499,7 @@ fn paint_grid(
     rect: Rect,
     grid: Grid,
     bars: u32,
-    snap_parts: u32,
+    snap_unit: u32,
 ) {
     for pitch in LOWEST..=HIGHEST {
         let top = grid.y(pitch);
@@ -512,21 +528,24 @@ fn paint_grid(
         }
     }
     // Draw the snap lines too, when zoomed in far enough to tell them apart.
-    let parts = snap_parts.clamp(1, 4);
-    let parts = if grid.step_width / parts as f32 >= MIN_LINE_GAP {
-        parts
-    } else {
-        1
-    };
-    for line in 0..=bars * STEPS_PER_BAR * parts {
-        let x = grid.x(line * TICKS_PER_STEP / parts);
-        if x < clip.left() || x > clip.right() {
+    let unit = snap_unit.max(1);
+    let gap = grid.step_width * unit as f32 / TICKS_PER_STEP as f32;
+    let visible = |x: f32| x >= clip.left() && x <= clip.right();
+    if unit != TICKS_PER_STEP && gap >= MIN_LINE_GAP {
+        let ticks = bars * STEPS_PER_BAR * TICKS_PER_STEP;
+        for tick in (0..=ticks).step_by(unit as usize) {
+            let x = grid.x(tick);
+            if tick % TICKS_PER_STEP != 0 && visible(x) {
+                painter.vline(x, rect.y_range(), theme::stroke(0.5, theme::GRID));
+            }
+        }
+    }
+    for step in 0..=bars * STEPS_PER_BAR {
+        let x = grid.x(step * TICKS_PER_STEP);
+        if !visible(x) {
             continue;
         }
-        let step = line / parts;
-        let stroke = if line % parts != 0 {
-            theme::stroke(0.5, theme::GRID)
-        } else if step % STEPS_PER_BAR == 0 {
+        let stroke = if step % STEPS_PER_BAR == 0 {
             theme::stroke(1.5, theme::GRID_STRONG)
         } else if step % 4 == 0 {
             theme::stroke(1.0, theme::GRID_STRONG)
@@ -591,12 +610,24 @@ mod tests {
     fn finer_snaps_allow_shorter_notes() {
         let mut state = PianoState::default();
         assert_eq!(state.unit(), TICKS_PER_STEP);
-        state.snap = 4;
+        state.snap = TICKS_PER_STEP / 4;
         assert_eq!(state.unit(), TICKS_PER_STEP / 4);
         assert_eq!(
             snap(TICKS_PER_STEP as i64 + 7, state.unit()),
             TICKS_PER_STEP + 6
         );
+    }
+
+    #[test]
+    fn triplet_snaps_fit_three_in_the_time_of_two() {
+        let ticks = |label: &str| SNAPS.iter().find(|(_, l)| *l == label).unwrap().0;
+        assert_eq!(ticks("1/16T") * 3, ticks("1/16") * 2);
+        assert_eq!(ticks("1/32T") * 3, ticks("1/32") * 2);
+        assert_eq!(ticks("1/8T") * 3, ticks("1/16") * 4);
+        // Every snap divides a bar evenly, so the grid lines land on the bar.
+        assert!(SNAPS
+            .iter()
+            .all(|(t, _)| (TICKS_PER_STEP * STEPS_PER_BAR).is_multiple_of(*t)));
     }
 
     #[test]

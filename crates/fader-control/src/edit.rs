@@ -156,6 +156,14 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
             p.patterns[*pattern].bars = *bars;
             Ok(Outcome::edited(p, json!({ "bars": bars })))
         }
+        Op::SetSwing { pattern, swing } => {
+            check_index("pattern", *pattern, p.patterns.len())?;
+            if !(0.0..=1.0).contains(swing) {
+                return Err("swing is 0 (straight) to 1 (half a step late)".into());
+            }
+            p.patterns[*pattern].swing = *swing;
+            Ok(Outcome::edited(p, json!({ "swing": swing })))
+        }
         Op::Arrange { clips } => {
             if clips.len() > MAX_CLIPS {
                 return Err(format!("a song holds at most {MAX_CLIPS} clips"));

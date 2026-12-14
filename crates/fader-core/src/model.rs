@@ -193,6 +193,48 @@ pub struct SamplerParams {
     pub root: u8,
     /// One-shots play to the end and ignore note-off (drums).
     pub one_shot: bool,
+    /// Semitones up or down, fractions for fine tuning (808s in key).
+    #[serde(default)]
+    pub tune: f32,
+    /// Where in the sample to start, 0 (the top) to 1 (the end).
+    #[serde(default)]
+    pub start: f32,
+    /// Plays the sample backwards, from its end (or from `start` counted
+    /// from the end).
+    #[serde(default)]
+    pub reverse: bool,
+    /// Seconds to fade in.
+    #[serde(default)]
+    pub attack: f32,
+    /// Seconds to fade out over once started (to shorten a long 808 or
+    /// crash); 0 lets the sample play out whole.
+    #[serde(default)]
+    pub decay: f32,
+    /// Seconds a note that is not a one-shot fades out over after its end.
+    #[serde(default = "default_sampler_release")]
+    pub release: f32,
+    /// Channels in the same cut group (1 to 8) stop each other, as an open
+    /// hat is stopped by the closed one; 0 for none.
+    #[serde(default)]
+    pub cut: u8,
+    /// One note at a time: each note stops the one before, and with glide
+    /// set, overlapping notes slide into each other (808 slides).
+    #[serde(default)]
+    pub mono: bool,
+    /// Mono only: seconds an overlapping note takes to glide to its pitch.
+    #[serde(default)]
+    pub glide: f32,
+}
+
+pub const SAMPLER_MAX_TUNE: f32 = 24.0;
+pub const SAMPLER_MAX_ATTACK: f32 = 2.0;
+pub const SAMPLER_MAX_DECAY: f32 = 10.0;
+pub const SAMPLER_MAX_RELEASE: f32 = 5.0;
+pub const SAMPLER_MAX_GLIDE: f32 = 1.0;
+pub const CUT_GROUPS: u8 = 8;
+
+fn default_sampler_release() -> f32 {
+    0.05
 }
 
 impl Default for SamplerParams {
@@ -201,6 +243,15 @@ impl Default for SamplerParams {
             path: None,
             root: ROOT_NOTE,
             one_shot: true,
+            tune: 0.0,
+            start: 0.0,
+            reverse: false,
+            attack: 0.0,
+            decay: 0.0,
+            release: default_sampler_release(),
+            cut: 0,
+            mono: false,
+            glide: 0.0,
         }
     }
 }
@@ -274,6 +325,10 @@ impl Channel {
 pub struct Pattern {
     pub name: String,
     pub bars: u32,
+    /// How far every second 16th is pushed late, 0 (straight) to 1 (half a
+    /// step, a dotted feel); about 0.67 is a triplet shuffle.
+    #[serde(default)]
+    pub swing: f32,
     /// Notes per channel, indexed like `Project::channels`.
     pub notes: Vec<Vec<Note>>,
 }
@@ -283,6 +338,7 @@ impl Pattern {
         Self {
             name: name.into(),
             bars: 1,
+            swing: 0.0,
             notes: Vec::new(),
         }
     }
@@ -534,6 +590,13 @@ pub struct TrackFx {
     pub crush: CrushFx,
     pub delay: DelayFx,
     pub reverb: ReverbFx,
+    /// Dips the track in time with the kick (or every beat): the pumping
+    /// "side chain" sound.
+    #[serde(default)]
+    pub duck: crate::dynamics::DuckFx,
+    /// Last in the chain: keeps peaks under a ceiling (on the master by default).
+    #[serde(default)]
+    pub limiter: crate::dynamics::LimiterFx,
 }
 
 impl Default for TrackFx {
@@ -559,6 +622,8 @@ impl Default for TrackFx {
                 damp: 0.5,
                 mix: 0.25,
             },
+            duck: crate::dynamics::DuckFx::default(),
+            limiter: crate::dynamics::LimiterFx::default(),
         }
     }
 }

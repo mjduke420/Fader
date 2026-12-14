@@ -23,6 +23,8 @@ pub enum Pick {
     Reverb,
     Eq,
     LowPass,
+    Duck,
+    Limiter,
 }
 
 fn entry(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
@@ -90,6 +92,16 @@ pub fn list(ui: &mut egui::Ui) -> Vec<Pick> {
                     "Low-pass filter",
                     "Cut the highs, with resonance",
                 ),
+                (
+                    Pick::Duck,
+                    "Ducker",
+                    "Dips the track each time the kick plays: the pumping side-chain sound",
+                ),
+                (
+                    Pick::Limiter,
+                    "Limiter",
+                    "Holds peaks under a ceiling; turn its gain up for loudness",
+                ),
             ] {
                 if entry(ui, label, tip) {
                     picks.push(pick);
@@ -130,6 +142,14 @@ fn kit_channel(kit_name: &str) -> Result<Channel, String> {
     Ok(crate::app::sampler_for(kit_name, &path))
 }
 
+/// The first channel named like a kick, for a new ducker to follow.
+fn kick_channel(project: &fader_core::Project) -> Option<usize> {
+    project
+        .channels
+        .iter()
+        .position(|c| c.name.to_lowercase().contains("kick"))
+}
+
 /// Carries out a click in the Plugins list.
 pub fn apply(app: &mut FaderApp, pick: Pick) {
     let added = |app: &mut FaderApp, channel: Channel| {
@@ -150,6 +170,7 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
         _ => {}
     }
     let track = app.view.mixer_selected;
+    let kick = kick_channel(&app.project);
     let Some(mix) = app.project.mixer.get_mut(track) else {
         return;
     };
@@ -183,6 +204,18 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
             fx.filter.on = true;
             "Low-pass filter".into()
         }
+        Pick::Duck => {
+            fx.duck.on = true;
+            fx.duck.source = fx.duck.source.or(kick);
+            match fx.duck.source {
+                Some(_) => "Ducker (following the kick)".into(),
+                None => "Ducker (on every beat)".into(),
+            }
+        }
+        Pick::Limiter => {
+            fx.limiter.on = true;
+            "Limiter".into()
+        }
         Pick::Synth | Pick::Bass | Pick::Kit(_) => return,
     };
     let track_name = if track == 0 {
@@ -192,4 +225,19 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
     };
     app.view.show_mixer = true;
     app.view.status = format!("{name} is on {track_name}. Its controls are in the mixer.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_ducker_follows_the_channel_named_kick() {
+        let mut project = fader_core::Project::new();
+        assert_eq!(kick_channel(&project), None);
+        for name in ["Hats", "Big Kick 2", "Kick"] {
+            project.add_channel(Channel::sampler(name, None));
+        }
+        assert_eq!(kick_channel(&project), Some(1));
+    }
 }

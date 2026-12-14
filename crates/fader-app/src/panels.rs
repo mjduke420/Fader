@@ -7,7 +7,8 @@ use eframe::egui::{self, RichText, Slider};
 use fader_core::library::AUDIO_EXTENSIONS;
 use fader_core::{
     AutoTarget, BassParams, Instrument, SamplerParams, SynthParams, Wave, BASS_MAX_DETUNE,
-    BASS_MAX_ENV_OCTAVES, BASS_MAX_GLIDE,
+    BASS_MAX_ENV_OCTAVES, BASS_MAX_GLIDE, CUT_GROUPS, SAMPLER_MAX_ATTACK, SAMPLER_MAX_DECAY,
+    SAMPLER_MAX_GLIDE, SAMPLER_MAX_RELEASE, SAMPLER_MAX_TUNE,
 };
 use fader_midi::Target;
 
@@ -64,12 +65,86 @@ fn sampler(ui: &mut egui::Ui, params: &mut SamplerParams) -> bool {
         &mut params.one_shot,
         "One-shot (play to the end, ignore note length)",
     );
+    sampler_shape(ui, params);
     ui.label(
         RichText::new("Double-click a sample in the browser to add it as a new channel.")
             .color(theme::TEXT_DIM)
             .small(),
     );
     browse
+}
+
+/// Tuning, where it starts, its envelope, cut group and mono glide.
+fn sampler_shape(ui: &mut egui::Ui, p: &mut SamplerParams) {
+    ui.separator();
+    ui.label(
+        RichText::new("PITCH & START")
+            .color(theme::TEXT_DIM)
+            .small(),
+    );
+    ui.add(
+        Slider::new(&mut p.tune, -SAMPLER_MAX_TUNE..=SAMPLER_MAX_TUNE)
+            .step_by(0.01)
+            .suffix(" st")
+            .text("Tune"),
+    )
+    .on_hover_text("Semitones up or down; double-click to type, e.g. to put an 808 in key");
+    ui.add(Slider::new(&mut p.start, 0.0..=0.99).text("Start"))
+        .on_hover_text("Skip into the sample");
+    ui.checkbox(&mut p.reverse, "Reverse");
+    ui.separator();
+    ui.label(RichText::new("ENVELOPE").color(theme::TEXT_DIM).small());
+    ui.add(
+        Slider::new(&mut p.attack, 0.0..=SAMPLER_MAX_ATTACK)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Attack"),
+    );
+    ui.add(
+        Slider::new(&mut p.decay, 0.0..=SAMPLER_MAX_DECAY)
+            .logarithmic(true)
+            .suffix(" s")
+            .text("Decay"),
+    )
+    .on_hover_text(
+        "Fades the sound out over this time; 0 plays it whole. Shortens long 808s and crashes",
+    );
+    ui.add_enabled_ui(!p.one_shot, |ui| {
+        seconds(ui, &mut p.release, SAMPLER_MAX_RELEASE, "Release");
+    });
+    ui.separator();
+    ui.label(RichText::new("CUT & GLIDE").color(theme::TEXT_DIM).small());
+    ui.horizontal(|ui| {
+        ui.label("Cut group");
+        let label = |g: u8| {
+            if g == 0 {
+                "None".to_string()
+            } else {
+                g.to_string()
+            }
+        };
+        egui::ComboBox::from_id_salt("sampler-cut")
+            .selected_text(label(p.cut))
+            .width(60.0)
+            .show_ui(ui, |ui| {
+                for group in 0..=CUT_GROUPS {
+                    ui.selectable_value(&mut p.cut, group, label(group));
+                }
+            });
+    })
+    .response
+    .on_hover_text(
+        "Channels in the same group stop each other: put the open and closed hats in one",
+    );
+    ui.checkbox(&mut p.mono, "Mono (each note stops the one before)");
+    ui.add_enabled_ui(p.mono, |ui| {
+        ui.add(
+            Slider::new(&mut p.glide, 0.0..=SAMPLER_MAX_GLIDE)
+                .suffix(" s")
+                .text("Glide"),
+        )
+        .on_hover_text("Overlap two notes to slide between them, as an 808 does");
+    });
 }
 
 fn seconds(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {

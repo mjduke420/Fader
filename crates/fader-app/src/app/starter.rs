@@ -1,6 +1,6 @@
 //! The project a new session opens with.
 
-use fader_core::{library, Channel, Clip, Note, Project, TICKS_PER_STEP};
+use fader_core::{library, Channel, Clip, Instrument, Note, Project, TICKS_PER_STEP};
 use fader_engine::kit;
 use std::path::PathBuf;
 
@@ -29,6 +29,10 @@ pub fn starter_project(library: &[PathBuf]) -> Project {
     for (name, sound, steps) in DRUMS {
         let mut channel = Channel::sampler(name, kit_sample(library, sound));
         channel.mixer_track = 1;
+        if let Instrument::Sampler(params) = &mut channel.instrument {
+            // The closed hat stops the open one, as on a real kit.
+            params.cut = u8::from(name.to_lowercase().contains("hat"));
+        }
         let index = project.add_channel(channel);
         for &step in steps {
             project.toggle_step(0, index, step);

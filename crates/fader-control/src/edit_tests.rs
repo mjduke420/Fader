@@ -187,3 +187,45 @@ fn arrange_places_patterns_on_the_playlist() {
     let bad = op(r#"{"op":"arrange","clips":[{"pattern":3,"track":0,"bar":0}]}"#);
     assert!(apply(&p, &bad, &[]).is_err());
 }
+
+#[test]
+fn set_swing_swings_a_pattern_and_refuses_too_much() {
+    let p = edit(&starter(), r#"{"op":"set_swing","pattern":0,"swing":0.66}"#);
+    assert_eq!(p.patterns[0].swing, 0.66);
+    let too_much = apply(
+        &starter(),
+        &op(r#"{"op":"set_swing","pattern":0,"swing":1.5}"#),
+        &[],
+    );
+    assert!(too_much.is_err());
+    let missing = apply(
+        &starter(),
+        &op(r#"{"op":"set_swing","pattern":4,"swing":0.5}"#),
+        &[],
+    );
+    assert!(missing.is_err());
+}
+
+#[test]
+fn the_sampler_ducker_and_limiter_settings_change_with_partial_objects() {
+    let mut start = Project::new();
+    start.add_channel(Channel::sampler("808", None));
+    let p = edit(
+        &start,
+        r#"{"op":"update_channel","channel":0,"changes":{"instrument":{"Sampler":{"tune":-3.5,"cut":2,"mono":true,"glide":0.08}}}}"#,
+    );
+    let Instrument::Sampler(s) = &p.channels[0].instrument else {
+        panic!("not a sampler");
+    };
+    assert_eq!((s.tune, s.cut, s.mono, s.glide), (-3.5, 2, true, 0.08));
+    let p = edit(
+        &p,
+        r#"{"op":"update_mixer_track","track":1,"changes":{"fx":{"duck":{"on":true,"source":0,"depth":0.7},"limiter":{"on":true,"gain_db":4}}}}"#,
+    );
+    let fx = &p.mixer[1].fx;
+    assert!(fx.duck.on && fx.limiter.on);
+    assert_eq!(
+        (fx.duck.source, fx.duck.depth, fx.limiter.gain_db),
+        (Some(0), 0.7, 4.0)
+    );
+}
