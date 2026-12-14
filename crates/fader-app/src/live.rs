@@ -22,7 +22,7 @@ const PADS_PER_ROW: usize = 4;
 const PAD_HEIGHT: f32 = 84.0;
 const PAD_GAP: f32 = 10.0;
 const PAD_ROUNDING: f32 = 12.0;
-const MIDDLE_WIDTH: f32 = 190.0;
+const MIDDLE_WIDTH: f32 = 240.0;
 /// How often a pattern waiting for the launch line flashes.
 const BLINKS_PER_SECOND: f64 = 3.0;
 /// How much of its colour an assigned pad that is not playing keeps.
@@ -31,7 +31,7 @@ const IDLE_SHADE: f32 = 0.12;
 const IDLE_TOP: f32 = 0.42;
 const KNOB_DIAMETER: f32 = 46.0;
 /// Size of each deck's volume ladder in the middle.
-const DECK_FADER: egui::Vec2 = vec2(44.0, 230.0);
+const DECK_FADER: egui::Vec2 = vec2(64.0, 230.0);
 /// Height of a row in the pattern list.
 const LIST_ROW: f32 = 36.0;
 /// Height of a deck's waveform.
@@ -159,13 +159,13 @@ fn deck_header(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut
         let name = playing
             .and_then(|p| app.project.patterns.get(p))
             .map_or("Stopped", |p| p.name.as_str());
-        ui.vertical(|ui| {
-            ui.label(RichText::new(name).size(17.0).strong());
-            if let Some(next) = queued.and_then(|p| app.project.patterns.get(p)) {
-                let text = format!("next: {}", next.name);
-                ui.label(RichText::new(text).color(theme::ACCENT).small());
-            }
-        });
+        // The cued pattern sits on the same line, so cueing one does not
+        // make the header taller and shift the deck down.
+        ui.label(RichText::new(name).size(17.0).strong());
+        if let Some(next) = queued.and_then(|p| app.project.patterns.get(p)) {
+            let text = format!("next: {}", next.name);
+            ui.label(RichText::new(text).size(13.0).color(theme::ACCENT));
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui.button("■").on_hover_text("Stop this deck").clicked() {
                 actions.push(Action::StopDeck(deck));
@@ -588,13 +588,15 @@ fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("MIXER").color(theme::TEXT_DIM).small());
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let gap = 18.0;
-                    let used = DECK_COUNT as f32 * DECK_FADER.x + gap;
-                    ui.add_space(((ui.available_width() - used) / 2.0).max(0.0));
+                // Each deck gets an equal half of the mixer, its fader centred
+                // in it, so A and B sit evenly about the middle.
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let half = ui.available_width() / DECK_COUNT as f32;
+                    let column = egui::Layout::top_down(egui::Align::Center);
                     for deck in 0..DECK_COUNT {
-                        ui.vertical_centered(|ui| {
-                            ui.set_width(DECK_FADER.x);
+                        ui.allocate_ui_with_layout(vec2(half, DECK_FADER.y), column, |ui| {
+                            ui.set_width(half);
                             let mut volume = app.project.live.decks[deck].volume;
                             let level = app.deck_peaks[deck];
                             // Grey while the deck is stopped; the colour of
@@ -622,9 +624,6 @@ fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
                                     .color(DECK_COLOURS[deck]),
                             );
                         });
-                        if deck == 0 {
-                            ui.add_space(gap);
-                        }
                     }
                 });
                 ui.add_space(16.0);
