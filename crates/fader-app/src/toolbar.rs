@@ -83,6 +83,14 @@ fn mic_button(app: &mut FaderApp, ui: &mut egui::Ui) {
     {
         app.toggle_audio_recording();
     }
+    let testing = app.mic_test.is_some();
+    if ui
+        .selectable_label(testing, "Test")
+        .on_hover_text("Test the microphone: see its level and pick which one to use")
+        .clicked()
+    {
+        app.toggle_mic_test();
+    }
     if let Some((seconds, level)) = app.recording_progress() {
         ui.label(RichText::new(format!("{seconds:.1} s")).color(theme::RECORD));
         let (rect, _) = ui.allocate_exact_size(vec2(MIC_METER_WIDTH, 8.0), egui::Sense::hover());
@@ -271,6 +279,29 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
         app.toggle_record();
     }
     mic_button(app, ui);
+    let singing = app.voice.is_some();
+    let text = RichText::new("Voice")
+        .strong()
+        .size(MODE_TEXT)
+        .color(if singing {
+            egui::Color32::BLACK
+        } else {
+            theme::TEXT
+        });
+    let button = Button::new(text)
+        .min_size(vec2(MODE_BUTTON[0], MODE_BUTTON[1]))
+        .fill(if singing {
+            theme::ACCENT
+        } else {
+            theme::ROW_LIGHT
+        });
+    if ui
+        .add(button)
+        .on_hover_text("Sing along: pitch correction, a vocoder played from the keys, and recording your voice as a new pattern. Wear headphones, or the microphone will hear the speakers.")
+        .clicked()
+    {
+        app.toggle_voice();
+    }
     ui.add(
         egui::DragValue::new(&mut app.project.bpm)
             .range(MIN_BPM..=MAX_BPM)
@@ -287,7 +318,7 @@ fn pattern_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
         .get(app.view.pattern)
         .map(|p| p.name.clone())
         .unwrap_or_default();
-    egui::ComboBox::from_id_salt("pattern_picker")
+    let picker = egui::ComboBox::from_id_salt("pattern_picker")
         .selected_text(current)
         .width(130.0)
         .show_ui(ui, |ui| {
@@ -295,6 +326,12 @@ fn pattern_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
                 ui.selectable_value(&mut app.view.pattern, index, &pattern.name);
             }
         });
+    picker.response.context_menu(|ui| {
+        let pattern = app.view.pattern;
+        if let Some(channel) = crate::app::edit_audio_menu(&app.project, ui, pattern) {
+            app.edit_pattern_audio(pattern, channel);
+        }
+    });
     if ui.button("+").on_hover_text("New pattern").clicked() {
         app.view.pattern = app.project.add_pattern();
     }

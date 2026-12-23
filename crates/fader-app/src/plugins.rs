@@ -3,6 +3,7 @@
 //! for the mixer track selected in the mixer.
 
 use crate::app::FaderApp;
+use crate::plugin_rack::PluginRack;
 use crate::theme;
 use eframe::egui::{self, RichText};
 use fader_core::{AmpFx, Channel};
@@ -25,6 +26,13 @@ pub enum Pick {
     LowPass,
     Duck,
     Limiter,
+    /// The voice strip, with this effect switched on.
+    PitchCorrector,
+    Vocoder,
+    /// An installed plugin, by its place in the list of those found.
+    Installed(usize),
+    /// Look for installed plugins again.
+    Look,
 }
 
 fn entry(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
@@ -33,8 +41,52 @@ fn entry(ui: &mut egui::Ui, label: &str, tip: &str) -> bool {
         .clicked()
 }
 
+/// The plugins installed on this computer.
+fn installed(ui: &mut egui::Ui, rack: &PluginRack, picks: &mut Vec<Pick>) {
+    ui.label(
+        RichText::new("Installed plugins · click to add")
+            .color(theme::TEXT_DIM)
+            .small(),
+    );
+    if rack.looking() {
+        ui.label("Looking for plugins…");
+        return;
+    }
+    let instruments = rack.found.iter().enumerate().filter(|(_, f)| f.instrument);
+    let mut none = true;
+    for (index, plugin) in instruments {
+        none = false;
+        let tip = format!(
+            "{} by {}, with {} ready-made sounds. Adds it to the channel rack",
+            plugin.name,
+            plugin.vendor,
+            plugin.sounds.len()
+        );
+        if entry(ui, &plugin.name, &tip) {
+            picks.push(Pick::Installed(index));
+        }
+    }
+    if none {
+        ui.label("None found. Fader plays CLAP instruments.");
+    }
+    for problem in &rack.problems {
+        ui.label(RichText::new(problem).color(theme::RECORD).small());
+    }
+    let look = ui.small_button("Look again");
+    let folders: Vec<String> = fader_plugin::scan::folders()
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect();
+    if look
+        .on_hover_text(format!("Looks in {}", folders.join(", ")))
+        .clicked()
+    {
+        picks.push(Pick::Look);
+    }
+}
+
 /// Draws the list; returns what was clicked.
-pub fn list(ui: &mut egui::Ui) -> Vec<Pick> {
+pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
     let mut picks = Vec::new();
     egui::CollapsingHeader::new(RichText::new("Plugins").color(theme::ACCENT))
         .id_salt("plugins")
@@ -61,6 +113,28 @@ pub fn list(ui: &mut egui::Ui) -> Vec<Pick> {
             for (kit_name, label, tip) in KIT_INSTRUMENTS {
                 if entry(ui, label, tip) {
                     picks.push(Pick::Kit(kit_name));
+                }
+            }
+            installed(ui, rack, &mut picks);
+            ui.label(
+                RichText::new("Voice · click to sing through")
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            for (pick, label, tip) in [
+                (
+                    Pick::PitchCorrector,
+                    "Pitch corrector",
+                    "Turns the microphone on and pulls your singing onto the note",
+                ),
+                (
+                    Pick::Vocoder,
+                    "Vocoder",
+                    "Turns the microphone on; hold keys and sing to play your voice",
+                ),
+            ] {
+                if entry(ui, label, tip) {
+                    picks.push(pick);
                 }
             }
             ui.label(
@@ -150,6 +224,13 @@ fn kick_channel(project: &fader_core::Project) -> Option<usize> {
         .position(|c| c.name.to_lowercase().contains("kick"))
 }
 
+/// Opens the voice strip, and the microphone with it, unless it is open.
+fn open_voice(app: &mut FaderApp) {
+    if app.voice.is_none() {
+        app.toggle_voice();
+    }
+}
+
 /// Carries out a click in the Plugins list.
 pub fn apply(app: &mut FaderApp, pick: Pick) {
     let added = |app: &mut FaderApp, channel: Channel| {
@@ -166,6 +247,24 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
                 Err(e) => app.view.status = e,
             }
             return;
+        }
+        Pick::Installed(index) => {
+            if let Some(plugin) = app.plugins.found.get(index) {
+                let channel = Channel::plugin(&plugin.name, &plugin.id, &plugin.name);
+                added(app, channel);
+                // Gives the plugin its number in the project.
+                app.project.sanitize();
+            }
+            return;
+        }
+        Pick::Look => return app.plugins.look(),
+        Pick::PitchCorrector => {
+            app.project.voice.tune.on = true;
+            return open_voice(app);
+        }
+        Pick::Vocoder => {
+            app.project.voice.vocoder.on = true;
+            return open_voice(app);
         }
         _ => {}
     }
@@ -216,7 +315,13 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
             fx.limiter.on = true;
             "Limiter".into()
         }
-        Pick::Synth | Pick::Bass | Pick::Kit(_) => return,
+        Pick::Synth
+        | Pick::Bass
+        | Pick::Kit(_)
+        | Pick::PitchCorrector
+        | Pick::Vocoder
+        | Pick::Installed(_)
+        | Pick::Look => return,
     };
     let track_name = if track == 0 {
         "the master".to_string()

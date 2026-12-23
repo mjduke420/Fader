@@ -9,12 +9,19 @@ use std::sync::Arc;
 /// Frames rendered per engine call inside one device callback.
 const SCRATCH_FRAMES: usize = 1024;
 const FALLBACK_RATE: u32 = 48_000;
+/// Frames of sound queued ahead, about 23 ms. Left to itself the audio
+/// library queues 100 ms, too late to sing or play along with.
+const BUFFER_FRAMES: u32 = 1024;
+/// The queue the audio library uses when it does not take a size, in seconds.
+const DEFAULT_BUFFER: f32 = 0.1;
 
 /// A running output stream. Dropping it stops audio.
 pub struct AudioOut {
     _stream: cpal::Stream,
     pub rate: u32,
     pub device: String,
+    /// Seconds of sound queued ahead of the speakers.
+    pub delay: f32,
 }
 
 /// Starts the engine on the default output device. If there is no usable
@@ -48,7 +55,12 @@ fn run(
     let name = device.name().unwrap_or_else(|_| "Audio output".to_string());
     let rate = config.sample_rate().0;
     let format = config.sample_format();
-    let stream_config: cpal::StreamConfig = config.into();
+    let mut stream_config: cpal::StreamConfig = config.into();
+    let mut delay = DEFAULT_BUFFER;
+    if takes_buffer(&device, &stream_config, format, BUFFER_FRAMES) {
+        stream_config.buffer_size = cpal::BufferSize::Fixed(BUFFER_FRAMES);
+        delay = BUFFER_FRAMES as f32 / rate as f32;
+    }
     let stream = match format {
         SampleFormat::F32 => build::<f32>(&device, &stream_config, engine),
         SampleFormat::I16 => build::<i16>(&device, &stream_config, engine),
@@ -62,7 +74,25 @@ fn run(
         _stream: stream,
         rate,
         device: name,
+        delay,
     })
+}
+
+/// Whether the device opens with a buffer of `frames`. Tried with a silent
+/// stream first, as the engine can only be handed over once.
+fn takes_buffer(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    format: SampleFormat,
+    frames: u32,
+) -> bool {
+    let config = cpal::StreamConfig {
+        buffer_size: cpal::BufferSize::Fixed(frames),
+        ..config.clone()
+    };
+    device
+        .build_output_stream_raw(&config, format, |_, _| {}, |_| {}, None)
+        .is_ok()
 }
 
 fn build<T>(

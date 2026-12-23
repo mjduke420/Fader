@@ -16,6 +16,7 @@ use fader_midi::Target;
 pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut browse = false;
     let mut automate = None;
+    let mut problem = None;
     let selected = app.view.selected;
     let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
         ui.label("No channel selected.");
@@ -30,6 +31,12 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         Instrument::Sampler(params) => browse = sampler(ui, params),
         Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
         Instrument::Bass(params) => bass(ui, params),
+        Instrument::Plugin(params) => {
+            problem = crate::plugin_panel::show(ui, params, &mut app.plugins);
+        }
+    }
+    if let Some(problem) = problem {
+        app.view.status = problem;
     }
     if let Some(target) = automate {
         app.automate(target);
@@ -274,6 +281,8 @@ fn learn_targets() -> Vec<Target> {
     let mut targets = vec![
         Target::TogglePlay,
         Target::ToggleRecord,
+        Target::RecordVoice,
+        Target::ToggleVocoder,
         Target::PrevChannel,
         Target::NextChannel,
         Target::Tempo,

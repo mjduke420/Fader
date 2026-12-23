@@ -4,7 +4,7 @@ use crate::app::{FaderApp, HeldNote, MidiEvent};
 use crate::piano_roll;
 use eframe::egui::{self, Key};
 use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
-use fader_engine::{midi_note_target, Command};
+use fader_engine::{midi_note_is_pad, midi_note_target, Command};
 use fader_midi::{controller_default, realtime, MidiMap, Realtime, Target};
 use std::sync::atomic::Ordering;
 
@@ -102,6 +102,13 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
             command_shortcut(app, key, modifiers.shift);
         } else if let Some(semitone) = typing_semitone(key) {
             let pitch = TYPING_BASE + semitone;
+            if app.vocoder_plays() {
+                app.send(Command::VocoderKey {
+                    pitch,
+                    vel: TYPING_VELOCITY,
+                });
+                continue;
+            }
             let channel = app.view.selected;
             app.send(Command::NoteOn {
                 channel,
@@ -203,6 +210,8 @@ fn midi_message(app: &mut FaderApp, daw: bool, message: [u8; 3]) {
 fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
     let [status, key, vel] = message;
     match status & 0xF0 {
+        // The engine gave this key to the vocoder.
+        0x90 if vel > 0 && !midi_note_is_pad(status) && app.vocoder_plays() => {}
         0x90 if vel > 0 => {
             let (channel, pitch) = midi_note_target(
                 status & 0x0F,
@@ -324,6 +333,8 @@ fn apply_target(app: &mut FaderApp, target: Target, value: u8) {
         Target::MixerVolume(_)
         | Target::TogglePlay
         | Target::ToggleRecord
+        | Target::RecordVoice
+        | Target::ToggleVocoder
         | Target::PrevChannel
         | Target::NextChannel => {}
     }
@@ -341,6 +352,8 @@ fn press(app: &mut FaderApp, target: Target) {
         Target::TogglePlay => app.toggle_play(),
         Target::ToggleRecord if app.view.live => crate::live_control::toggle_loading(app),
         Target::ToggleRecord => app.toggle_record(),
+        Target::RecordVoice => app.toggle_voice_take(),
+        Target::ToggleVocoder => app.project.voice.vocoder.on ^= true,
         Target::PrevChannel if browsing(app) => crate::live_control::browse(app, -1),
         Target::NextChannel if browsing(app) => crate::live_control::browse(app, 1),
         Target::PrevChannel => app.view.selected = app.view.selected.saturating_sub(1),

@@ -10,8 +10,10 @@ mod eq_editor;
 mod flkey;
 mod gauges;
 mod input;
+mod inputs;
 mod live;
 mod live_control;
+mod mic_test;
 mod mixer;
 mod mixer_fx;
 mod mixer_routes;
@@ -19,12 +21,15 @@ mod note_lane;
 mod panels;
 mod piano_roll;
 mod playlist;
+mod plugin_panel;
+mod plugin_rack;
 mod plugins;
 mod rack;
 mod recorder;
 mod sample_editor;
 mod theme;
 mod toolbar;
+mod voice;
 mod waveform;
 mod widgets;
 
@@ -36,6 +41,14 @@ fn main() -> eframe::Result {
     // `--midi-log <file.txt>` writes every MIDI message received to a file,
     // to find out what a controller's buttons send.
     let args: Vec<String> = std::env::args().collect();
+    // Fader runs itself with this to look inside a plugin file, so that one
+    // that crashes takes only that copy with it.
+    if let [_, flag, file] = args.as_slice() {
+        if flag == fader_plugin::scan::SCAN_FLAG {
+            println!("{}", fader_plugin::scan::answer(file.as_ref()));
+            std::process::exit(0);
+        }
+    }
     let path_after = |flag: &str| {
         args.iter()
             .position(|a| a == flag)
@@ -48,6 +61,10 @@ fn main() -> eframe::Result {
     let project = path_after("--open");
     // `--live` starts in live mode.
     let live = args.iter().any(|a| a == "--live");
+    // `--voice` opens the voice strip, and with it the microphone.
+    let voice = args.iter().any(|a| a == "--voice");
+    // `--mic-test` opens the microphone test.
+    let mic_test = args.iter().any(|a| a == "--mic-test");
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -67,6 +84,12 @@ fn main() -> eframe::Result {
                 app.open_path(project);
             }
             app.view.live = live;
+            if voice {
+                app.toggle_voice();
+            }
+            if mic_test {
+                app.toggle_mic_test();
+            }
             Ok(Box::new(app))
         }),
     )

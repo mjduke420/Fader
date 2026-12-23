@@ -13,6 +13,7 @@ fader-core.workspace = true
 fader-engine.workspace = true
 fader-midi.workspace = true
 fader-control.workspace = true
+fader-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rtrb.workspace = true
@@ -23,6 +24,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 trash = "5.4.0"
 egui_dock = { version = "0.14", features = ["serde"] }
 ron = "0.12.3"
+
+# Already built in as part of cpal; used directly to open a chosen input.
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = "0.9"
 
 [lints]
 workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "fader-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fader-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rtrb.workspace = true
+clack-host = "0.2.0"
+clack-extensions = { version = "0.2.0", features = [
+    "clack-host",
+    "audio-ports",
+    "note-ports",
+    "params",
+    "preset-discovery",
+    "state",
+] }
+
+[dev-dependencies]
+fader-core.workspace = true
+
+[lints]
+workspace = true

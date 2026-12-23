@@ -20,8 +20,12 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Fader Kit**: Fader's own drums and instruments, synthesised from scratch and written to `~/Fader/Library/Fader Kit` on first start: kick, boom, snare, clap, hats, ride, crash, rim, toms, cowbell, shaker, and bass pluck, sub bass, electric piano, pluck, saw lead, warm pad, organ and bell. Delete a file and it comes back; replace one and yours is kept.
 - **AI control** over MCP: an assistant can read the project, add channels, program drums and melodies, change any instrument or effect setting, arrange the song and press play, all live in the open window (see below).
 - **Browser** over your sample folders with search; click to preview, double-click to add as a channel, right-click > **Edit and chop…** to open a sample in the editor. Its **Plugins** list adds the synth or bass synth to the rack, or puts the Forge Amp (pick a preset), bitcrusher, delay, reverb, EQ or low-pass on the mixer track selected in the mixer.
-- **Recording**: **● Mic** records the default audio input (time and level show beside it). Stopping saves `Take NNN.wav` to `~/Fader/Library/Recordings` and opens it in the sample editor.
-- **Sample editor**: waveform; drag to select, play all or the selection, trim to sound; split evenly or **Auto-chop** where each word or hit starts; **Save … → rack** writes each piece (faded, optionally normalised) to `Recordings/Chops/<name>/` and adds it as a channel, ready for the step sequencer, piano roll and FLkey pads. The original take is never changed.
+- **Microphone test** (**Test**, beside **● Mic**): a large level meter that says in words whether you are too quiet, too loud or not heard at all, and a list to pick another input than the system's default. Mic and Voice both use the one picked.
+- **Recording**: **● Mic** records the chosen audio input (time and level show beside it). Stopping saves `Take NNN.wav` to `~/Fader/Library/Recordings` and opens it in the sample editor.
+- **Plugins**: plays CLAP instruments, the open plugin format, such as the free synth Surge XT. Put them in `~/.clap` and they appear under **Installed plugins** in the browser's Plugins list; click one to add it as a channel. The **Channel** panel has its ready-made sounds (search, pick a kind, or step with ◀ ▶) and all its controls. Its settings are saved in the project and covered by undo, and it plays in exports and live mode. A project only names its plugins, so one from someone else never runs anything you have not installed. Slide notes do not bend a plugin, and in live mode all of a plugin's notes go through the deck that played it last. A plugin runs inside Fader, so one that crashes takes Fader with it.
+- **Singing along** (the **Voice** button, or **Pitch corrector** and **Vocoder** in the browser's Plugins list): sing into the microphone over the pattern, song or decks and hear yourself through Fader. **Pitch** pulls your voice onto the nearest note of a key and scale, gently or hard (**Speed** at 100% is the robotic effect). **Vocoder** turns the voice into a synth chord: hold keys on the FLkey (or the computer keyboard) and sing, and the keys set the notes while your voice makes the words; the pads keep launching patterns. **Record voice** records 1, 2, 4 or 8 bars of the finished sound in time with the music (from the top of the pattern, the next bar of the song, or live mode's launch line) and makes it a new pattern: on a free pad in live mode, on the playlist at the bar you sang it in song mode. Wear headphones, or the microphone hears the speakers. If takes land early or late, move **Timing**. A recorded vocal does not stretch when the tempo changes.
+- **Sample editor**: waveform; drag to select, play all or the selection, trim to sound; split evenly or **Auto-chop** where each word or hit starts; **Save … to rack** writes each piece (faded, optionally normalised) to `Recordings/Chops/<name>/` and adds it as a channel, ready for the step sequencer, piano roll and FLkey pads. The original take is never changed.
+- **Editing a recording in its pattern**: right-click a pattern (its clip on the playlist, its pad or row in live mode, or the pattern picker) or its channel in the rack, and choose **Edit audio (trim, chop)…**. **Trim pattern to selection** keeps only the part you drag across, and **Chop pattern into slices** gives each slice a channel of its own in the pattern. Everything stays in time with the music unless **Move to the start** is ticked. Undo brings the old version back.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
 - Save / open `.fader` projects (JSON), undo / redo, export to WAV or FLAC.
 
@@ -107,7 +111,8 @@ taken from the Launchkey guides.
 without opening the window, with the same engine as **Export**. Samples are
 found the way the app finds them, under `~/Fader/Library` if their stored path
 has moved. `--defaults` prints a new project and each kind of channel as JSON,
-a starting point for tools that write `.fader` files.
+a starting point for tools that write `.fader` files. It cannot render channels
+played by plugins; export those from the app.
 
 ```bash
 cargo build --release -p fader-engine --bin fader-render
@@ -141,9 +146,9 @@ when Fader closes.
 
 ## Not built yet
 
-- Live audio monitoring, to hear a guitar through the Forge Amp while playing (record it with ● Mic, then put the take through the amp).
+- A live guitar input of its own. (The **Voice** strip does play any input live, through the Forge Amp too if you pick its mixer track; switch **Pitch** off, as it is built for one voice.)
 
-- Hosting VST3 / CLAP / LV2 plugins.
+- Plugin windows (a plugin is worked from Fader's own panel), plugin effects, and VST3 / LV2 plugins.
 - SoundFont (`.sf2`) and WavPack (`.wv`) support.
 - Audio recording, automation of effects, note velocity editing, time-stretching.
 
@@ -153,6 +158,7 @@ when Fader closes.
 | --- | --- |
 | `fader-core` | Project model, editing operations, sample library lookup |
 | `fader-engine` | Realtime engine: sequencer, sampler and synth voices, effects, mixer |
+| `fader-plugin` | Finds and runs CLAP plugins |
 | `fader-midi` | MIDI input and MIDI-learn bindings |
 | `fader-control` | Remote-control protocol, project edits, the local control port and its client |
 | `fader-mcp` | The MCP server for AI assistants |
@@ -160,8 +166,16 @@ when Fader closes.
 
 ```bash
 cargo test --workspace
+# Try the plugin host on a real plugin (Surge XT with its sounds)
+FADER_TEST_CLAP="$HOME/.clap/Surge XT.clap" cargo test -p fader-plugin -- --ignored
 # Decode every sample in a real library and render the starter beat with it:
 FADER_LIBRARY=~/Fader/Library cargo test --workspace -- --ignored
 ```
 
-`fader --screenshot out.png` saves a picture of the window and exits.
+`fader --screenshot out.png` saves a picture of the window and exits; add
+`--live` for live mode, `--voice` for the voice strip and `--mic-test` for
+the microphone test.
+
+To check that recorded vocals land on the beat, loop the output back to the
+input (a cable or a virtual device) and run
+`cargo test -p fader-app -- --ignored loopback --nocapture`.

@@ -90,7 +90,7 @@ pub fn mono_glide(project: &Project, channel: usize, rate: f32) -> Option<u32> {
     match &project.channels.get(channel)?.instrument {
         Instrument::Bass(bass) => Some((bass.glide * rate) as u32),
         Instrument::Sampler(s) if s.mono && s.glide > 0.0 => Some((s.glide * rate) as u32),
-        Instrument::Sampler(_) | Instrument::Synth(_) => None,
+        Instrument::Sampler(_) | Instrument::Synth(_) | Instrument::Plugin(_) => None,
     }
 }
 

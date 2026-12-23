@@ -15,6 +15,9 @@ pub struct Source {
 pub enum Target {
     TogglePlay,
     ToggleRecord,
+    /// Records the voice as a new pattern.
+    RecordVoice,
+    ToggleVocoder,
     PrevChannel,
     NextChannel,
     Tempo,
@@ -32,7 +35,12 @@ impl Target {
     pub fn is_button(self) -> bool {
         matches!(
             self,
-            Target::TogglePlay | Target::ToggleRecord | Target::PrevChannel | Target::NextChannel
+            Target::TogglePlay
+                | Target::ToggleRecord
+                | Target::RecordVoice
+                | Target::ToggleVocoder
+                | Target::PrevChannel
+                | Target::NextChannel
         )
     }
 
@@ -40,6 +48,8 @@ impl Target {
         match self {
             Target::TogglePlay => "Play / stop".to_string(),
             Target::ToggleRecord => "Record".to_string(),
+            Target::RecordVoice => "Record voice".to_string(),
+            Target::ToggleVocoder => "Vocoder on / off".to_string(),
             Target::PrevChannel => "Previous channel".to_string(),
             Target::NextChannel => "Next channel".to_string(),
             Target::Tempo => "Tempo".to_string(),

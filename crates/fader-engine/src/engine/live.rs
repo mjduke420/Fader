@@ -96,6 +96,7 @@ impl LiveState {
 impl Engine {
     pub(super) fn set_live(&mut self, on: bool) {
         if self.live != on {
+            self.cancel_take();
             self.live = on;
             self.pos = 0.0;
             self.rewind_live();
