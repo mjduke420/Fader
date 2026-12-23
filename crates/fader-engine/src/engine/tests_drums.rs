@@ -326,7 +326,7 @@ fn every_beat_is_found_whatever_the_tempo() {
         let blocks = 20_000;
         let found = (0..blocks)
             .filter(|_| {
-                let hit = engine.next_beat(BLOCK).is_some();
+                let hit = engine.next_multiple(PPQ, BLOCK).0.is_some();
                 engine.pos += BLOCK as f64 * ticks_per_frame;
                 hit
             })

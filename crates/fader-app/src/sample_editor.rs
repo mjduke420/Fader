@@ -1,7 +1,8 @@
 //! The sample editor: see a recording's waveform, select part of it, slice
 //! it by hand or where sounds start, and save the pieces as new samples
-//! that go straight into the channel rack. The original file is never
-//! changed.
+//! that go straight into the channel rack. Opened from a pattern, it can
+//! also trim or chop the recording where it plays. The original file is
+//! never changed.
 
 use crate::theme;
 use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText, Sense, Stroke};
@@ -16,6 +17,8 @@ const WAVE_HEIGHT: f32 = 180.0;
 const FRAMES_PER_COLUMN_LOOKED_AT: usize = 256;
 /// Level below which "Trim to sound" treats audio as silence.
 const TRIM_THRESHOLD: f32 = 0.02;
+/// A slice that never gets louder than this has nothing in it.
+const SILENCE: f32 = 0.002;
 /// Peak that saved pieces are normalised to.
 const NORMALIZE_PEAK: f32 = 0.89;
 const MAX_SLICES: usize = 64;
@@ -28,6 +31,23 @@ pub enum EditorAction {
     Saved,
     /// New files to add as channels in the rack.
     AddChannels(Vec<PathBuf>),
+    /// Make the pattern it was opened from play these parts instead.
+    Replace {
+        parts: Vec<Range<usize>>,
+        from_top: bool,
+    },
+}
+
+/// Where in the project the recording being edited plays.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub pattern: usize,
+    pub channel: usize,
+    /// The file as the project names it, to tell if it has changed since.
+    pub path: PathBuf,
+    pub pattern_name: String,
+    /// Its pieces can be put back in time: it plays once, forwards.
+    pub once: bool,
 }
 
 pub struct SampleEditor {
@@ -41,6 +61,10 @@ pub struct SampleEditor {
     normalize: bool,
     name: String,
     message: String,
+    /// The pattern it was opened from, if any.
+    pub place: Option<Place>,
+    /// Pieces put back start the pattern, rather than stay where they were.
+    from_top: bool,
     /// Waveform outline, one (min, max) per pixel column, and its width.
     peaks: Vec<(f32, f32)>,
 }
@@ -65,6 +89,8 @@ impl SampleEditor {
             normalize: true,
             name,
             message: String::new(),
+            place: None,
+            from_top: false,
             peaks: Vec::new(),
         })
     }
@@ -96,6 +122,10 @@ impl SampleEditor {
         ui.separator();
         self.slicing(ui);
         ui.separator();
+        if let Some(place) = self.place.clone() {
+            self.replacing(ui, &place, &mut actions);
+            ui.separator();
+        }
         self.saving(ui, chops_root, &mut actions);
         if !self.message.is_empty() {
             ui.label(RichText::new(&self.message).color(theme::TEXT_DIM));
@@ -266,6 +296,69 @@ impl SampleEditor {
         });
     }
 
+    /// Trims or chops the recording in the pattern it was opened from.
+    fn replacing(&mut self, ui: &mut egui::Ui, place: &Place, actions: &mut Vec<EditorAction>) {
+        ui.horizontal(|ui| {
+            ui.label("Pattern");
+            ui.label(RichText::new(&place.pattern_name).color(theme::ACCENT));
+            if place.once {
+                ui.checkbox(&mut self.from_top, "Move to the start")
+                    .on_hover_text("Off: what is left plays exactly when you sang it. On: it starts the pattern, which gets shorter to fit");
+            }
+        });
+        ui.horizontal(|ui| {
+            let trim = egui::Button::new("Trim pattern to selection");
+            let trim = ui
+                .add_enabled(self.selection.is_some(), trim)
+                .on_hover_text("The pattern plays only the selected part. Ctrl+Z undoes it")
+                .on_disabled_hover_text("Drag across the waveform to select what to keep");
+            let mut parts = None;
+            if trim.clicked() {
+                parts = self.selection.clone().map(|part| vec![part]);
+            }
+            let why = if place.once {
+                "Use Split evenly or Auto-chop first"
+            } else {
+                "This sound plays more than once in the pattern, or not at all, so its slices have no one place. Use Save slices to rack"
+            };
+            let chop = egui::Button::new("Chop pattern into slices");
+            let chop = ui
+                .add_enabled(place.once && !self.slices.is_empty(), chop)
+                .on_hover_text("Each slice gets a channel of its own in the pattern, to move, mute or delete. Ctrl+Z undoes it")
+                .on_disabled_hover_text(why);
+            if chop.clicked() {
+                parts = Some(self.slices.clone());
+            }
+            if let Some(parts) = parts {
+                let from_top = self.from_top;
+                actions.push(EditorAction::Replace { parts, from_top });
+            }
+        });
+    }
+
+    /// The recording's frames and rate.
+    pub fn length(&self) -> (usize, u32) {
+        (self.frames(), self.sample.rate)
+    }
+
+    pub fn is_silent(&self, range: &Range<usize>) -> bool {
+        chop::trimmed(&self.sample.data, range.clone(), SILENCE).is_empty()
+    }
+
+    /// Saves parts to put back into the pattern, at the level they have.
+    pub fn save_parts(
+        &self,
+        parts: &[Range<usize>],
+        chops_root: &Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let name = safe_name(&self.name);
+        self.write_pieces(parts, &chops_root.join(&name), &name, false)
+    }
+
+    pub fn say(&mut self, message: String) {
+        self.message = message;
+    }
+
     fn saving(&mut self, ui: &mut egui::Ui, chops_root: &Path, actions: &mut Vec<EditorAction>) {
         ui.horizontal(|ui| {
             ui.label("Name");
@@ -277,7 +370,7 @@ impl SampleEditor {
             if ui
                 .add_enabled(
                     selection.is_some(),
-                    egui::Button::new("Save selection → rack"),
+                    egui::Button::new("Save selection to rack"),
                 )
                 .clicked()
             {
@@ -287,7 +380,7 @@ impl SampleEditor {
             }
             let slices = self.slices.clone();
             if ui
-                .add_enabled(!slices.is_empty(), egui::Button::new("Save slices → rack"))
+                .add_enabled(!slices.is_empty(), egui::Button::new("Save slices to rack"))
                 .on_hover_text("Each slice becomes a sample and a channel, ready for the pads")
                 .clicked()
             {
@@ -304,7 +397,7 @@ impl SampleEditor {
     ) {
         let name = safe_name(&self.name);
         let folder = chops_root.join(&name);
-        match self.write_pieces(ranges, &folder, &name) {
+        match self.write_pieces(ranges, &folder, &name, self.normalize) {
             Ok(paths) => {
                 self.message = format!("Saved {} to {}.", paths.len(), folder.display());
                 actions.push(EditorAction::Saved);
@@ -319,13 +412,14 @@ impl SampleEditor {
         ranges: &[Range<usize>],
         folder: &Path,
         name: &str,
+        normalize: bool,
     ) -> Result<Vec<PathBuf>, String> {
         std::fs::create_dir_all(folder)
             .map_err(|e| format!("could not create {}: {e}", folder.display()))?;
         let mut written = Vec::with_capacity(ranges.len());
         for range in ranges {
             let piece = chop::region(&self.sample.data, range.clone());
-            let piece = if self.normalize {
+            let piece = if normalize {
                 chop::normalized(&piece, NORMALIZE_PEAK)
             } else {
                 piece
@@ -433,7 +527,7 @@ mod tests {
         let editor = SampleEditor::open(&take).expect("opens");
         let ranges = chop::equal_slices(0..48_000, 3);
         let paths = editor
-            .write_pieces(&ranges, &dir.join("Vox"), "Vox")
+            .write_pieces(&ranges, &dir.join("Vox"), "Vox", true)
             .expect("writes");
         assert_eq!(paths.len(), 3);
         assert!(paths[2].ends_with("Vox/Vox 03.wav"));

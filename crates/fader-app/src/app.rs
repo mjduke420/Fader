@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::dock::{self, Panel};
 use crate::piano_roll::PianoState;
 use crate::playlist::PlaylistState;
-use crate::{input, live, mixer, panels, theme, toolbar};
+use crate::{input, live, mixer, panels, theme, toolbar, voice};
 use eframe::egui;
 use egui_dock::DockState;
 use fader_control::server::{self as control_server, ControlServer};
@@ -17,7 +17,7 @@ use fader_core::{
     Channel, Instrument, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
 };
 use fader_engine::{
-    render_offline, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
+    render_with_plugins, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
 };
 use fader_midi::{
     layout_message, layout_report, light_message, live_pad_lights, pad_action, pad_hit, pad_lights,
@@ -205,13 +205,22 @@ pub struct FaderApp {
     recorder: Option<crate::recorder::Recorder>,
     /// The sample editor window, when open.
     editor: Option<crate::sample_editor::SampleEditor>,
+    /// The microphone being sung into, while the voice strip is open.
+    pub voice: Option<voice::Microphone>,
+    /// The microphone test window, when open.
+    pub mic_test: Option<crate::mic_test::MicTest>,
+    /// Seconds of sound queued ahead of the speakers.
+    output_delay: f32,
+    /// Installed plugins, and those playing channels.
+    pub plugins: crate::plugin_rack::PluginRack,
 }
 
 mod audio_tools;
 mod midi;
+mod singing;
 mod starter;
 
-pub use audio_tools::is_removable_recording;
+pub use audio_tools::{edit_audio_menu, is_removable_recording};
 pub use starter::starter_project;
 
 impl FaderApp {
@@ -249,6 +258,7 @@ impl FaderApp {
             }
             Err(e) => (None, format!("No audio: {e}")),
         };
+        let output_delay = audio.as_ref().map_or(0.0, |out| out.delay);
         let (midi_tx, midi_rx) = channel();
         let (midi_log, log_error) = match midi_log.map(std::fs::File::create) {
             Some(Ok(file)) => (Some(file), None),
@@ -270,6 +280,10 @@ impl FaderApp {
             control,
             recorder: None,
             editor: None,
+            voice: None,
+            mic_test: None,
+            output_delay,
+            plugins: Default::default(),
             committed: project.clone(),
             project,
             view: View {
@@ -335,6 +349,7 @@ impl FaderApp {
         };
         app.restore_layout();
         app.connect_midi();
+        app.plugins.look();
         if let Some(error) = log_error {
             app.view.status = error;
         }
@@ -373,7 +388,7 @@ impl FaderApp {
             return None;
         }
         let mut waves = std::mem::take(&mut self.waveforms);
-        let found = waves.get(self.project_generation, pattern, || self.snapshot());
+        let found = waves.get(self.project_generation, pattern, || self.picture());
         self.waveforms = waves;
         found
     }
@@ -584,6 +599,7 @@ impl FaderApp {
     }
 
     fn write_project(&mut self, path: &Path) {
+        self.plugins.settle(&mut self.project);
         let result = self.project.to_json().and_then(|json| {
             std::fs::write(path, json)
                 .map_err(|e| format!("could not save {}: {e}", path.display()))
@@ -617,14 +633,20 @@ impl FaderApp {
             self.view.status = "The song is longer than 30 minutes, too long to export".to_string();
             return;
         }
+        self.plugins.settle(&mut self.project);
+        // Copies of the plugins, so the ones being played are left alone.
+        let (offline, slots) = self.plugins.offline(&mut self.project, EXPORT_RATE);
         let snapshot = self.snapshot();
-        let audio = render_offline(
+        let (audio, slots) = render_with_plugins(
             snapshot,
             EXPORT_RATE,
             self.view.song_mode,
             self.view.pattern,
             EXPORT_TAIL_SECONDS,
+            slots,
         );
+        let missing = offline.missing.join("; ");
+        offline.stop(slots);
         let flac = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
@@ -634,7 +656,8 @@ impl FaderApp {
             write_wav(&path, &audio, EXPORT_RATE)
         };
         self.view.status = match written {
-            Ok(()) => format!("Exported {}", path.display()),
+            Ok(()) if missing.is_empty() => format!("Exported {}", path.display()),
+            Ok(()) => format!("Exported {}, but {missing}", path.display()),
             Err(e) => e,
         };
     }
@@ -646,7 +669,7 @@ impl FaderApp {
             .iter()
             .map(|c| match &c.instrument {
                 Instrument::Sampler(params) => params.path.clone(),
-                Instrument::Synth(_) | Instrument::Bass(_) => None,
+                Instrument::Synth(_) | Instrument::Bass(_) | Instrument::Plugin(_) => None,
             })
             .collect();
         let samples = paths
@@ -654,6 +677,19 @@ impl FaderApp {
             .map(|p| p.as_deref().and_then(|p| self.sample(p)))
             .collect();
         Snapshot::new(self.project.clone(), samples)
+    }
+
+    /// The project for drawing a waveform on another thread, where plugins
+    /// cannot go: Fader's own synth stands in for them.
+    fn picture(&mut self) -> Snapshot {
+        let snapshot = self.snapshot();
+        let mut project = snapshot.project().clone();
+        for channel in &mut project.channels {
+            if matches!(channel.instrument, Instrument::Plugin(_)) {
+                channel.instrument = fader_core::Channel::synth("").instrument;
+            }
+        }
+        snapshot.with_project(project)
     }
 
     pub fn undo(&mut self) {
@@ -739,12 +775,30 @@ impl FaderApp {
 
     fn poll_engine(&mut self) {
         // Dropping here frees what the audio thread handed back.
-        while self.garbage.pop().is_ok() {}
+        while let Ok(item) = self.garbage.pop() {
+            match item {
+                Garbage::Take(take) => self.finish_voice_take(&take),
+                Garbage::Plugin(slot) => self.plugins.returned(*slot, &mut self.commands),
+                _ => {}
+            }
+        }
         for (track, peak) in self.peaks.iter_mut().enumerate() {
             *peak = self.shared.take_peak(track).max(*peak * 0.88);
         }
         for (deck, peak) in self.deck_peaks.iter_mut().enumerate() {
             *peak = self.shared.take_deck_peak(deck).max(*peak * 0.88);
+        }
+    }
+
+    /// Keeps the running plugins and the project in step.
+    fn sync_plugins(&mut self, ctx: &egui::Context) {
+        let editing = ctx.input(|i| i.pointer.any_down());
+        let rate = self.fx_rate as u32;
+        let news = self
+            .plugins
+            .sync(&mut self.project, &mut self.commands, rate, editing);
+        if let Some(news) = news {
+            self.view.status = news;
         }
     }
 
@@ -818,6 +872,7 @@ impl eframe::App for FaderApp {
         input::handle_midi(self);
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
+        voice::show(self, ctx);
         if self.view.live {
             live::show(self, ctx);
         } else {
@@ -826,7 +881,9 @@ impl eframe::App for FaderApp {
         }
         panels::midi_settings(self, ctx);
         self.show_editor(ctx);
+        crate::mic_test::show(self, ctx);
         self.clamp_selection();
+        self.sync_plugins(ctx);
         self.sync_engine();
         self.update_pad_lights();
         self.track_undo(ctx);
@@ -836,6 +893,7 @@ impl eframe::App for FaderApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.plugins.close(&mut self.commands, &mut self.garbage);
         match dock::to_text(&self.dock) {
             Ok(layout) => self.config.dock = Some(layout),
             Err(e) => eprintln!("could not save the panel layout: {e}"),

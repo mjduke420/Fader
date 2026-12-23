@@ -4,19 +4,24 @@
 
 use crate::fx::FxState;
 use crate::sample::Sample;
+use crate::singing::{Line, MicFeed, Singer, TakeRecorder, VoiceState, VoiceTake};
 use crate::voice::{pan_gains, NoteStart, Voice};
 use fader_core::{
-    Project, MAX_CHANNELS, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE, TICKS_PER_BAR,
+    Instrument, Project, MAX_CHANNELS, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, ROOT_NOTE,
+    TICKS_PER_BAR,
 };
 
 mod deck;
 mod live;
+mod plugins;
+mod singing;
 mod trigger;
 
 pub use deck::DeckMix;
 use deck::{Biquad, DECKS};
 use live::Slot;
 pub use live::{LiveState, Queued};
+pub use plugins::{PluginEvent, PluginEventKind, PluginNode, PluginSlot, MAX_PLUGIN_FRAMES};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -67,6 +72,11 @@ impl Snapshot {
             order,
             base,
         }
+    }
+
+    /// The same samples with another version of the project.
+    pub fn with_project(self, project: Project) -> Self {
+        Self::new(project, self.samples)
     }
 
     /// Puts every automated control back where the user left it.
@@ -130,6 +140,26 @@ pub enum Command {
     StopPreview,
     /// Effect state for one more mixer track, built off the audio thread.
     AddFx(Box<FxState>),
+    /// Plugs in the microphone, built off the audio thread, or unplugs it.
+    SetMic(Option<Box<MicFeed>>),
+    /// Whether the voice is heard as well as recorded.
+    SetMonitor(bool),
+    /// A key for the vocoder, from the computer keyboard; MIDI keys reach
+    /// it by themselves while it is on. `NoteOff` lets go of it.
+    VocoderKey {
+        pitch: u8,
+        vel: u8,
+    },
+    /// Records the voice from the next line: the top of the pattern, a bar
+    /// of the song, or live mode's launch line. Starts the music, with a
+    /// lead-in, if it is stopped.
+    RecordVoice(Box<VoiceTake>),
+    /// Stops recording the voice; the take comes back unfinished.
+    CancelVoice,
+    /// Plugs in a plugin, started off the audio thread.
+    AddPlugin(Box<PluginSlot>),
+    /// Unplugs the plugin with this `uid`; it comes back to be shut down.
+    RemovePlugin(u64),
 }
 
 /// Things the audio thread hands back so they are freed off the audio thread.
@@ -137,6 +167,12 @@ pub enum Garbage {
     Snapshot(Box<Snapshot>),
     Sample(Arc<Sample>),
     Fx(Box<FxState>),
+    Mic(Box<MicFeed>),
+    /// A recorded vocal, finished or cancelled: not garbage, but it comes
+    /// back the same way.
+    Take(Box<VoiceTake>),
+    /// A plugin to be shut down where it was started.
+    Plugin(Box<PluginSlot>),
 }
 
 /// State shared with the UI through atomics.
@@ -148,6 +184,8 @@ pub struct Shared {
     pub selected_channel: AtomicUsize,
     /// What each deck plays in live mode.
     pub live: LiveState,
+    /// What the microphone hears and how a take is going.
+    pub voice: VoiceState,
     peaks: [AtomicU32; MAX_MIXER_TRACKS],
     deck_peaks: [AtomicU32; DECKS],
 }
@@ -159,6 +197,7 @@ impl Shared {
             tick: AtomicU32::new(0),
             selected_channel: AtomicUsize::new(0),
             live: LiveState::new(),
+            voice: VoiceState::new(),
             peaks: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_peaks: std::array::from_fn(|_| AtomicU32::new(0)),
         }
@@ -263,6 +302,18 @@ pub struct Engine {
     hit_age: u64,
     /// Frames into this block that a beat falls, while playing.
     beat_hit: Option<u32>,
+    /// The microphone's gate, pitch corrector and vocoder.
+    singer: Singer,
+    /// The finished voice of this block, one channel.
+    voice_out: [f32; BLOCK],
+    monitor: bool,
+    take: TakeRecorder,
+    /// The line inside this block that a take may start on.
+    take_line: Option<Line>,
+    /// Plugins playing channels. Allocated at full size, and boxed, so the
+    /// audio thread only moves pointers.
+    #[allow(clippy::vec_box)]
+    plugins: Vec<Box<PluginSlot>>,
 }
 
 impl Engine {
@@ -308,6 +359,12 @@ impl Engine {
             hits: vec![None; MAX_CHANNELS],
             hit_age: 0,
             beat_hit: None,
+            singer: Singer::new(rate),
+            voice_out: [0.0; BLOCK],
+            monitor: true,
+            take: TakeRecorder::new(),
+            take_line: None,
+            plugins: Self::plugin_slots(),
         };
         engine.grow_fx(MIXER_TRACKS);
         (
@@ -361,6 +418,7 @@ impl Engine {
             }
             Command::Play => self.playing = true,
             Command::Stop => {
+                self.cancel_take();
                 self.playing = false;
                 self.pos = 0.0;
                 self.rewind_live();
@@ -372,6 +430,7 @@ impl Engine {
             Command::SetSongMode(on) => {
                 if self.song_mode != on {
                     self.song_mode = on;
+                    self.cancel_take();
                     self.pos = 0.0;
                 }
             }
@@ -391,7 +450,10 @@ impl Engine {
             Command::StopClips => self.stop_clips(),
             Command::SetPattern(index) => self.pattern = index,
             // Live mode has no place to seek to: every channel keeps its own.
-            Command::Seek(tick) if !self.live => self.pos = tick as f64,
+            Command::Seek(tick) if !self.live => {
+                self.cancel_take();
+                self.pos = tick as f64;
+            }
             Command::Seek(_) => {}
             Command::NoteOn {
                 channel,
@@ -462,6 +524,21 @@ impl Engine {
                     self.discard(Garbage::Fx(fx));
                 }
             }
+            Command::SetMic(feed) => {
+                if feed.is_none() {
+                    self.cancel_take();
+                    self.singer.vocoder.release_all();
+                }
+                if let Some(old) = self.singer.plug(feed) {
+                    self.discard(Garbage::Mic(old));
+                }
+            }
+            Command::SetMonitor(on) => self.monitor = on,
+            Command::VocoderKey { pitch, vel } => self.singer.vocoder.press(pitch, vel),
+            Command::RecordVoice(take) => self.record_voice(take),
+            Command::CancelVoice => self.cancel_take(),
+            Command::AddPlugin(slot) => self.add_plugin(slot),
+            Command::RemovePlugin(uid) => self.remove_plugin(uid),
         }
     }
 
@@ -477,6 +554,10 @@ impl Engine {
     fn midi_message(&mut self, message: [u8; 3]) {
         let [status, key, vel] = message;
         match status & 0xF0 {
+            // Pads on the drum channel still play their own sounds.
+            0x90 if vel > 0 && !midi_note_is_pad(status) && self.vocoding() => {
+                self.singer.vocoder.press(key, vel);
+            }
             0x90 if vel > 0 => {
                 let (channel, pitch) = self.midi_target(status & 0x0F, key);
                 let note = NoteStart {
@@ -500,10 +581,14 @@ impl Engine {
             }
             0x80 | 0x90 => self.note_off(key),
             0xE0 => {
+                self.plugin_wheel(message);
                 let position = (u16::from(vel & 0x7F) << 7) | u16::from(key & 0x7F);
                 self.bend = (f32::from(position) - 8192.0) / 8192.0 * BEND_RANGE;
             }
-            0xB0 if key == MIDI_MOD_WHEEL => self.modulation = f32::from(vel & 0x7F) / 127.0,
+            0xB0 if key == MIDI_MOD_WHEEL => {
+                self.plugin_wheel(message);
+                self.modulation = f32::from(vel & 0x7F) / 127.0;
+            }
             _ => {}
         }
     }
@@ -520,6 +605,7 @@ impl Engine {
     }
 
     fn note_off(&mut self, key: u8) {
+        self.singer.vocoder.release(key);
         self.voices
             .iter_mut()
             .filter(|v| v.active && v.live && !v.released && v.src == key)
@@ -538,11 +624,13 @@ impl Engine {
             self.automated = automating;
         }
         self.beat_hit = None;
+        self.take_line = None;
         if self.playing {
             if automating {
                 self.snap.project.apply_automation(self.pos);
             }
-            self.beat_hit = self.next_beat(frames);
+            self.beat_hit = self.next_multiple(PPQ, frames).0;
+            self.find_take_line(frames);
             self.sequence(frames);
         }
         self.collect_hits();
@@ -550,25 +638,28 @@ impl Engine {
             bus[..frames * 2].fill(0.0);
         }
         self.render_voices(frames);
+        self.render_plugins(frames);
         self.render_preview(frames);
+        self.render_singer(frames);
         self.mix(out);
     }
 
-    /// Frames into the coming block of `frames` frames that a beat falls, if
-    /// one does. Loops are whole bars, so wrapping always lands on a beat.
-    fn next_beat(&self, frames: usize) -> Option<u32> {
+    /// Frames into the coming block of `frames` frames that the next multiple
+    /// of `every` ticks falls, if it does, and how many ticks away it is.
+    /// Loops are whole bars, so wrapping always lands on a beat.
+    fn next_multiple(&self, every: u32, frames: usize) -> (Option<u32>, f64) {
         let ticks_per_frame = self.snap.project.bpm as f64 * PPQ as f64 / (60.0 * self.rate as f64);
-        let beat = PPQ as f64;
-        let into = self.pos % beat;
-        let to_beat = if into < 1e-6 { 0.0 } else { beat - into };
+        let every = f64::from(every);
+        let into = self.pos % every;
+        let to_line = if into < 1e-6 { 0.0 } else { every - into };
         // Any beat inside this block's span belongs to it, even one that
         // falls between its last frame and the next block's first. One right
         // at the end is the next block's (it sees it as its frame 0).
-        if to_beat >= frames as f64 * ticks_per_frame - 1e-6 {
-            return None;
+        if to_line >= frames as f64 * ticks_per_frame - 1e-6 {
+            return (None, to_line);
         }
-        let frame = (to_beat / ticks_per_frame).round() as usize;
-        Some(frame.min(frames - 1) as u32)
+        let frame = (to_line / ticks_per_frame).round() as usize;
+        (Some(frame.min(frames - 1) as u32), to_line)
     }
 
     /// Notes each channel started since the last block, by when in this
@@ -671,6 +762,9 @@ impl Engine {
                 voice.active = false;
                 continue;
             };
+            if matches!(channel.instrument, Instrument::Plugin(_)) {
+                continue;
+            }
             let sample = snap.samples.get(voice.channel).and_then(|s| s.as_deref());
             // A track whose effect state has not arrived yet plays to the master.
             let track = if channel.mixer_track < tracks {
@@ -826,6 +920,11 @@ fn pair_mut<T>(items: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
     }
 }
 
+/// Whether a note message comes from a drum pad rather than a key.
+pub fn midi_note_is_pad(status: u8) -> bool {
+    status & 0x0F == DRUM_MIDI_CHANNEL
+}
+
 /// Which rack channel and pitch a MIDI key plays. Keys play the selected
 /// channel; notes on the drum channel trigger rack channels by position.
 pub fn midi_note_target(
@@ -843,7 +942,7 @@ pub fn midi_note_target(
 }
 
 /// Transparent below the knee, rounding off smoothly towards full scale above it.
-fn soft_clip(x: f32) -> f32 {
+pub(crate) fn soft_clip(x: f32) -> f32 {
     let level = x.abs();
     if level <= CLIP_KNEE {
         x
@@ -862,6 +961,20 @@ pub fn render_offline(
     pattern: usize,
     tail_seconds: f32,
 ) -> Vec<f32> {
+    render_with_plugins(snapshot, rate, song_mode, pattern, tail_seconds, Vec::new()).0
+}
+
+/// [`render_offline`] with plugins of its own to play the plugin channels,
+/// started at `rate`; gives them back to be shut down.
+#[allow(clippy::vec_box)]
+pub fn render_with_plugins(
+    snapshot: Snapshot,
+    rate: u32,
+    song_mode: bool,
+    pattern: usize,
+    tail_seconds: f32,
+    plugins: Vec<Box<PluginSlot>>,
+) -> (Vec<f32>, Vec<Box<PluginSlot>>) {
     let (mut engine, _handle) = Engine::new(rate, Arc::new(Shared::new()));
     let project = snapshot.project();
     let ticks = if song_mode {
@@ -877,15 +990,20 @@ pub fn render_offline(
     *engine.snap = snapshot;
     engine.song_mode = song_mode;
     engine.pattern = pattern;
+    engine.plugins = plugins;
     engine.playing = true;
     let mut out = vec![0.0; (body + tail) * 2];
     engine.process(&mut out[..body * 2]);
     engine.playing = false;
     engine.process(&mut out[body * 2..]);
-    out
+    (out, engine.plugins)
 }
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_drums;
+#[cfg(test)]
+mod tests_plugins;
+#[cfg(test)]
+mod tests_singing;

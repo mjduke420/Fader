@@ -58,6 +58,7 @@ impl Project {
             automation: Vec::new(),
             track_names: Vec::new(),
             live: crate::live_set::LiveSet::default(),
+            voice: crate::singing::VoiceSettings::default(),
         }
     }
 
@@ -80,7 +81,7 @@ impl Project {
     }
 
     /// Whether nothing sits on a playlist track over a run of bars.
-    fn track_free(&self, track: usize, bar: u32, bars: u32) -> bool {
+    pub(crate) fn track_free(&self, track: usize, bar: u32, bars: u32) -> bool {
         let overlaps = |start: u32, len: u32| start < bar + bars && bar < start + len;
         let patterns = self.clips.iter().any(|c| {
             c.track == track && overlaps(c.bar, self.pattern_ticks(c.pattern) / TICKS_PER_BAR)
@@ -411,6 +412,7 @@ impl Project {
         }
         self.sanitize_routing();
         self.live.sanitize(self.patterns.len());
+        self.voice.sanitize(self.mixer.len());
         self.track_names.truncate(PLAYLIST_TRACKS);
         let names = self
             .track_names
@@ -461,8 +463,17 @@ impl Project {
                 Instrument::Synth(s) => sanitize_synth(s),
                 Instrument::Bass(b) => sanitize_bass(b),
                 Instrument::Sampler(s) => sanitize_sampler(s),
+                Instrument::Plugin(_) => {}
             }
         }
+        crate::plugin::sanitize(
+            self.channels
+                .iter_mut()
+                .filter_map(|c| match &mut c.instrument {
+                    Instrument::Plugin(plugin) => Some(plugin),
+                    _ => None,
+                }),
+        );
         let pattern_count = self.patterns.len();
         self.clips
             .retain(|c| c.pattern < pattern_count && c.track < PLAYLIST_TRACKS && c.bar < 10_000);

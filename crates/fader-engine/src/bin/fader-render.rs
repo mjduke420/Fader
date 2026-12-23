@@ -74,6 +74,13 @@ fn render(input: &Path, output: &Path) -> Result<String, String> {
                 None => None,
             },
             Instrument::Synth(_) | Instrument::Bass(_) => None,
+            Instrument::Plugin(plugin) => {
+                return Err(format!(
+                    "channel {:?} is played by the plugin {:?}, which only the Fader app can \
+                     load: use File > Export there",
+                    channel.name, plugin.name
+                ))
+            }
         });
     }
     let audio = render_offline(Snapshot::new(project, samples), RATE, true, 0, TAIL_SECONDS);

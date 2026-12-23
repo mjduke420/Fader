@@ -36,11 +36,12 @@ fn starter_project_uses_and_plays_the_built_in_kit() {
                 .path
                 .as_ref()
                 .map(|p| Arc::new(Sample::load(p).expect("kit sample loads"))),
-            Instrument::Synth(_) | Instrument::Bass(_) => None,
+            Instrument::Synth(_) | Instrument::Bass(_) | Instrument::Plugin(_) => None,
         })
         .collect();
     assert_eq!(samples.iter().filter(|s| s.is_some()).count(), 4);
-    let audio = render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
+    let audio =
+        fader_engine::render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
     let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!(peak > 0.2 && peak <= 1.0, "peak was {peak}");
     let _ = std::fs::remove_dir_all(&root);
@@ -75,14 +76,15 @@ fn starter_project_renders_audibly_with_a_real_library() {
         .iter()
         .map(|c| match &c.instrument {
             Instrument::Sampler(p) => p.path.as_ref().map(|p| Arc::new(Sample::load(p).unwrap())),
-            Instrument::Synth(_) | Instrument::Bass(_) => None,
+            Instrument::Synth(_) | Instrument::Bass(_) | Instrument::Plugin(_) => None,
         })
         .collect();
     assert!(
         samples.iter().filter(|s| s.is_some()).count() >= 4,
         "drum samples were not found"
     );
-    let audio = render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
+    let audio =
+        fader_engine::render_offline(Snapshot::new(project, samples), 48_000, false, 0, 1.0);
     let peak = audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     assert!(peak > 0.2 && peak <= 1.0, "peak was {peak}");
     let out = std::env::temp_dir().join("fader-starter.wav");

@@ -1,10 +1,10 @@
 //! The playlist: patterns arranged on tracks along a bar timeline.
 //! Click to place the current pattern, drag to move a clip, right-click a
-//! clip to rename, split or delete it, right-click a track to name it, and
+//! clip to rename, edit, split or delete it, right-click a track to name it, and
 //! click the ruler to move the playhead. Clips take the colour of the rack
 //! channel they play.
 
-use crate::app::FaderApp;
+use crate::app::{edit_audio_menu, FaderApp};
 use crate::{automation_clips, gauges, theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect, RichText, Sense,
@@ -285,8 +285,8 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
     }
 }
 
-/// The right-click menu: for a clip, its pattern's name, splitting and
-/// deleting; for an empty spot, the track's name.
+/// The right-click menu: for a clip, its pattern's name, editing its
+/// recording, splitting and deleting; for an empty spot, the track's name.
 fn context_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
     match app.playlist.menu {
         Some(Menu::Clip(index)) if index < app.project.clips.len() => {
@@ -294,6 +294,10 @@ fn context_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
             if let Some(pattern) = app.project.patterns.get_mut(pattern) {
                 ui.label("Pattern name");
                 ui.text_edit_singleline(&mut pattern.name);
+            }
+            if let Some(channel) = edit_audio_menu(&app.project, ui, pattern) {
+                app.edit_pattern_audio(pattern, channel);
+                app.playlist.menu = None;
             }
             let split = ui
                 .button("Split into tracks")

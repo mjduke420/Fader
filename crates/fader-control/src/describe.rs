@@ -1,7 +1,7 @@
 //! The project as an AI assistant reads it: every setting by its real field
 //! name (so it can be changed with a merge patch), and notes in steps.
 
-use fader_core::{Project, TICKS_PER_STEP};
+use fader_core::{Channel, Project, TICKS_PER_STEP};
 use serde_json::{json, Map, Value};
 
 fn steps(ticks: u32) -> f32 {
@@ -17,12 +17,22 @@ fn with_index(index: usize, value: Value) -> Value {
     Value::Object(map)
 }
 
+/// A channel's settings, without a plugin's saved ones: they are long, and
+/// mean nothing to anyone but the plugin.
+pub fn channel(channel: &Channel) -> Value {
+    let mut value = serde_json::to_value(channel).unwrap_or(Value::Null);
+    if let Some(Value::Object(plugin)) = value.pointer_mut("/instrument/Plugin") {
+        plugin.remove("state");
+    }
+    value
+}
+
 pub fn describe(project: &Project) -> Value {
     let channels: Vec<Value> = project
         .channels
         .iter()
         .enumerate()
-        .map(|(i, c)| with_index(i, serde_json::to_value(c).unwrap_or(Value::Null)))
+        .map(|(i, c)| with_index(i, channel(c)))
         .collect();
     let mixer: Vec<Value> = project
         .mixer

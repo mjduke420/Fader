@@ -270,6 +270,54 @@ impl Voice {
             (Instrument::Bass(params), _) => {
                 self.render_bass(params, rate, pitch_ratio, gains, out)
             }
+            // Plugins sound their own notes; see `step_plugin`.
+            (Instrument::Plugin(_), _) => {}
+        }
+    }
+
+    /// How hard the note was played, 0 to 1.
+    pub fn velocity(&self) -> f32 {
+        self.gain.powf(1.0 / 1.5)
+    }
+
+    /// True once the plugin playing this note has been told of it.
+    pub fn plugin_sounding(&self) -> bool {
+        self.primed
+    }
+
+    /// Moves a plugin's note on by `frames`; returns how far into them it
+    /// starts and ends, if it does. The plugin fades it out, so the voice is
+    /// done as soon as the note ends.
+    pub fn step_plugin(&mut self, frames: u32) -> (Option<u32>, Option<u32>) {
+        let (mut on, mut from) = (None, 0);
+        if self.primed {
+            if self.released {
+                self.active = false;
+                return (None, Some(0));
+            }
+        } else {
+            if self.delay >= frames {
+                self.delay -= frames;
+                return (None, None);
+            }
+            from = std::mem::take(&mut self.delay);
+            on = Some(from);
+            self.primed = true;
+            if self.released {
+                // Let go before it began: still a short note, not silence.
+                return (on, None);
+            }
+        }
+        match self.hold {
+            Some(left) if from + left.max(1) < frames => {
+                self.active = false;
+                (on, Some(from + left.max(1)))
+            }
+            Some(left) => {
+                self.hold = Some(left.saturating_sub(frames - from));
+                (on, None)
+            }
+            None => (on, None),
         }
     }
 
@@ -388,7 +436,7 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
 }
 
 #[inline]
-fn oscillator(wave: Wave, phase: f32, inc: f32, rng: &mut u32) -> f32 {
+pub fn oscillator(wave: Wave, phase: f32, inc: f32, rng: &mut u32) -> f32 {
     match wave {
         Wave::Sine => (2.0 * PI * phase).sin(),
         Wave::Triangle => 4.0 * (phase - 0.5).abs() - 1.0,

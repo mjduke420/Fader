@@ -123,7 +123,7 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
             p.channels[*channel] = patched(&p.channels[*channel], changes)?;
             // Report what was kept after out-of-range values were clamped.
             p.sanitize();
-            let after = serde_json::to_value(&p.channels[*channel]).map_err(|e| e.to_string())?;
+            let after = crate::describe::channel(&p.channels[*channel]);
             Ok(Outcome::edited(p, after))
         }
         Op::UpdateMixerTrack { track, changes } => {

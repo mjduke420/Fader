@@ -187,6 +187,13 @@ fn row(
             app.view.show_piano = true;
             ui.close_menu();
         }
+        let sampler = app.project.channels.get(index);
+        if sampler.is_some_and(|c| fader_core::audio_edit::audio_path(c).is_some())
+            && ui.button("Edit audio (trim, chop)…").clicked()
+        {
+            app.edit_pattern_audio(app.view.pattern, index);
+            ui.close_menu();
+        }
         if ui.button("Channel settings").clicked() {
             app.view.show_channel = true;
             ui.close_menu();

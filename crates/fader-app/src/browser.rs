@@ -53,7 +53,7 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
                 .id_salt("browser")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    plugin_actions = crate::plugins::list(ui);
+                    plugin_actions = crate::plugins::list(ui, &app.plugins);
                     if app.config.library_dirs.is_empty() {
                         ui.label("No sample folders yet.");
                         ui.label("Use File > Add sample folder.");

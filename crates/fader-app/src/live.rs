@@ -5,7 +5,7 @@
 //! 4 and 5 to 8 are each deck's filter, delay, reverb and volume, and the
 //! modulation strip is the crossfader.
 
-use crate::app::FaderApp;
+use crate::app::{edit_audio_menu, FaderApp};
 use crate::live_control::{self, deck_knob, deck_state, pattern_place, set_deck_knob, DeckKnob};
 use crate::{gauges, theme, widgets};
 use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
@@ -48,6 +48,11 @@ enum Action {
         pattern: Option<usize>,
     },
     Edit(usize),
+    /// Trim or chop the recording a channel plays in a pattern.
+    EditAudio {
+        pattern: usize,
+        channel: usize,
+    },
     ToggleOnce {
         deck: usize,
         pad: usize,
@@ -101,6 +106,7 @@ fn apply(app: &mut FaderApp, action: Action) {
             app.view.live = false;
             app.view.show_piano = true;
         }
+        Action::EditAudio { pattern, channel } => app.edit_pattern_audio(pattern, channel),
         Action::ToggleOnce { deck, pad } => live_control::toggle_one_shot(app, deck, pad),
         Action::StopDeck(deck) => live_control::stop_deck(app, deck),
         Action::StopAll => app.send(Command::StopClips),
@@ -394,6 +400,9 @@ fn pad_menu(
             actions.push(Action::ToggleOnce { deck, pad });
             ui.close_menu();
         }
+        if let Some(channel) = edit_audio_menu(&app.project, ui, pattern) {
+            actions.push(Action::EditAudio { pattern, channel });
+        }
         if ui.button("Edit in piano roll").clicked() {
             actions.push(Action::Edit(pattern));
             ui.close_menu();
@@ -490,9 +499,15 @@ fn pattern_list(app: &mut FaderApp, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for pattern in 0..count {
-                if pattern_row(app, ui, pattern).clicked() {
+                let row = pattern_row(app, ui, pattern);
+                if row.clicked() {
                     app.view.live_browse = pattern;
                 }
+                row.context_menu(|ui| {
+                    if let Some(channel) = edit_audio_menu(&app.project, ui, pattern) {
+                        app.edit_pattern_audio(pattern, channel);
+                    }
+                });
             }
         });
 }

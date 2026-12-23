@@ -14,6 +14,17 @@ pub struct Config {
     /// Ask an FLkey to report its Shift, pad and transport buttons.
     #[serde(default = "enabled")]
     pub flkey_daw_mode: bool,
+    /// Whether the singer hears their own voice from Fader.
+    #[serde(default = "enabled")]
+    pub voice_monitor: bool,
+    /// Milliseconds a recorded vocal is moved earlier (or, below zero,
+    /// later) on top of the delay Fader works out for itself.
+    #[serde(default)]
+    pub voice_timing: f32,
+    /// The audio input to record and sing through; the system's default if
+    /// none is picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<crate::inputs::InputChoice>,
     /// Where the main window's panels are docked, written as RON (which,
     /// unlike JSON, keeps the NaN sizes egui_dock uses for unset areas). An
     /// unreadable layout falls back to the default.
@@ -43,6 +54,9 @@ impl Default for Config {
             library_dirs: Vec::new(),
             midi_map: MidiMap::default(),
             flkey_daw_mode: true,
+            voice_monitor: true,
+            voice_timing: 0.0,
+            input: None,
             dock: None,
         }
     }
@@ -121,6 +135,7 @@ mod tests {
         let config: Config = serde_json::from_str(text).expect("config still reads");
         assert_eq!(config.library_dirs, vec![PathBuf::from("/samples")]);
         assert!(!config.flkey_daw_mode);
+        assert!(config.voice_monitor, "older settings hear themselves");
         assert_eq!(config.dock, None);
     }
 

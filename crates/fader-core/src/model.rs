@@ -261,6 +261,7 @@ pub enum Instrument {
     Sampler(SamplerParams),
     Synth(SynthParams),
     Bass(BassParams),
+    Plugin(crate::plugin::PluginParams),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -305,6 +306,18 @@ impl Channel {
             mute: false,
             mixer_track: 0,
             colour: None,
+        }
+    }
+
+    /// A channel played by the plugin with this id.
+    pub fn plugin(name: impl Into<String>, id: &str, plugin: &str) -> Self {
+        Self {
+            instrument: Instrument::Plugin(crate::plugin::PluginParams {
+                id: id.into(),
+                name: plugin.into(),
+                ..Default::default()
+            }),
+            ..Self::synth(name)
         }
     }
 
@@ -670,4 +683,7 @@ pub struct Project {
     /// Live mode's two decks: their inserts, pads and crossfader.
     #[serde(default)]
     pub live: crate::live_set::LiveSet,
+    /// The microphone's pitch corrector, vocoder and routing.
+    #[serde(default)]
+    pub voice: crate::singing::VoiceSettings,
 }
