@@ -4,9 +4,9 @@ A pattern-based digital audio workstation, written in
 Rust for Ubuntu (it also builds and runs on Windows). It works with a Novation
 FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 
-![The main window: browser, channel rack, piano roll, playlist, FLkey and channel panels docked together, with the mixer across the bottom](docs/screenshots/main-window.png)
+![The main window playing a song: browser, playlist, channel rack, piano roll, FLkey and channel panels docked together, with the mixer across the bottom](docs/screenshots/main-window.png)
 
-![Live mode: two decks of pattern pads with filter, delay, reverb and volume knobs, and a crossfader between them](docs/screenshots/live-decks.png)
+![Live mode: a pattern playing on each of two decks, with the next one waiting on deck A, a crossfader between them and every pattern's waveform listed below](docs/screenshots/live-decks.png)
 
 ## What it does
 
@@ -28,6 +28,23 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Editing a recording in its pattern**: right-click a pattern (its clip on the playlist, its pad or row in live mode, or the pattern picker) or its channel in the rack, and choose **Edit audio (trim, chop)…**. **Trim pattern to selection** keeps only the part you drag across, and **Chop pattern into slices** gives each slice a channel of its own in the pattern. Everything stays in time with the music unless **Move to the start** is ticked. Undo brings the old version back.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
 - Save / open `.fader` projects (JSON), undo / redo, export to WAV or FLAC.
+
+## A closer look
+
+Singing along in live mode, with the pitch corrector and vocoder on and a
+four-bar take being recorded into a new pattern:
+
+![The voice strip under the live decks: microphone level and note, pitch corrector, vocoder, gate and volume, and the record button part way through a take](docs/screenshots/voice.png)
+
+Surge XT playing a channel, with its sounds searched for "warm" and its
+controls beside them:
+
+![The Channel panel showing the Surge XT plugin: a searchable list of its sounds with one picked, and sliders for its controls](docs/screenshots/plugins.png)
+
+Chopping a recorded vocal where it sits in the song, after **Auto-chop** has
+found the words:
+
+![The sample editor over the playlist, with a vocal's waveform cut into slices at the start of each word](docs/screenshots/edit-recording.png)
 
 ## Keys
 
