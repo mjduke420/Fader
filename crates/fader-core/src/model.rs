@@ -313,6 +313,9 @@ pub struct Channel {
     /// Without one the channel takes a colour from its position in the rack.
     #[serde(default)]
     pub colour: Option<usize>,
+    /// Plays held notes one after another.
+    #[serde(default)]
+    pub arp: crate::arp::Arp,
 }
 
 impl Channel {
@@ -328,6 +331,7 @@ impl Channel {
             mute: false,
             mixer_track: 0,
             colour: None,
+            arp: crate::arp::Arp::default(),
         }
     }
 
@@ -340,6 +344,7 @@ impl Channel {
             mute: false,
             mixer_track: 0,
             colour: None,
+            arp: crate::arp::Arp::default(),
         }
     }
 
@@ -364,6 +369,7 @@ impl Channel {
             mute: false,
             mixer_track: 0,
             colour: None,
+            arp: crate::arp::Arp::default(),
         }
     }
 }
@@ -716,6 +722,9 @@ pub struct Project {
     pub bpm: f32,
     pub channels: Vec<Channel>,
     pub patterns: Vec<Pattern>,
+    /// The key it is written in, for the piano roll.
+    #[serde(default)]
+    pub key: crate::harmony::SongKey,
     pub clips: Vec<Clip>,
     /// Recordings placed straight on the playlist.
     #[serde(default)]

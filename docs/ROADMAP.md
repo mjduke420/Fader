@@ -23,12 +23,12 @@ What Fader is getting next, in order. Tick a line when it ships.
 - [x] OTT (three-band upward and downward compression)
 - [x] A saturator
 
-**Phase 4, writing**
-- [ ] Scale lock in the piano roll
-- [ ] A chord tool
-- [ ] An arpeggiator
-- [ ] Risers and other build-up sounds
-- [ ] Genre templates and kits
+**Phase 4, writing** (done)
+- [x] Scale lock in the piano roll
+- [x] A chord tool
+- [x] An arpeggiator
+- [x] Risers and other build-up sounds
+- [x] Genre templates and kits
 
 ## Plugins and instruments
 

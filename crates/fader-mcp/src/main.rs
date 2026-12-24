@@ -140,12 +140,13 @@ mod tests {
     fn every_listed_tool_names_a_real_op() {
         let reply = handle(&request("tools/list", json!({})), &no_app).expect("a reply");
         let tools = reply["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         // Each tool with its required fields filled in must parse as an Op.
         let sample_args = json!({
             "bpm": 120, "name": "x", "instrument": {"kind": "bass"}, "channel": 0,
             "pattern": 0, "steps": [0], "notes": [], "changes": {}, "track": 0,
             "bars": 1, "clips": [], "swing": 0.5,
+            "root": 9, "scale": "Minor",
         });
         for tool in tools {
             let name = tool["name"].as_str().expect("name");

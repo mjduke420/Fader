@@ -73,6 +73,11 @@ pub enum Op {
         pattern: usize,
         swing: f32,
     },
+    /// The key the song is written in; it does not move notes.
+    SetKey {
+        root: u8,
+        scale: fader_core::singing::Scale,
+    },
     Arrange {
         clips: Vec<Clip>,
     },

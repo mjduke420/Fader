@@ -79,6 +79,7 @@ pub fn describe(project: &Project) -> Value {
         "channels": channels,
         "patterns": patterns,
         "mixer": mixer,
+        "key": project.key,
         "clips": project.clips,
         "audio_clips": project.audio,
         "guide": "Steps are sixteenth notes from 0; a bar has 16. Pitch is a MIDI note \

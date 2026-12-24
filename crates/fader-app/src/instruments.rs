@@ -4,14 +4,15 @@
 use crate::widgets::{automate_menu, automated, slider};
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, DragValue, RichText, Slider};
+use fader_core::arp::{ARP_MAX_OCTAVES, ARP_MIN_GATE, ARP_RATES};
 use fader_core::audio_clip::FOLLOW_BPM_RANGE;
 use fader_core::presets::{bass_presets, synth_presets};
 use fader_core::{
-    AutoTarget, BassParam, BassParams, FilterKind, Lfo, LfoShape, LfoTarget, Mods, SamplerParam,
-    SamplerParams, SynthParam, SynthParams, Unison, Wave, BASS_MAX_DETUNE, BASS_MAX_ENV_OCTAVES,
-    BASS_MAX_GLIDE, CUT_GROUPS, LFO_DIVISIONS, LFO_MAX_HZ, LFO_MIN_HZ, MAX_UNISON, PITCH_ENV_MAX,
-    PITCH_ENV_MAX_TIME, PITCH_ENV_MIN_TIME, SAMPLER_MAX_ATTACK, SAMPLER_MAX_DECAY,
-    SAMPLER_MAX_GLIDE, SAMPLER_MAX_RELEASE, SAMPLER_MAX_TUNE, UNISON_MAX_DETUNE,
+    Arp, ArpMode, AutoTarget, BassParam, BassParams, FilterKind, Lfo, LfoShape, LfoTarget, Mods,
+    SamplerParam, SamplerParams, SynthParam, SynthParams, Unison, Wave, BASS_MAX_DETUNE,
+    BASS_MAX_ENV_OCTAVES, BASS_MAX_GLIDE, CUT_GROUPS, LFO_DIVISIONS, LFO_MAX_HZ, LFO_MIN_HZ,
+    MAX_UNISON, PITCH_ENV_MAX, PITCH_ENV_MAX_TIME, PITCH_ENV_MIN_TIME, SAMPLER_MAX_ATTACK,
+    SAMPLER_MAX_DECAY, SAMPLER_MAX_GLIDE, SAMPLER_MAX_RELEASE, SAMPLER_MAX_TUNE, UNISON_MAX_DETUNE,
 };
 
 /// What a click in the panel asks for.
@@ -37,6 +38,32 @@ fn choice<T: Copy + PartialEq>(
                 ui.selectable_value(value, option, label(option));
             }
         });
+}
+
+/// The arpeggiator, which any instrument can have.
+pub fn arp(ui: &mut egui::Ui, arp: &mut Arp) {
+    ui.checkbox(&mut arp.on, "Arpeggiator").on_hover_text(
+        "Plays the notes of a chord one after another, in patterns and from the keys. \
+         The chords stay as written in the piano roll",
+    );
+    if !arp.on {
+        return;
+    }
+    ui.horizontal(|ui| {
+        choice(ui, "arp_mode", &mut arp.mode, &ArpMode::ALL, ArpMode::label);
+        let speed = ARP_RATES.iter().find(|(ticks, _)| *ticks == arp.rate);
+        egui::ComboBox::from_id_salt("arp_rate")
+            .selected_text(speed.map_or("1/16", |(_, label)| label))
+            .width(60.0)
+            .show_ui(ui, |ui| {
+                for (ticks, label) in ARP_RATES {
+                    ui.selectable_value(&mut arp.rate, ticks, label);
+                }
+            });
+    });
+    ui.add(Slider::new(&mut arp.octaves, 1..=ARP_MAX_OCTAVES).text("Octaves"));
+    ui.add(slider(ui, &mut arp.gate, ARP_MIN_GATE..=1.0).text("Gate"))
+        .on_hover_text("How much of its time each note sounds: low is choppy, 1 runs together");
 }
 
 fn seconds<'a>(ui: &egui::Ui, value: &'a mut f32, max: f32, label: &str) -> Slider<'a> {

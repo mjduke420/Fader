@@ -22,6 +22,7 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.label("Name");
         ui.text_edit_singleline(&mut channel.name);
     });
+    instruments::arp(ui, &mut channel.arp);
     ui.separator();
     match &mut channel.instrument {
         Instrument::Sampler(params) => {

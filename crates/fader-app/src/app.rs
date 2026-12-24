@@ -226,9 +226,11 @@ mod audio_tools;
 mod midi;
 mod singing;
 mod starter;
+mod templates;
 
 pub use audio_tools::{edit_audio_menu, is_removable_recording};
 pub use starter::starter_project;
+pub use templates::{Template, TEMPLATES};
 
 impl FaderApp {
     pub fn new(
@@ -497,6 +499,13 @@ impl FaderApp {
         let placed = self
             .project
             .add_audio_clip(&name, path.to_path_buf(), seconds, track, start);
+        // Fader's own risers fill whole bars at any tempo.
+        if let (Some(index), Some(made_at)) = (placed, fader_engine::kit::effect_bpm(path)) {
+            let bpm = self.project.bpm;
+            let clip = &mut self.project.audio[index];
+            clip.follow_bpm = made_at;
+            clip.trim_end(u32::MAX, bpm, seconds);
+        }
         self.view.show_playlist = true;
         self.view.status = match placed {
             Some(_) => format!(
@@ -613,6 +622,29 @@ impl FaderApp {
         let project = starter_project(&self.config.library_dirs);
         self.replace_project(project, None);
         self.view.status = "New project.".to_string();
+    }
+
+    /// A new song in a genre, ready to play from the playlist.
+    pub fn new_from_template(&mut self, template: &Template) {
+        let project = template.project(&self.config.library_dirs);
+        self.replace_project(project, None);
+        self.view.song_mode = true;
+        self.view.live = false;
+        self.view.show_playlist = true;
+        self.view.status = format!("New {} song. Press Play to hear it.", template.name);
+    }
+
+    /// Adds a genre's drums to the channel rack.
+    pub fn add_drum_kit(&mut self, template: &Template) {
+        let first = self.project.channels.len();
+        let added = template.add_kit(&mut self.project, &self.config.library_dirs);
+        self.view.status = if added {
+            self.view.selected = first;
+            self.view.show_rack = true;
+            format!("Added the {} drums to the channel rack.", template.name)
+        } else {
+            "The channel rack has no room for a drum kit.".to_string()
+        };
     }
 
     fn replace_project(&mut self, project: Project, path: Option<PathBuf>) {

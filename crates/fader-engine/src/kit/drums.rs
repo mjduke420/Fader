@@ -172,3 +172,48 @@ pub fn shaker() -> Vec<f32> {
         filter.process(noise.next(), 5_000.0, 0.7).high * amp
     })
 }
+
+/// A short, hard kick with a click, for house and drum and bass.
+pub fn punch_kick() -> Vec<f32> {
+    let mut osc = Phase::default();
+    let mut noise = Noise::new(101);
+    render(0.32, |t| {
+        let freq = 52.0 + 260.0 * decay(t, 0.016) + 40.0 * decay(t, 0.08);
+        let body = osc.sine(freq) * decay(t, 0.14);
+        let click = noise.next() * decay(t, 0.0015) * 0.5;
+        ((body + click) * 2.4).tanh()
+    })
+}
+
+/// A bright, ringing snare like one from a sampled break.
+pub fn break_snare() -> Vec<f32> {
+    let (mut low, mut high) = (Phase::default(), Phase::default());
+    let mut noise = Noise::new(103);
+    let (mut body, mut air) = (Svf::default(), Svf::default());
+    render(0.3, |t| {
+        let bend = 1.0 + 0.5 * decay(t, 0.012);
+        let tone =
+            low.sine(215.0 * bend) * decay(t, 0.06) + high.sine(430.0) * decay(t, 0.03) * 0.4;
+        let raw = noise.next();
+        let rattle = body.process(raw, 2_600.0, 0.8).band * decay(t, 0.05)
+            + air.process(raw, 5_000.0, 0.7).high * decay(t, 0.09) * 0.7;
+        ((tone + rattle) * 1.7).tanh()
+    })
+}
+
+/// A dry, snappy snare with a clap on top, for trap.
+pub fn trap_snare() -> Vec<f32> {
+    let mut tone = Phase::default();
+    let mut noise = Noise::new(107);
+    let mut filter = Svf::default();
+    render(0.28, |t| {
+        let burst = if t < 0.012 {
+            0.6
+        } else {
+            decay(t - 0.012, 0.055)
+        };
+        let snap = filter.process(noise.next(), 2_200.0, 0.9).high * burst;
+        let body = tone.sine(240.0 + 160.0 * decay(t, 0.01)) * decay(t, 0.035);
+        ((snap + body * 0.7) * 1.4).tanh()
+    })
+}

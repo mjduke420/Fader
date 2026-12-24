@@ -46,6 +46,7 @@ impl Project {
             patterns: vec![Pattern::new("Pattern 1")],
             clips: Vec::new(),
             audio: Vec::new(),
+            key: crate::harmony::SongKey::default(),
             mixer: (0..MIXER_TRACKS)
                 .map(|i| {
                     let mut track = MixTrack::new(mix_track_name(i));
@@ -472,6 +473,7 @@ impl Project {
             channel.volume = finite_or(channel.volume, 0.8).clamp(0.0, 1.25);
             channel.pan = finite_or(channel.pan, 0.0).clamp(-1.0, 1.0);
             channel.mixer_track = channel.mixer_track.min(self.mixer.len() - 1);
+            channel.arp.sanitize();
             match &mut channel.instrument {
                 Instrument::Synth(s) => sanitize_synth(s),
                 Instrument::Bass(b) => sanitize_bass(b),
@@ -490,6 +492,7 @@ impl Project {
         let pattern_count = self.patterns.len();
         self.clips
             .retain(|c| c.pattern < pattern_count && c.track < PLAYLIST_TRACKS && c.bar < 10_000);
+        self.key.sanitize();
         self.sanitize_audio();
         self.sanitize_automation();
     }

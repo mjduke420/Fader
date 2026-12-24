@@ -11,6 +11,7 @@ use fader_core::{
     TICKS_PER_BAR,
 };
 
+mod arp;
 mod clips;
 mod deck;
 mod live;
@@ -54,6 +55,9 @@ pub struct Snapshot {
     audio: Vec<Option<Arc<Sample>>>,
     /// How much faster each channel's sample is read to stay in time.
     pace: Vec<f32>,
+    /// Each channel's arpeggiator, if it is on. The project's own are off,
+    /// as its patterns are already spread out.
+    arps: Vec<Option<fader_core::Arp>>,
     /// Inserts in mixing order: each before the track it plays into.
     order: Vec<usize>,
     /// Where every automated control sits when no curve is moving it.
@@ -65,6 +69,7 @@ impl Snapshot {
     pub fn new(mut project: Project, mut samples: Vec<Option<Arc<Sample>>>) -> Self {
         project.sanitize();
         samples.resize(project.channels.len(), None);
+        let arps = spread_arps(&mut project);
         let pace = project
             .channels
             .iter()
@@ -82,6 +87,7 @@ impl Snapshot {
             samples,
             audio: Vec::new(),
             pace,
+            arps,
             order,
             base,
         }
@@ -97,7 +103,13 @@ impl Snapshot {
 
     /// The same samples with another version of the project.
     pub fn with_project(self, project: Project) -> Self {
-        Self::new(project, self.samples).with_audio(self.audio)
+        // This one's patterns may have been spread out already.
+        let arps = self.arps;
+        let mut made = Self::new(project, self.samples).with_audio(self.audio);
+        for (new, old) in made.arps.iter_mut().zip(arps) {
+            *new = new.or(old);
+        }
+        made
     }
 
     /// Puts every automated control back where the user left it.
@@ -111,6 +123,27 @@ impl Snapshot {
     pub fn project(&self) -> &Project {
         &self.project
     }
+}
+
+/// Turns the notes of every channel with its arpeggiator on into the run it
+/// plays, and switches it off so that only happens once.
+fn spread_arps(project: &mut Project) -> Vec<Option<fader_core::Arp>> {
+    let mut arps = Vec::with_capacity(project.channels.len());
+    for (index, channel) in project.channels.iter_mut().enumerate() {
+        let on = std::mem::take(&mut channel.arp.on);
+        let arp = channel.arp;
+        arps.push(on.then_some(arp));
+        if !on {
+            continue;
+        }
+        for pattern in &mut project.patterns {
+            if !pattern.notes(index).is_empty() {
+                let run = arp.spread(pattern.notes(index), pattern.ticks());
+                *pattern.notes_mut(index) = run;
+            }
+        }
+    }
+    arps
 }
 
 /// How much faster than its own speed a channel's sample must be read to
@@ -347,6 +380,8 @@ pub struct Engine {
     take_line: Option<Line>,
     /// The song tick the recordings on the playlist carry on from.
     clips_next: Option<f64>,
+    /// Keys held for the arpeggiator.
+    held: arp::HeldKeys,
     /// Plugins playing channels. Allocated at full size, and boxed, so the
     /// audio thread only moves pointers.
     #[allow(clippy::vec_box)]
@@ -402,6 +437,7 @@ impl Engine {
             take: TakeRecorder::new(),
             take_line: None,
             clips_next: None,
+            held: arp::HeldKeys::default(),
             plugins: Self::plugin_slots(),
         };
         engine.grow_fx(MIXER_TRACKS);
@@ -497,26 +533,7 @@ impl Engine {
                 channel,
                 pitch,
                 vel,
-            } => {
-                let note = NoteStart {
-                    deck: None,
-                    channel,
-                    pitch,
-                    src: pitch,
-                    vel,
-                    pan: 0.0,
-                    delay: 0,
-                    hold: None,
-                    live: true,
-                };
-                play_note(
-                    &self.snap.project,
-                    &mut self.voices,
-                    &mut self.age,
-                    &note,
-                    self.rate,
-                );
-            }
+            } => self.key_down(channel, pitch, pitch, vel),
             Command::NoteOff { pitch } => self.note_off(pitch),
             Command::Tap {
                 channel,
@@ -598,24 +615,7 @@ impl Engine {
             }
             0x90 if vel > 0 => {
                 let (channel, pitch) = self.midi_target(status & 0x0F, key);
-                let note = NoteStart {
-                    deck: None,
-                    channel,
-                    pitch,
-                    src: key,
-                    vel,
-                    pan: 0.0,
-                    delay: 0,
-                    hold: None,
-                    live: true,
-                };
-                play_note(
-                    &self.snap.project,
-                    &mut self.voices,
-                    &mut self.age,
-                    &note,
-                    self.rate,
-                );
+                self.key_down(channel, pitch, key, vel);
             }
             0x80 | 0x90 => self.note_off(key),
             0xE0 => {
@@ -644,6 +644,7 @@ impl Engine {
 
     fn note_off(&mut self, key: u8) {
         self.singer.vocoder.release(key);
+        self.held.release(key);
         self.voices
             .iter_mut()
             .filter(|v| v.active && v.live && !v.released && v.src == key)
@@ -664,6 +665,8 @@ impl Engine {
         self.beat_hit = None;
         self.take_line = None;
         let song_at = automating.then_some(self.pos);
+        // Before the song moves on, to land on the same beats as its notes.
+        self.run_arp(frames);
         if self.playing {
             if automating {
                 self.snap.project.apply_automation(self.pos);
@@ -1050,6 +1053,8 @@ pub fn render_with_plugins(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_arp;
 #[cfg(test)]
 mod tests_audio;
 #[cfg(test)]

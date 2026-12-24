@@ -2,7 +2,8 @@
 //! Click to add a note, drag to move it, drag its right edge to make it
 //! longer or shorter, right-click to delete, Shift-click to make it a slide
 //! note. The bar along the top zooms, sets how finely notes snap, and picks
-//! what the lane underneath edits (each note's volume or pan).
+//! what the lane underneath edits (each note's volume or pan). The row under
+//! it sets the song's key, which new notes keep to, and paints whole chords.
 
 use crate::app::FaderApp;
 use crate::note_lane::{self, Lane};
@@ -10,7 +11,8 @@ use crate::{theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, FontId, Layout, PointerButton, Pos2, Rect, Sense,
 };
-use fader_core::{Note, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
+use fader_core::singing::{Scale, KEY_NAMES};
+use fader_core::{ChordKind, Note, SongKey, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
 mod select;
@@ -71,6 +73,10 @@ pub struct PianoState {
     snap: u32,
     /// New notes are slide notes.
     slide: bool,
+    /// Notes painted or moved keep to the song's key.
+    lock: bool,
+    /// What each click paints, when it is more than one note.
+    chord: Option<ChordKind>,
     /// What the lane under the notes edits.
     pub lane: Lane,
     /// How far the notes are scrolled sideways, for the lane to follow.
@@ -92,6 +98,8 @@ impl Default for PianoState {
             zoom: 1.0,
             snap: TICKS_PER_STEP,
             slide: false,
+            lock: true,
+            chord: None,
             lane: Lane::default(),
             scroll_x: 0.0,
         }
@@ -102,6 +110,22 @@ impl PianoState {
     /// The snap size in ticks: the smallest move and the shortest note.
     fn unit(&self) -> u32 {
         self.snap.clamp(1, TICKS_PER_STEP * 4)
+    }
+
+    /// The key notes are kept to: none while the lock is off.
+    fn locked_key(&self, key: SongKey) -> SongKey {
+        if self.lock {
+            key
+        } else {
+            SongKey::default()
+        }
+    }
+
+    /// The notes a click on a pitch paints.
+    fn painted(&self, pitch: u8, key: SongKey) -> Vec<u8> {
+        let root = self.locked_key(key).nearest(pitch);
+        self.chord
+            .map_or_else(|| vec![root], |kind| kind.pitches(root, key))
     }
 }
 
@@ -241,7 +265,8 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
             }
 
             let painter = ui.painter_at(rect);
-            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit);
+            let key = app.project.key;
+            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit, key);
             let notes = app
                 .project
                 .patterns
@@ -366,6 +391,70 @@ fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
                 .on_hover_text("What the lane under the notes sets for each note");
         }
     });
+    harmony_controls(app, ui);
+}
+
+/// The song's key, keeping notes to it, and what the paint tool paints.
+fn harmony_controls(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let mut fit = false;
+    ui.horizontal(|ui| {
+        let key = &mut app.project.key;
+        ui.label("Key");
+        egui::ComboBox::from_id_salt("song_key")
+            .selected_text(KEY_NAMES[usize::from(key.root % 12)])
+            .width(44.0)
+            .show_ui(ui, |ui| {
+                for (root, name) in (0u8..).zip(KEY_NAMES) {
+                    ui.selectable_value(&mut key.root, root, name);
+                }
+            });
+        egui::ComboBox::from_id_salt("song_scale")
+            .selected_text(scale_label(key.scale))
+            .width(124.0)
+            .show_ui(ui, |ui| {
+                for scale in Scale::ALL {
+                    ui.selectable_value(&mut key.scale, scale, scale_label(scale));
+                }
+            })
+            .response
+            .on_hover_text("The song's key. Its notes are the light rows");
+        let has_key = key.scale != Scale::Chromatic;
+        ui.add_enabled_ui(has_key, |ui| {
+            ui.toggle_value(&mut app.piano.lock, "Lock")
+                .on_hover_text("Notes you paint or move stay in the key");
+            fit = ui
+                .button("Fit notes")
+                .on_hover_text(
+                    "Moves this channel's notes in this pattern to the nearest in the key, \
+                     or only the selected ones",
+                )
+                .clicked();
+        });
+        ui.separator();
+        ui.label("Chord");
+        let chord = &mut app.piano.chord;
+        egui::ComboBox::from_id_salt("chord")
+            .selected_text(chord.map_or("Off", ChordKind::label))
+            .width(110.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(chord, None, "Off");
+                for kind in ChordKind::ALL {
+                    ui.selectable_value(chord, Some(kind), kind.label());
+                }
+            })
+            .response
+            .on_hover_text("Paint a whole chord with each click, up from the note clicked");
+    });
+    if fit {
+        select::fit_to_key(app);
+    }
+}
+
+fn scale_label(scale: Scale) -> &'static str {
+    match scale {
+        Scale::Chromatic => "No scale",
+        other => other.label(),
+    }
 }
 
 fn interact(
@@ -380,6 +469,7 @@ fn interact(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let press = ui.input(|i| i.pointer.press_origin());
     let on_keys = |point: Pos2| point.x < keys_left + KEYS_WIDTH;
+    let key = app.project.key;
     let Some(notes) = app
         .project
         .patterns
@@ -397,7 +487,19 @@ fn interact(
         state.last_len
     };
     let last_start = total_ticks.saturating_sub(unit);
-    let mut audition = None;
+    let painted = |pitches: &[u8], x: f32| -> Vec<Note> {
+        let start = snap(grid.tick(x), unit).min(last_start);
+        let note = |&pitch: &u8| Note {
+            start,
+            len: new_len,
+            pitch,
+            vel: 100,
+            pan: 0.0,
+            slide,
+        };
+        pitches.iter().map(note).collect()
+    };
+    let mut audition = Vec::new();
     // A drag started on another pattern or channel must not edit this one.
     if state
         .drag
@@ -414,22 +516,17 @@ fn interact(
     }
     if response.clicked() {
         if let Some(point) = pointer {
-            let pitch = grid.pitch(point.y);
+            audition = vec![grid.pitch(point.y)];
             let shift = ui.input(|i| i.modifiers.shift);
             match grid.hit(notes, point) {
                 _ if on_keys(point) => {}
                 Some((index, _)) if shift => notes[index].slide = !notes[index].slide,
                 Some(_) => {}
-                None => notes.push(Note {
-                    start: snap(grid.tick(point.x), unit).min(last_start),
-                    len: new_len,
-                    pitch,
-                    vel: 100,
-                    pan: 0.0,
-                    slide,
-                }),
+                None => {
+                    audition = state.painted(grid.pitch(point.y), key);
+                    notes.extend(painted(&audition, point.x));
+                }
             }
-            audition = Some(pitch);
         }
     }
     if response.secondary_clicked() {
@@ -442,32 +539,25 @@ fn interact(
     }
     if response.drag_started_by(PointerButton::Primary) {
         if let Some(point) = press.filter(|p| !on_keys(*p)) {
-            state.drag = Some(match grid.hit(notes, point) {
-                Some((index, resize)) => Drag {
+            state.drag = match grid.hit(notes, point) {
+                Some((index, resize)) => Some(Drag {
                     view: (pattern, channel),
                     index,
                     resize,
                     grab: grid.tick(point.x) - notes[index].start as i64,
-                },
+                }),
                 None => {
-                    let pitch = grid.pitch(point.y);
-                    notes.push(Note {
-                        start: snap(grid.tick(point.x), unit).min(last_start),
-                        len: new_len,
-                        pitch,
-                        vel: 100,
-                        pan: 0.0,
-                        slide,
-                    });
-                    audition = Some(pitch);
-                    Drag {
+                    audition = state.painted(grid.pitch(point.y), key);
+                    notes.extend(painted(&audition, point.x));
+                    // A chord stays where it was put; one note follows on.
+                    (audition.len() == 1).then(|| Drag {
                         view: (pattern, channel),
                         index: notes.len() - 1,
                         resize: false,
                         grab: 0,
-                    }
+                    })
                 }
-            });
+            };
         }
     }
     if response.dragged_by(PointerButton::Primary) {
@@ -478,7 +568,11 @@ fn interact(
                     note.len = end.saturating_sub(note.start).max(unit);
                 } else {
                     note.start = snap(grid.tick(point.x) - drag.grab, unit).min(last_start);
-                    note.pitch = grid.pitch(point.y);
+                    let pitch = grid.pitch(point.y);
+                    // One outside the key can still be moved in time alone.
+                    if pitch != note.pitch {
+                        note.pitch = state.locked_key(key).nearest(pitch);
+                    }
                 }
             }
         }
@@ -488,7 +582,7 @@ fn interact(
             state.last_len = note.len;
         }
     }
-    if let Some(pitch) = audition {
+    for pitch in audition {
         app.tap(channel, pitch);
     }
 }
@@ -500,6 +594,7 @@ fn paint_grid(
     grid: Grid,
     bars: u32,
     snap_unit: u32,
+    key: SongKey,
 ) {
     for pitch in LOWEST..=HIGHEST {
         let top = grid.y(pitch);
@@ -510,15 +605,20 @@ fn paint_grid(
             pos2(grid.origin.x, top),
             pos2(rect.right(), top + KEY_HEIGHT),
         );
-        painter.rect_filled(
-            row,
-            0.0,
-            if widgets::is_black_key(pitch) {
-                theme::ROW_DARK
-            } else {
-                theme::ROW_LIGHT
-            },
-        );
+        let dark = if key.scale == Scale::Chromatic {
+            widgets::is_black_key(pitch)
+        } else {
+            !key.allows(pitch)
+        };
+        let fill = match (dark, key.scale) {
+            (true, Scale::Chromatic) => theme::ROW_DARK,
+            (true, _) => theme::WELL,
+            (false, _) => theme::ROW_LIGHT,
+        };
+        painter.rect_filled(row, 0.0, fill);
+        if key.scale != Scale::Chromatic && pitch % 12 == key.root {
+            painter.rect_filled(row, 0.0, theme::ACCENT.gamma_multiply(0.10));
+        }
         if pitch % 12 == 0 {
             painter.hline(
                 row.x_range(),
@@ -616,6 +716,21 @@ mod tests {
             snap(TICKS_PER_STEP as i64 + 7, state.unit()),
             TICKS_PER_STEP + 6
         );
+    }
+
+    #[test]
+    fn painting_keeps_to_the_key_and_builds_chords() {
+        let mut state = PianoState::default();
+        let key = SongKey {
+            root: 9,
+            scale: Scale::Minor,
+        };
+        assert_eq!(state.painted(61, key), [60]);
+        assert_eq!(state.painted(61, SongKey::default()), [61]);
+        state.chord = Some(ChordKind::InKey);
+        assert_eq!(state.painted(58, key), [57, 60, 64]);
+        state.lock = false;
+        assert_eq!(state.painted(58, key)[0], 58);
     }
 
     #[test]

@@ -101,7 +101,7 @@ pub fn list() -> Value {
         ),
         tool(
             "update_channel",
-            "Change a channel's settings with a partial object of just the fields to change, in the shape get_project shows. Examples: {\"volume\": 0.6, \"pan\": -0.2, \"mute\": false, \"mixer_track\": 3}; bass synth: {\"instrument\": {\"Bass\": {\"cutoff\": 400, \"resonance\": 0.6, \"glide\": 0.1, \"reese\": 0.7}}}; synth: {\"instrument\": {\"Synth\": {\"cutoff\": 1200}}}; synth and bass also have filter (Low, High, Band, Notch), unison (voices 1-7, detune cents, spread 0-1); all three have mods: lfo1 and lfo2 (shape, target Cutoff/Pitch/Volume/Pan, depth 0-1, sync, division 0 (4 bars) to 12 (1/32) with 5 = 1/4, 8 = 1/8 and 10 = 1/16, hz when not synced) and pitch_env (amount semitones, time seconds), e.g. {\"instrument\": {\"Bass\": {\"mods\": {\"lfo1\": {\"depth\": 0.6, \"division\": 8}}}}}; sampler: tune (semitones, fractions allowed), start (0-1), reverse, attack/decay/release (seconds; decay 0 plays the sample whole), cut (cut group 1-8, 0 none: open and closed hats in one group), mono and glide (808 slides with overlapping notes), follow_bpm (the tempo a loop was made at, to stretch it to the song; 0 off), e.g. {\"instrument\": {\"Sampler\": {\"tune\": -2, \"mono\": true, \"glide\": 0.08, \"cut\": 1}}}. Hat rolls: set_notes with fractional steps and short lengths.",
+            "Change a channel's settings with a partial object of just the fields to change, in the shape get_project shows. Examples: {\"volume\": 0.6, \"pan\": -0.2, \"mute\": false, \"mixer_track\": 3}; bass synth: {\"instrument\": {\"Bass\": {\"cutoff\": 400, \"resonance\": 0.6, \"glide\": 0.1, \"reese\": 0.7}}}; synth: {\"instrument\": {\"Synth\": {\"cutoff\": 1200}}}; synth and bass also have filter (Low, High, Band, Notch), unison (voices 1-7, detune cents, spread 0-1); all three have mods: lfo1 and lfo2 (shape, target Cutoff/Pitch/Volume/Pan, depth 0-1, sync, division 0 (4 bars) to 12 (1/32) with 5 = 1/4, 8 = 1/8 and 10 = 1/16, hz when not synced) and pitch_env (amount semitones, time seconds), e.g. {\"instrument\": {\"Bass\": {\"mods\": {\"lfo1\": {\"depth\": 0.6, \"division\": 8}}}}}; sampler: tune (semitones, fractions allowed), start (0-1), reverse, attack/decay/release (seconds; decay 0 plays the sample whole), cut (cut group 1-8, 0 none: open and closed hats in one group), mono and glide (808 slides with overlapping notes), follow_bpm (the tempo a loop was made at, to stretch it to the song; 0 off), e.g. {\"instrument\": {\"Sampler\": {\"tune\": -2, \"mono\": true, \"glide\": 0.08, \"cut\": 1}}}. Any channel has arp (arpeggiator for its chords: on, mode Up/Down/UpDown/Random, rate in ticks with 24 = 1/16 and 48 = 1/8, octaves 1-4, gate 0.1-1), e.g. {\"arp\": {\"on\": true, \"octaves\": 2}}. Hat rolls: set_notes with fractional steps and short lengths.",
             json!({
                 "channel": {"type": INDEX},
                 "changes": {"type": "object"},
@@ -134,6 +134,15 @@ pub fn list() -> Value {
             "Swing a pattern: push every second 16th late. 0 is straight, about 0.5 a light shuffle, 0.66 a triplet feel, 1 the most (half a step).",
             json!({"pattern": {"type": INDEX}, "swing": {"type": "number", "minimum": 0, "maximum": 1}}),
             &["pattern", "swing"],
+        ),
+        tool(
+            "set_key",
+            "Set the key the song is written in, which the piano roll shows and keeps new notes to. It does not move notes already there.",
+            json!({
+                "root": {"type": "integer", "minimum": 0, "maximum": 11, "description": "0 = C, 1 = C#, up to 11 = B."},
+                "scale": {"type": "string", "enum": ["Chromatic", "Major", "Minor", "HarmonicMinor", "MajorPentatonic", "MinorPentatonic", "Blues"]},
+            }),
+            &["root", "scale"],
         ),
         tool(
             "arrange",

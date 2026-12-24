@@ -1,7 +1,7 @@
 //! The top bar (menus, transport, pattern picker, view toggles) and the
 //! status bar at the bottom.
 
-use crate::app::FaderApp;
+use crate::app::{FaderApp, TEMPLATES};
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, Button, RichText};
 use fader_core::{Channel, MAX_BPM, MIN_BPM};
@@ -169,6 +169,22 @@ fn midi_summary(app: &FaderApp) -> String {
 /// What a menu item does to the app.
 type MenuAction = fn(&mut FaderApp);
 
+/// Starts a new song in a genre.
+fn template_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
+    ui.menu_button("New from template", |ui| {
+        for template in &TEMPLATES {
+            if ui
+                .button(template.name)
+                .on_hover_text(template.tip)
+                .clicked()
+            {
+                app.new_from_template(template);
+                ui.close_menu();
+            }
+        }
+    });
+}
+
 fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
     ui.menu_button("File", |ui| {
         let mut action: Option<MenuAction> = None;
@@ -183,6 +199,9 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
         for (label, run) in items {
             if ui.button(label).clicked() {
                 action = Some(run);
+            }
+            if label == "New" {
+                template_menu(app, ui);
             }
         }
         if let Some(run) = action {
@@ -215,6 +234,14 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
             app.view.selected = app.project.add_channel(Channel::synth("Synth"));
             ui.close_menu();
         }
+        ui.menu_button("Drum kit", |ui| {
+            for template in &TEMPLATES {
+                if ui.button(template.name).clicked() {
+                    app.add_drum_kit(template);
+                    ui.close_menu();
+                }
+            }
+        });
         if ui.button("Pattern").clicked() {
             app.view.pattern = app.project.add_pattern();
             ui.close_menu();

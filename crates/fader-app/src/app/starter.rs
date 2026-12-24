@@ -5,7 +5,7 @@ use fader_engine::kit;
 use std::path::PathBuf;
 
 /// Finds one of Fader's own sounds in the library folders.
-fn kit_sample(library: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(super) fn kit_sample(library: &[PathBuf], name: &str) -> Option<PathBuf> {
     let sound = kit::sound(name)?;
     library
         .iter()

@@ -245,3 +245,15 @@ fn a_channel_can_start_from_a_preset() {
     let error = add("909").expect_err("no such preset");
     assert!(error.contains("Reese"), "{error}");
 }
+
+#[test]
+fn set_key_names_the_key_and_refuses_a_thirteenth_note() {
+    let p = edit(&starter(), r#"{"op":"set_key","root":9,"scale":"Minor"}"#);
+    assert_eq!(p.key.root, 9);
+    assert!(apply(
+        &starter(),
+        &op(r#"{"op":"set_key","root":12,"scale":"Minor"}"#),
+        &[]
+    )
+    .is_err());
+}
