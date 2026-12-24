@@ -7,12 +7,13 @@ use crate::{eq_editor, theme, widgets};
 use eframe::egui::{self, vec2, RichText, Slider};
 use fader_core::dynamics::{
     DUCK_MAX_RELEASE, DUCK_MIN_RELEASE, LIMITER_MAX_GAIN_DB, LIMITER_MAX_RELEASE,
-    LIMITER_MIN_CEILING_DB, LIMITER_MIN_RELEASE,
+    LIMITER_MIN_CEILING_DB, LIMITER_MIN_RELEASE, OTT_MAX_GAIN_DB, OTT_MAX_TIME, OTT_MIN_TIME,
+    SATURATE_MAX_DRIVE_DB, SATURATE_MAX_LEVEL_DB, SATURATE_MIN_LEVEL_DB,
 };
 use fader_core::{
-    AmpFx, AutoTarget, DuckFx, FilterKind, FxParam, LimiterFx, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF,
-    AMP_LEVEL_MAX, AMP_LEVEL_MIN, AMP_TONE_RANGE, CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS,
-    CRUSH_MIN_RATE,
+    AmpFx, AutoTarget, DuckFx, FilterKind, FxParam, LimiterFx, SaturatorKind, TrackFx,
+    AMP_GATE_MAX, AMP_GATE_OFF, AMP_LEVEL_MAX, AMP_LEVEL_MIN, AMP_TONE_RANGE, CRUSH_MAX_BITS,
+    CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
 };
 
 const EQ_WINDOW_SIZE: [f32; 2] = [680.0, 400.0];
@@ -28,8 +29,10 @@ const FLAT_DB: f32 = 0.05;
 pub enum FxKind {
     Amp,
     Eq,
-    Filter,
     Crush,
+    Saturate,
+    Filter,
+    Ott,
     Delay,
     Reverb,
     Duck,
@@ -37,11 +40,13 @@ pub enum FxKind {
 }
 
 impl FxKind {
-    pub const ALL: [FxKind; 8] = [
+    pub const ALL: [FxKind; 10] = [
         FxKind::Amp,
         FxKind::Eq,
-        FxKind::Filter,
         FxKind::Crush,
+        FxKind::Saturate,
+        FxKind::Filter,
+        FxKind::Ott,
         FxKind::Delay,
         FxKind::Reverb,
         FxKind::Duck,
@@ -54,6 +59,8 @@ impl FxKind {
             FxKind::Eq => "Parametric EQ",
             FxKind::Filter => "Filter",
             FxKind::Crush => "Bitcrusher",
+            FxKind::Saturate => "Saturator",
+            FxKind::Ott => "OTT",
             FxKind::Delay => "Delay",
             FxKind::Reverb => "Reverb",
             FxKind::Duck => "Ducker",
@@ -68,6 +75,8 @@ impl FxKind {
             FxKind::Eq => FxParam::EqOn,
             FxKind::Filter => FxParam::FilterOn,
             FxKind::Crush => FxParam::CrushOn,
+            FxKind::Saturate => FxParam::SaturateOn,
+            FxKind::Ott => FxParam::OttOn,
             FxKind::Delay => FxParam::DelayOn,
             FxKind::Reverb => FxParam::ReverbOn,
             FxKind::Duck => FxParam::DuckOn,
@@ -81,6 +90,8 @@ impl FxKind {
             FxKind::Eq => &mut fx.eq.on,
             FxKind::Filter => &mut fx.filter.on,
             FxKind::Crush => &mut fx.crush.on,
+            FxKind::Saturate => &mut fx.saturate.on,
+            FxKind::Ott => &mut fx.ott.on,
             FxKind::Delay => &mut fx.delay.on,
             FxKind::Reverb => &mut fx.reverb.on,
             FxKind::Duck => &mut fx.duck.on,
@@ -105,6 +116,8 @@ impl FxKind {
                 format!("{} {:.0} Hz", fx.filter.kind.label(), fx.filter.cutoff)
             }
             FxKind::Crush => format!("{:.0} bits", fx.crush.bits),
+            FxKind::Saturate => format!("drive {:.0} dB", fx.saturate.drive_db),
+            FxKind::Ott => format!("depth {:.0}%", fx.ott.depth * 100.0),
             FxKind::Delay => format!("{} steps", fx.delay.steps),
             FxKind::Reverb => format!("mix {:.0}%", fx.reverb.mix * 100.0),
             FxKind::Duck => match fx.duck.source {
@@ -266,6 +279,48 @@ fn controls(
             auto.slide(ui, rate, FxParam::CrushRate);
             let mix = widgets::slider(ui, &mut crush.mix, 0.0..=1.0).text("Mix");
             auto.slide(ui, mix, FxParam::CrushMix);
+        }
+        FxKind::Saturate => {
+            let saturate = &mut fx.saturate;
+            ui.horizontal(|ui| {
+                for kind in SaturatorKind::ALL {
+                    ui.selectable_value(&mut saturate.kind, kind, kind.label());
+                }
+            });
+            let drive = widgets::slider(ui, &mut saturate.drive_db, 0.0..=SATURATE_MAX_DRIVE_DB)
+                .suffix(" dB")
+                .text("Drive");
+            auto.slide(ui, drive, FxParam::SaturateDrive)
+                .on_hover_text("More drive adds more harmonics: weight on an 808, bite on a reese");
+            let range = SATURATE_MIN_LEVEL_DB..=SATURATE_MAX_LEVEL_DB;
+            let level = widgets::slider(ui, &mut saturate.level_db, range)
+                .suffix(" dB")
+                .text("Level");
+            auto.slide(ui, level, FxParam::SaturateLevel);
+            let mix = widgets::slider(ui, &mut saturate.mix, 0.0..=1.0).text("Mix");
+            auto.slide(ui, mix, FxParam::SaturateMix);
+        }
+        FxKind::Ott => {
+            let ott = &mut fx.ott;
+            let depth = widgets::slider(ui, &mut ott.depth, 0.0..=1.0).text("Depth");
+            auto.slide(ui, depth, FxParam::OttDepth).on_hover_text(
+                "Pushes loud parts down and pulls quiet ones up in three bands: dense and bright. 20 to 40% is plenty for most sounds",
+            );
+            let time = widgets::slider(ui, &mut ott.time, OTT_MIN_TIME..=OTT_MAX_TIME)
+                .logarithmic(true)
+                .text("Time");
+            auto.slide(ui, time, FxParam::OttTime)
+                .on_hover_text("Lower follows the sound faster");
+            for (value, label, param) in [
+                (&mut ott.low_db, "Low", FxParam::OttLow),
+                (&mut ott.mid_db, "Mid", FxParam::OttMid),
+                (&mut ott.high_db, "High", FxParam::OttHigh),
+            ] {
+                let gain = widgets::slider(ui, value, -OTT_MAX_GAIN_DB..=OTT_MAX_GAIN_DB)
+                    .suffix(" dB")
+                    .text(label);
+                auto.slide(ui, gain, param);
+            }
         }
         FxKind::Delay => {
             let delay = &mut fx.delay;

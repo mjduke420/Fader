@@ -244,6 +244,14 @@ pub struct SamplerParams {
     /// Mono only: seconds an overlapping note takes to glide to its pitch.
     #[serde(default)]
     pub glide: f32,
+    /// The tempo the sample was recorded at, to follow the song's without
+    /// changing pitch; 0 plays it at its own speed.
+    #[serde(default)]
+    pub follow_bpm: f32,
+    /// Where each slice of a break starts, 0 to 1 of the way through. When
+    /// there are any, each key from the root up plays one at its own pitch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<f32>,
     /// Its LFOs have no cutoff to move: the sampler has no filter.
     #[serde(default)]
     pub mods: Mods,
@@ -275,6 +283,8 @@ impl Default for SamplerParams {
             cut: 0,
             mono: false,
             glide: 0.0,
+            follow_bpm: 0.0,
+            slices: Vec::new(),
             mods: Mods::default(),
         }
     }
@@ -627,6 +637,11 @@ pub struct TrackFx {
     /// Projects saved before the bitcrusher existed load with it off.
     #[serde(default)]
     pub crush: CrushFx,
+    #[serde(default)]
+    pub saturate: crate::dynamics::SaturatorFx,
+    /// Before the delay and reverb, so their tails are not pulled up.
+    #[serde(default)]
+    pub ott: crate::dynamics::OttFx,
     pub delay: DelayFx,
     pub reverb: ReverbFx,
     /// Dips the track in time with the kick (or every beat): the pumping
@@ -650,6 +665,8 @@ impl Default for TrackFx {
                 resonance: 0.2,
             },
             crush: CrushFx::default(),
+            saturate: crate::dynamics::SaturatorFx::default(),
+            ott: crate::dynamics::OttFx::default(),
             delay: DelayFx {
                 on: false,
                 steps: 3,
@@ -700,6 +717,9 @@ pub struct Project {
     pub channels: Vec<Channel>,
     pub patterns: Vec<Pattern>,
     pub clips: Vec<Clip>,
+    /// Recordings placed straight on the playlist.
+    #[serde(default)]
+    pub audio: Vec<crate::audio_clip::AudioClip>,
     pub mixer: Vec<MixTrack>,
     /// Curves on the playlist that move knobs and switches as the song plays.
     #[serde(default)]

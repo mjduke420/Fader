@@ -308,6 +308,7 @@ impl Project {
         }
         let used = |track: usize| {
             self.clips.iter().any(|c| c.track == track)
+                || self.audio.iter().any(|c| c.track == track)
                 || self.automation.iter().any(|c| c.track == track)
         };
         let track = (0..PLAYLIST_TRACKS)

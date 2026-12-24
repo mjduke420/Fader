@@ -16,12 +16,12 @@ What Fader is getting next, in order. Tick a line when it ships.
 - [x] An 808 and other ready-made sounds
 - [x] Automation of every instrument and effect setting
 
-**Phase 3, audio**
-- [ ] Audio clips on the playlist
-- [ ] A break slicer
-- [ ] Time-stretch, so recordings follow the tempo
-- [ ] OTT (three-band upward and downward compression)
-- [ ] A saturator
+**Phase 3, audio** (done)
+- [x] Audio clips on the playlist
+- [x] A break slicer
+- [x] Time-stretch, so recordings follow the tempo
+- [x] OTT (three-band upward and downward compression)
+- [x] A saturator
 
 **Phase 4, writing**
 - [ ] Scale lock in the piano roll

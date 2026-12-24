@@ -249,6 +249,16 @@ FxParam of TrackFx {
     CrushBits "bitcrusher bits" Linear 1.0 .. CRUSH_MAX_BITS, [crush.bits];
     CrushRate "bitcrusher rate" Log 200.0 .. CRUSH_MAX_RATE, [crush.rate];
     CrushMix "bitcrusher mix" Linear 0.0 .. 1.0, [crush.mix];
+    SaturateOn "saturator on/off" Switch 0.0 .. 1.0, [saturate.on];
+    SaturateDrive "saturator drive" Linear 0.0 .. SATURATE_MAX_DRIVE_DB, [saturate.drive_db];
+    SaturateLevel "saturator level" Linear -24.0 .. SATURATE_MAX_LEVEL_DB, [saturate.level_db];
+    SaturateMix "saturator mix" Linear 0.0 .. 1.0, [saturate.mix];
+    OttOn "OTT on/off" Switch 0.0 .. 1.0, [ott.on];
+    OttDepth "OTT depth" Linear 0.0 .. 1.0, [ott.depth];
+    OttTime "OTT time" Log 0.1 .. OTT_MAX_TIME, [ott.time];
+    OttLow "OTT low" Linear -12.0 .. OTT_MAX_GAIN_DB, [ott.low_db];
+    OttMid "OTT mid" Linear -12.0 .. OTT_MAX_GAIN_DB, [ott.mid_db];
+    OttHigh "OTT high" Linear -12.0 .. OTT_MAX_GAIN_DB, [ott.high_db];
     DelayOn "delay on/off" Switch 0.0 .. 1.0, [delay.on];
     DelayTime "delay time" Linear 1.0 .. 16.0, [delay.steps];
     DelayFeedback "delay feedback" Linear 0.0 .. 0.9, [delay.feedback];

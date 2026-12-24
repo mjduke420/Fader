@@ -32,6 +32,8 @@ enum Action {
     Preview(PathBuf),
     AddChannel(PathBuf),
     LoadIntoSelected(PathBuf),
+    AddToPlaylist(PathBuf),
+    SliceBreak(PathBuf),
     /// Move a recording, chop or chop folder to the system trash.
     Trash(PathBuf),
 }
@@ -98,6 +100,8 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
             Action::Preview(path) => app.preview(&path),
             Action::AddChannel(path) => app.add_sampler_channel(&path),
             Action::LoadIntoSelected(path) => app.load_into_selected(&path),
+            Action::AddToPlaylist(path) => app.place_audio_clip(&path, None),
+            Action::SliceBreak(path) => app.slice_break(&path),
             Action::Trash(path) => app.trash_recording(&path),
         }
     }
@@ -154,7 +158,7 @@ fn trash_button(ui: &mut egui::Ui, path: &Path, label: &str, actions: &mut Vec<A
 }
 
 /// A sample: click to hear it, double-click to add it as a channel, or drag
-/// it onto the channel rack.
+/// it onto the channel rack or the playlist.
 fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
     let response = ui
         .add(
@@ -162,7 +166,7 @@ fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
                 .truncate()
                 .sense(egui::Sense::click_and_drag()),
         )
-        .on_hover_text("Click to preview · double-click or drag to the channel rack to add");
+        .on_hover_text("Click to preview · double-click or drag to the channel rack to add · drag to the playlist to place it in the song");
     if response.drag_started() {
         egui::DragAndDrop::set_payload(ui.ctx(), path.to_path_buf());
     }
@@ -187,6 +191,20 @@ fn file(ui: &mut egui::Ui, name: &str, path: &Path, actions: &mut Vec<Action>) {
         }
         if ui.button("Load into selected channel").clicked() {
             actions.push(Action::LoadIntoSelected(path.to_path_buf()));
+            ui.close_menu();
+        }
+        if ui.button("Add to the playlist").clicked() {
+            actions.push(Action::AddToPlaylist(path.to_path_buf()));
+            ui.close_menu();
+        }
+        if ui
+            .button("Slice break to a pattern")
+            .on_hover_text(
+                "Cuts a drum loop at its hits: a slice on each key, and a pattern that plays them",
+            )
+            .clicked()
+        {
+            actions.push(Action::SliceBreak(path.to_path_buf()));
             ui.close_menu();
         }
         if ui.button("Edit and chop…").clicked() {

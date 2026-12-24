@@ -4,6 +4,7 @@
 use crate::widgets::{automate_menu, automated, slider};
 use crate::{theme, widgets};
 use eframe::egui::{self, vec2, DragValue, RichText, Slider};
+use fader_core::audio_clip::FOLLOW_BPM_RANGE;
 use fader_core::presets::{bass_presets, synth_presets};
 use fader_core::{
     AutoTarget, BassParam, BassParams, FilterKind, Lfo, LfoShape, LfoTarget, Mods, SamplerParam,
@@ -246,6 +247,7 @@ pub fn sampler(
     ui: &mut egui::Ui,
     params: &mut SamplerParams,
     channel: usize,
+    bpm: f32,
     wanted: &mut Wanted,
 ) -> bool {
     let file = params
@@ -269,6 +271,32 @@ pub fn sampler(
         &mut params.one_shot,
         "One-shot (play to the end, ignore note length)",
     );
+    if !params.slices.is_empty() {
+        let first = widgets::note_name(params.root);
+        ui.label(format!(
+            "{} slices, one a key from {first} up",
+            params.slices.len()
+        ));
+    }
+    let mut follows = params.follow_bpm > 0.0;
+    ui.horizontal(|ui| {
+        if ui
+            .checkbox(&mut follows, "Follow tempo")
+            .on_hover_text("Stretches it to the song's tempo without changing its pitch")
+            .changed()
+        {
+            params.follow_bpm = if follows { bpm } else { 0.0 };
+        }
+        if follows {
+            let value = DragValue::new(&mut params.follow_bpm)
+                .range(FOLLOW_BPM_RANGE.0..=FOLLOW_BPM_RANGE.1)
+                .speed(0.1)
+                .max_decimals(2)
+                .prefix("made at ")
+                .suffix(" bpm");
+            ui.add(value);
+        }
+    });
     sampler_shape(ui, params, channel, wanted);
     let targets = motion_targets!(Sampler, SamplerParam, channel);
     motion(ui, &mut params.mods, false, &targets, wanted);

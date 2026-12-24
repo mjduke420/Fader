@@ -247,6 +247,8 @@ impl Project {
         if let Instrument::Sampler(params) = &mut channel.instrument {
             // Not a one-shot, so stopping the deck or the song stops it too.
             params.one_shot = false;
+            // Sung in time with the song, so it stays so if the tempo changes.
+            params.follow_bpm = self.bpm;
         }
         channel.volume = self.voice.level;
         channel.mixer_track = self.voice.mixer_track;

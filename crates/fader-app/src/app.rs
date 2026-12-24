@@ -14,7 +14,8 @@ use fader_control::server::{self as control_server, ControlServer};
 use fader_control::{Response, Transport};
 use fader_core::library;
 use fader_core::{
-    Channel, Instrument, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PPQ, TICKS_PER_STEP,
+    stretch_for, Channel, Instrument, Project, MAX_MIXER_TRACKS, MIXER_TRACKS, PLAYLIST_TRACKS,
+    PPQ, TICKS_PER_STEP,
 };
 use fader_engine::{
     render_with_plugins, write_flac, write_wav, Command, FxState, Garbage, Sample, Shared, Snapshot,
@@ -36,6 +37,8 @@ const UNDO_LIMIT: usize = 100;
 const PROJECT_EXTENSION: &str = "fader";
 /// Largest project file that will be opened.
 const MAX_PROJECT_BYTES: u64 = 50 * 1024 * 1024;
+/// How readily a rise in level counts as a hit when slicing a break.
+const BREAK_SENSITIVITY: f32 = 0.6;
 const EXPORT_RATE: u32 = 44_100;
 const EXPORT_TAIL_SECONDS: f32 = 2.0;
 /// Longer songs are refused: the render runs on the UI thread, in memory.
@@ -163,6 +166,10 @@ pub struct FaderApp {
     /// Counts the project versions sent to the engine, so waveforms know
     /// when to render again.
     project_generation: u64,
+    /// Copies of recordings stretched to the tempo.
+    stretcher: crate::stretcher::Stretcher,
+    /// Waveforms of the recordings on the playlist.
+    pub outlines: crate::audio_clips::Outlines,
     /// Live mode: each deck's level, falling back slowly like the meters.
     pub deck_peaks: [f32; fader_core::live_set::DECK_COUNT],
     pub held: HashMap<u8, HeldNote>,
@@ -322,6 +329,8 @@ impl FaderApp {
             deck_peaks: [0.0; fader_core::live_set::DECK_COUNT],
             waveforms: crate::waveform::Waveforms::default(),
             project_generation: 0,
+            stretcher: crate::stretcher::Stretcher::default(),
+            outlines: crate::audio_clips::Outlines::default(),
             held: HashMap::new(),
             midi_rx,
             pads: Arc::new(PadState::default()),
@@ -468,11 +477,70 @@ impl FaderApp {
     }
 
     pub fn add_sampler_channel(&mut self, path: &Path) {
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Sampler".into());
-        self.view.selected = self.project.add_channel(sampler_for(name, path));
+        self.view.selected = self.project.add_channel(sampler_for(stem(path), path));
+    }
+
+    /// Puts a recording on the playlist: at a track and tick, or on the first
+    /// track with room at the start of the song.
+    pub fn place_audio_clip(&mut self, path: &Path, at: Option<(usize, u32)>) {
+        let Some(sample) = self.sample(path) else {
+            return;
+        };
+        let name = stem(path);
+        let seconds = sample.seconds();
+        let (track, start) = at.unwrap_or_else(|| {
+            let bars = seconds * f64::from(self.project.bpm) / 240.0;
+            let bars = (bars.ceil() as u32).max(1);
+            let free = (0..PLAYLIST_TRACKS).find(|&t| self.project.track_free(t, 0, bars));
+            (free.unwrap_or(PLAYLIST_TRACKS - 1), 0)
+        });
+        let placed = self
+            .project
+            .add_audio_clip(&name, path.to_path_buf(), seconds, track, start);
+        self.view.show_playlist = true;
+        self.view.status = match placed {
+            Some(_) => format!(
+                "{name} is on the playlist and plays in SONG mode. Right-click it to make it follow the tempo, split it or slice it."
+            ),
+            None => "The playlist has no room for more recordings.".into(),
+        };
+    }
+
+    /// Cuts a drum break where its hits start: a channel with a slice on
+    /// each key, and a new pattern that plays them.
+    pub fn slice_break(&mut self, path: &Path) {
+        let Some(sample) = self.sample(path) else {
+            return;
+        };
+        let total = sample.frames();
+        let hits =
+            fader_engine::chop::onsets(&sample.data, sample.rate, 0..total, BREAK_SENSITIVITY);
+        self.add_break(path, &hits, total, sample.seconds());
+    }
+
+    /// The same with the cuts already made, at these frames of `total`.
+    pub(crate) fn add_break(&mut self, path: &Path, cuts: &[usize], total: usize, seconds: f64) {
+        let mut starts = vec![0.0];
+        // One right at the top is the first slice's own start.
+        let soon = (0.01 / seconds.max(0.01)) as f32;
+        let fractions = cuts.iter().map(|&cut| cut as f32 / total.max(1) as f32);
+        starts.extend(fractions.filter(|&f| f > soon));
+        let name = stem(path);
+        let added = self
+            .project
+            .add_break(&name, path.to_path_buf(), seconds, &starts);
+        let Some((pattern, channel)) = added else {
+            self.view.status = "No room for another channel or pattern.".into();
+            return;
+        };
+        self.view.pattern = pattern;
+        self.view.selected = channel;
+        self.view.show_rack = true;
+        self.view.show_piano = true;
+        let count = starts.len().min(fader_core::audio_clip::MAX_SLICES);
+        self.view.status = format!(
+            "{name}: {count} slices on the keys from C5 up, in a new pattern. Move the notes in the piano roll to rearrange it."
+        );
     }
 
     /// Asks for a sample file, starting in the sample library, and adds it
@@ -636,7 +704,7 @@ impl FaderApp {
         self.plugins.settle(&mut self.project);
         // Copies of the plugins, so the ones being played are left alone.
         let (offline, slots) = self.plugins.offline(&mut self.project, EXPORT_RATE);
-        let snapshot = self.snapshot();
+        let snapshot = self.snapshot(true);
         let (audio, slots) = render_with_plugins(
             snapshot,
             EXPORT_RATE,
@@ -662,27 +730,51 @@ impl FaderApp {
         };
     }
 
-    fn snapshot(&mut self) -> Snapshot {
-        let paths: Vec<Option<PathBuf>> = self
+    /// The project and its samples for the engine. With `now`, recordings
+    /// that follow the tempo are stretched before this returns; otherwise the
+    /// best there is goes out, and again when the rest is ready.
+    fn snapshot(&mut self, now: bool) -> Snapshot {
+        let bpm = self.project.bpm;
+        let channels: Vec<Option<(PathBuf, f64)>> = self
             .project
             .channels
             .iter()
             .map(|c| match &c.instrument {
-                Instrument::Sampler(params) => params.path.clone(),
+                Instrument::Sampler(p) => {
+                    let ratio = if p.follow_bpm > 0.0 {
+                        stretch_for(p.follow_bpm, p.tune, bpm)
+                    } else {
+                        1.0
+                    };
+                    Some((p.path.clone()?, ratio))
+                }
                 Instrument::Synth(_) | Instrument::Bass(_) | Instrument::Plugin(_) => None,
             })
             .collect();
-        let samples = paths
+        let clips: Vec<Option<(PathBuf, f64)>> = self
+            .project
+            .audio
             .iter()
-            .map(|p| p.as_deref().and_then(|p| self.sample(p)))
+            .map(|c| Some((c.path.clone(), stretch_for(c.follow_bpm, c.tune, bpm))))
             .collect();
-        Snapshot::new(self.project.clone(), samples)
+        let [samples, audio] = [channels, clips].map(|wanted| {
+            wanted
+                .into_iter()
+                .map(|wanted| {
+                    let (path, ratio) = wanted?;
+                    let source = self.sample(&path)?;
+                    Some(self.stretcher.get(&path, &source, ratio, now))
+                })
+                .collect()
+        });
+        self.stretcher.forget_unused();
+        Snapshot::new(self.project.clone(), samples).with_audio(audio)
     }
 
     /// The project for drawing a waveform on another thread, where plugins
     /// cannot go: Fader's own synth stands in for them.
     fn picture(&mut self) -> Snapshot {
-        let snapshot = self.snapshot();
+        let snapshot = self.snapshot(false);
         let mut project = snapshot.project().clone();
         for channel in &mut project.channels {
             if matches!(channel.instrument, Instrument::Plugin(_)) {
@@ -823,8 +915,11 @@ impl FaderApp {
             }
             self.fx_sent += 1;
         }
+        if self.stretcher.arrived() {
+            self.sent_project = None;
+        }
         if self.sent_project.as_ref() != Some(&self.project) {
-            let snapshot = Box::new(self.snapshot());
+            let snapshot = Box::new(self.snapshot(false));
             if self.commands.push(Command::SetSnapshot(snapshot)).is_ok() {
                 self.sent_project = Some(self.project.clone());
                 self.project_generation += 1;
@@ -917,6 +1012,12 @@ fn read_project(path: &Path) -> Result<Project, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
     Project::from_json(&text)
+}
+
+/// What a sample is called: its file's name, without the ending.
+fn stem(path: &Path) -> String {
+    path.file_stem()
+        .map_or_else(|| "Sampler".into(), |s| s.to_string_lossy().into_owned())
 }
 
 /// A sampler channel for a file. Fader's own pitched instruments play at

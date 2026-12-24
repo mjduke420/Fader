@@ -114,6 +114,116 @@ impl LimiterFx {
     }
 }
 
+pub const SATURATE_MAX_DRIVE_DB: f32 = 36.0;
+pub const SATURATE_MIN_LEVEL_DB: f32 = -24.0;
+pub const SATURATE_MAX_LEVEL_DB: f32 = 6.0;
+
+/// How a saturator bends the sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaturatorKind {
+    /// Rounds peaks off smoothly, like tape or a valve.
+    #[default]
+    Warm,
+    /// Cuts peaks off flat.
+    Hard,
+    /// Folds peaks back on themselves, for metallic growls.
+    Fold,
+}
+
+impl SaturatorKind {
+    pub const ALL: [SaturatorKind; 3] = [
+        SaturatorKind::Warm,
+        SaturatorKind::Hard,
+        SaturatorKind::Fold,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SaturatorKind::Warm => "Warm",
+            SaturatorKind::Hard => "Hard",
+            SaturatorKind::Fold => "Fold",
+        }
+    }
+}
+
+/// Adds harmonics by driving the sound into a curve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SaturatorFx {
+    pub on: bool,
+    pub kind: SaturatorKind,
+    /// Boost into the curve, in dB.
+    pub drive_db: f32,
+    /// Level of the driven sound, in dB.
+    pub level_db: f32,
+    /// 0 (dry) to 1.
+    pub mix: f32,
+}
+
+impl Default for SaturatorFx {
+    fn default() -> Self {
+        Self {
+            on: false,
+            kind: SaturatorKind::Warm,
+            drive_db: 12.0,
+            level_db: -6.0,
+            mix: 1.0,
+        }
+    }
+}
+
+impl SaturatorFx {
+    pub fn sanitize(&mut self) {
+        self.drive_db = finite_or(self.drive_db, 12.0).clamp(0.0, SATURATE_MAX_DRIVE_DB);
+        self.level_db =
+            finite_or(self.level_db, -6.0).clamp(SATURATE_MIN_LEVEL_DB, SATURATE_MAX_LEVEL_DB);
+        self.mix = finite_or(self.mix, 1.0).clamp(0.0, 1.0);
+    }
+}
+
+pub const OTT_MAX_GAIN_DB: f32 = 12.0;
+pub const OTT_MIN_TIME: f32 = 0.1;
+pub const OTT_MAX_TIME: f32 = 4.0;
+
+/// Three bands, each with its loud parts pushed down and its quiet parts
+/// pulled up: the dense, bright "over the top" sound.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OttFx {
+    pub on: bool,
+    /// 0 (nothing) to 1 (all of it).
+    pub depth: f32,
+    /// How slowly it follows the sound: 1 is usual, less is faster.
+    pub time: f32,
+    /// Trim of each band, in dB.
+    pub low_db: f32,
+    pub mid_db: f32,
+    pub high_db: f32,
+}
+
+impl Default for OttFx {
+    fn default() -> Self {
+        Self {
+            on: false,
+            depth: 0.3,
+            time: 1.0,
+            low_db: 0.0,
+            mid_db: 0.0,
+            high_db: 0.0,
+        }
+    }
+}
+
+impl OttFx {
+    pub fn sanitize(&mut self) {
+        self.depth = finite_or(self.depth, 0.3).clamp(0.0, 1.0);
+        self.time = finite_or(self.time, 1.0).clamp(OTT_MIN_TIME, OTT_MAX_TIME);
+        for gain in [&mut self.low_db, &mut self.mid_db, &mut self.high_db] {
+            *gain = finite_or(*gain, 0.0).clamp(-OTT_MAX_GAIN_DB, OTT_MAX_GAIN_DB);
+        }
+    }
+}
+
 fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() {
         value

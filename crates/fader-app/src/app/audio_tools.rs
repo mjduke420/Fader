@@ -297,6 +297,12 @@ impl FaderApp {
                     }
                     self.view.show_rack = true;
                 }
+                EditorAction::Break(slices) => {
+                    let (total, rate) = editor.length();
+                    let cuts: Vec<usize> = slices.iter().map(|s| s.start).collect();
+                    let seconds = total as f64 / f64::from(rate.max(1));
+                    self.add_break(&editor.path, &cuts, total, seconds);
+                }
                 EditorAction::Replace { parts, from_top } => {
                     if self.replace_audio(&mut editor, &parts, from_top, &chops) {
                         open = false;

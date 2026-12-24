@@ -48,6 +48,8 @@ pub struct Voice {
     /// Frames until release; `None` while a live key is held.
     hold: Option<u32>,
     pos: f64,
+    /// The part of the sample it plays, in frames.
+    span: (f64, f64),
     /// Where each oscillator is, for each copy unison plays.
     phase: [[f32; 3]; COPIES],
     env: f32,
@@ -131,6 +133,7 @@ impl Voice {
             delay: 0,
             hold: None,
             pos: 0.0,
+            span: (0.0, 0.0),
             phase: [[0.0; 3]; COPIES],
             env: 0.0,
             stage: Stage::Attack,
@@ -167,6 +170,7 @@ impl Voice {
             delay: note.delay,
             hold: note.hold,
             pos: 0.0,
+            span: (0.0, 0.0),
             // Spread the starting phases so stacked oscillators do not cancel.
             phase: std::array::from_fn(|copy| starting_phases(seed, copy)),
             env: 0.0,

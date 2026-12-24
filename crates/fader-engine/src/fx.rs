@@ -4,11 +4,15 @@
 
 mod amp;
 mod dynamics;
+mod ott;
+mod saturate;
 
 use crate::svf::Svf;
 use amp::AmpState;
 use dynamics::{DuckState, LimiterState};
 use fader_core::{CrushFx, DuckFx, EqBand, EqFx, EqShape, FilterFx, LimiterFx, TrackFx, EQ_BANDS};
+use ott::OttState;
+use saturate::SaturatorState;
 use std::f32::consts::PI;
 
 const MAX_DELAY_SECONDS: usize = 2;
@@ -180,6 +184,8 @@ pub struct FxState {
     /// How far through the current held sample the crusher is, 0..1.
     crush_phase: f32,
     crush_hold: [f32; 2],
+    saturate: SaturatorState,
+    ott: OttState,
     delay: Vec<f32>,
     delay_pos: usize,
     reverb: Reverb,
@@ -196,6 +202,8 @@ impl FxState {
             filter: [[0.0; 2]; 2],
             crush_phase: 1.0,
             crush_hold: [0.0; 2],
+            saturate: SaturatorState::default(),
+            ott: OttState::new(),
             delay: vec![0.0; delay_frames.max(2) * 2],
             delay_pos: 0,
             reverb: Reverb::new(rate),
@@ -223,8 +231,18 @@ impl FxState {
             self.crush_phase = 1.0;
             self.crush_hold = [0.0; 2];
         }
+        if fx.saturate.on {
+            self.saturate.process(&fx.saturate, buf);
+        } else {
+            self.saturate.reset();
+        }
         if fx.filter.on {
             self.filter(&fx.filter, rate, buf);
+        }
+        if fx.ott.on {
+            self.ott.process(&fx.ott, rate, buf);
+        } else {
+            self.ott.reset();
         }
         if fx.delay.on {
             let seconds = fx.delay.steps as f32 * 15.0 / bpm.max(1.0);

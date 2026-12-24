@@ -1,11 +1,11 @@
 //! The playlist: patterns arranged on tracks along a bar timeline.
-//! Click to place the current pattern, drag to move a clip, right-click a
+//! Click to place the current pattern, drag a sample in, drag to move a clip, right-click a
 //! clip to rename, edit, split or delete it, right-click a track to name it, and
 //! click the ruler to move the playhead. Clips take the colour of the rack
 //! channel they play.
 
 use crate::app::{edit_audio_menu, FaderApp};
-use crate::{automation_clips, gauges, theme, widgets};
+use crate::{audio_clips, automation_clips, gauges, theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect, RichText, Sense,
 };
@@ -31,6 +31,8 @@ pub struct PlaylistState {
     drag: Option<(usize, i64)>,
     /// The automation clip or point being dragged.
     pub auto_drag: Option<automation_clips::Drag>,
+    /// The recording being moved or trimmed.
+    pub audio_drag: Option<audio_clips::Drag>,
     /// What the open right-click menu is about.
     menu: Option<Menu>,
     /// A drag that began on an empty spot, painting the current pattern.
@@ -41,6 +43,8 @@ pub struct PlaylistState {
 enum Menu {
     Clip(usize),
     Automation(usize),
+    /// A recording, and the tick clicked on.
+    Audio(usize, u32),
     Track(usize),
 }
 
@@ -85,7 +89,7 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         .get(app.view.pattern)
         .map_or("", |p| p.name.as_str());
     let hint = format!(
-        "Click or drag across empty bars to paint \"{pattern}\" · drag a clip to move it · right-click for more"
+        "Click or drag across empty bars to paint \"{pattern}\" · drag in samples · drag a clip to move it · right-click for more"
     );
     ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
     egui::ScrollArea::both()
@@ -188,7 +192,9 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
             CLIP_TEXT,
         );
     }
+    audio_clips::draw(app, ui, &painter, grid);
     automation_clips::draw(ui, &painter, &app.project, grid);
+    audio_clips::accept_drop(app, ui, grid);
     if app.is_playing() && app.view.song_mode && !app.view.live {
         let tick = app.shared.tick.load(Ordering::Relaxed);
         let x = grid.origin.x + tick as f32 / TICKS_PER_BAR as f32 * BAR_WIDTH;
@@ -201,6 +207,12 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
 fn clip_fits(project: &Project, pattern: usize, track: usize, bar: u32) -> bool {
     let bars = |p: usize| project.patterns.get(p).map_or(1, |p| p.bars.max(1));
     let (start, end) = (bar, bar + bars(pattern));
+    let clear = |c: &fader_core::AudioClip| {
+        c.end() <= start * TICKS_PER_BAR || c.start >= end * TICKS_PER_BAR
+    };
+    if !project.audio.iter().filter(|c| c.track == track).all(clear) {
+        return false;
+    }
     project
         .clips
         .iter()
@@ -231,6 +243,9 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
         }
         return;
     }
+    if audio_clips::interact(app, ui, response, grid) {
+        return;
+    }
     if response.clicked() {
         if let Some(point) = pointer.filter(in_grid) {
             let bar = grid.bar(point.x).max(0) as u32;
@@ -247,6 +262,9 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
         app.playlist.menu = pointer.filter(|p| p.y >= grid.origin.y).map(|point| {
             if let Some(index) = automation_clips::clip_at(&app.project, grid, point) {
                 Menu::Automation(index)
+            } else if let Some(index) = audio_clips::clip_at(&app.project, grid, point) {
+                let along = (point.x - grid.origin.x) / BAR_WIDTH * TICKS_PER_BAR as f32;
+                Menu::Audio(index, along.max(0.0) as u32)
             } else if let Some(index) = grid.hit(&app.project, point) {
                 Menu::Clip(index)
             } else {
@@ -320,6 +338,12 @@ fn context_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
             ui.label(app.project.auto_label(app.project.automation[index].target));
             if ui.button("Delete automation").clicked() {
                 app.project.automation.remove(index);
+                app.playlist.menu = None;
+                ui.close_menu();
+            }
+        }
+        Some(Menu::Audio(index, tick)) if index < app.project.audio.len() => {
+            if audio_clips::menu(app, ui, index, tick) {
                 app.playlist.menu = None;
                 ui.close_menu();
             }

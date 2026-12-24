@@ -2,6 +2,7 @@
 
 mod app;
 mod audio;
+mod audio_clips;
 mod automation_clips;
 mod browser;
 mod config;
@@ -28,6 +29,7 @@ mod plugins;
 mod rack;
 mod recorder;
 mod sample_editor;
+mod stretcher;
 mod theme;
 mod toolbar;
 mod voice;

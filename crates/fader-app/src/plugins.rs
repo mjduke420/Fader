@@ -23,6 +23,8 @@ pub enum Pick {
     /// The Forge Amp with the preset at this index of `AmpFx::presets`.
     Amp(usize),
     Crusher,
+    Saturator,
+    Ott,
     Delay,
     Reverb,
     Eq,
@@ -172,6 +174,16 @@ pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
                     Pick::Crusher,
                     "Bitcrusher",
                     "Fewer bits and a lower rate: lo-fi grit",
+                ),
+                (
+                    Pick::Saturator,
+                    "Saturator",
+                    "Warm, hard or folding drive, for weight and bite",
+                ),
+                (
+                    Pick::Ott,
+                    "OTT",
+                    "Three-band squash, up and down: dense, bright EDM and dubstep sounds",
                 ),
                 (Pick::Delay, "Delay", "Tempo-synced echoes"),
                 (Pick::Reverb, "Reverb", "Room and hall ambience"),
@@ -332,6 +344,14 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
         Pick::Crusher => {
             fx.crush.on = true;
             "Bitcrusher".into()
+        }
+        Pick::Saturator => {
+            fx.saturate.on = true;
+            "Saturator".into()
+        }
+        Pick::Ott => {
+            fx.ott.on = true;
+            "OTT".into()
         }
         Pick::Delay => {
             fx.delay.on = true;

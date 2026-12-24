@@ -11,6 +11,7 @@ use fader_core::{
     TICKS_PER_BAR,
 };
 
+mod clips;
 mod deck;
 mod live;
 mod plugins;
@@ -49,6 +50,10 @@ const MIDI_MOD_WHEEL: u8 = 1;
 pub struct Snapshot {
     project: Project,
     samples: Vec<Option<Arc<Sample>>>,
+    /// The decoded recording of each audio clip, by its place.
+    audio: Vec<Option<Arc<Sample>>>,
+    /// How much faster each channel's sample is read to stay in time.
+    pace: Vec<f32>,
     /// Inserts in mixing order: each before the track it plays into.
     order: Vec<usize>,
     /// Where every automated control sits when no curve is moving it.
@@ -60,6 +65,12 @@ impl Snapshot {
     pub fn new(mut project: Project, mut samples: Vec<Option<Arc<Sample>>>) -> Self {
         project.sanitize();
         samples.resize(project.channels.len(), None);
+        let pace = project
+            .channels
+            .iter()
+            .zip(&samples)
+            .map(|(channel, sample)| pace(channel, sample.as_deref(), project.bpm))
+            .collect();
         let order = project.mixer_order();
         let base = project
             .automation
@@ -69,14 +80,24 @@ impl Snapshot {
         Self {
             project,
             samples,
+            audio: Vec::new(),
+            pace,
             order,
             base,
         }
     }
 
+    /// With the decoded recording of each audio clip on the playlist.
+    /// Stretched copies are played as long as they are; one not stretched
+    /// (yet) for the tempo still keeps time, but not its pitch.
+    pub fn with_audio(mut self, audio: Vec<Option<Arc<Sample>>>) -> Self {
+        self.audio = audio;
+        self
+    }
+
     /// The same samples with another version of the project.
     pub fn with_project(self, project: Project) -> Self {
-        Self::new(project, self.samples)
+        Self::new(project, self.samples).with_audio(self.audio)
     }
 
     /// Puts every automated control back where the user left it.
@@ -90,6 +111,20 @@ impl Snapshot {
     pub fn project(&self) -> &Project {
         &self.project
     }
+}
+
+/// How much faster than its own speed a channel's sample must be read to
+/// last as long as it should: for one that follows the tempo, what its copy's
+/// stretching has not already done, and its tuning, which should not count.
+fn pace(channel: &fader_core::Channel, sample: Option<&Sample>, bpm: f32) -> f32 {
+    let (Instrument::Sampler(params), Some(sample)) = (&channel.instrument, sample) else {
+        return 1.0;
+    };
+    let wanted = fader_core::stretch_for(params.follow_bpm, params.tune, bpm);
+    if params.follow_bpm <= 0.0 || (sample.stretch - wanted).abs() < 1e-9 {
+        return 1.0;
+    }
+    (sample.stretch / wanted) as f32
 }
 
 pub enum Command {
@@ -310,6 +345,8 @@ pub struct Engine {
     take: TakeRecorder,
     /// The line inside this block that a take may start on.
     take_line: Option<Line>,
+    /// The song tick the recordings on the playlist carry on from.
+    clips_next: Option<f64>,
     /// Plugins playing channels. Allocated at full size, and boxed, so the
     /// audio thread only moves pointers.
     #[allow(clippy::vec_box)]
@@ -364,6 +401,7 @@ impl Engine {
             monitor: true,
             take: TakeRecorder::new(),
             take_line: None,
+            clips_next: None,
             plugins: Self::plugin_slots(),
         };
         engine.grow_fx(MIXER_TRACKS);
@@ -625,6 +663,7 @@ impl Engine {
         }
         self.beat_hit = None;
         self.take_line = None;
+        let song_at = automating.then_some(self.pos);
         if self.playing {
             if automating {
                 self.snap.project.apply_automation(self.pos);
@@ -637,6 +676,7 @@ impl Engine {
         for bus in &mut self.bus {
             bus[..frames * 2].fill(0.0);
         }
+        self.render_clips(frames, song_at);
         self.render_voices(frames);
         self.render_plugins(frames);
         self.render_preview(frames);
@@ -774,6 +814,7 @@ impl Engine {
                 0
             };
             let ratio = if voice.live { live_ratio } else { 1.0 };
+            let ratio = ratio * snap.pace.get(voice.channel).copied().unwrap_or(1.0);
             let Some(deck) = voice.deck.map(usize::from).filter(|&d| d < DECKS) else {
                 let bus = &mut self.bus[track];
                 voice.render(
@@ -1009,6 +1050,8 @@ pub fn render_with_plugins(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_audio;
 #[cfg(test)]
 mod tests_drums;
 #[cfg(test)]

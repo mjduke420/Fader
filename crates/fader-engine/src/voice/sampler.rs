@@ -35,8 +35,19 @@ impl Voice {
         let last = (frames - 1) as f64;
         if !self.primed {
             self.prime(p, last);
+            if !self.active {
+                return;
+            }
         }
-        let semitones = f64::from(self.pitch) - f64::from(p.root) + f64::from(p.tune);
+        // A slice's key says which one it is, not how high to play it.
+        let key = if p.slices.is_empty() {
+            f64::from(self.pitch) - f64::from(p.root)
+        } else {
+            0.0
+        };
+        let (low, high) = self.span;
+        let sliced = high < last;
+        let semitones = key + f64::from(p.tune);
         let speed = (f64::from(s.rate) / f64::from(rate)) * 2f64.powf(semitones / 12.0);
         let step = if p.reverse { -speed } else { speed };
         let attack = 1.0 / (p.attack.max(1e-4) * rate);
@@ -53,7 +64,7 @@ impl Voice {
             if !self.gate() {
                 continue;
             }
-            if self.pos < 0.0 || self.pos >= last {
+            if self.pos < low || self.pos >= high {
                 self.active = false;
                 return;
             }
@@ -65,7 +76,12 @@ impl Voice {
             let d = &s.data;
             let l = d[index * 2] + (d[index * 2 + 2] - d[index * 2]) * t;
             let r = d[index * 2 + 1] + (d[index * 2 + 3] - d[index * 2 + 1]) * t;
-            let level = self.env * self.cut_level;
+            let mut level = self.env * self.cut_level;
+            if sliced {
+                // Cut in the middle of the sound: fade the last of it.
+                let left = (high - self.pos) / (speed * f64::from(CUT_FADE * rate));
+                level *= left.min(1.0) as f32;
+            }
             frame[0] += l * gains.now.0 * level;
             frame[1] += r * gains.now.1 * level;
             self.pos += step;
@@ -75,12 +91,18 @@ impl Voice {
     /// Sets where reading starts and how the envelope begins.
     fn prime(&mut self, p: &SamplerParams, last: f64) {
         self.primed = true;
-        let offset = f64::from(p.start.clamp(0.0, 0.99)) * last;
+        let Some(span) = slice_span(p, self.pitch, last) else {
+            self.active = false;
+            return;
+        };
+        self.span = span;
+        let (low, high) = span;
+        let offset = f64::from(p.start.clamp(0.0, 0.99)) * (high - low);
         self.pos = if p.reverse {
             // Just inside the end, so the frame read ahead is still there.
-            (last - offset).min(last - 1e-6)
+            (high - offset).min(high - 1e-6)
         } else {
-            offset
+            low + offset
         };
         if p.attack > 0.0 {
             self.env = 0.0;
@@ -142,4 +164,18 @@ impl Voice {
         }
         !finished
     }
+}
+
+/// The part of the sample a key plays: all of it, or its slice of a break.
+/// `None` for a key with no slice.
+fn slice_span(p: &SamplerParams, key: u8, last: f64) -> Option<(f64, f64)> {
+    if p.slices.is_empty() {
+        return Some((0.0, last));
+    }
+    let index = usize::from(key.checked_sub(p.root)?);
+    // On a whole frame, so a slice sounds just as it does in the break.
+    let frame = |s: f32| (f64::from(s) * (last + 1.0)).round().min(last);
+    let start = frame(*p.slices.get(index)?);
+    let end = p.slices.get(index + 1).map_or(last, |&s| frame(s));
+    Some((start, end))
 }

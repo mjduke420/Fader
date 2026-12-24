@@ -13,7 +13,7 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut browse = false;
     let mut automate = None;
     let mut problem = None;
-    let selected = app.view.selected;
+    let (selected, bpm) = (app.view.selected, app.project.bpm);
     let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
         ui.label("No channel selected.");
         return;
@@ -25,7 +25,7 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     ui.separator();
     match &mut channel.instrument {
         Instrument::Sampler(params) => {
-            browse = instruments::sampler(ui, params, selected, &mut automate);
+            browse = instruments::sampler(ui, params, selected, bpm, &mut automate);
         }
         Instrument::Synth(params) => instruments::synth(ui, params, selected, &mut automate),
         Instrument::Bass(params) => instruments::bass(ui, params, selected, &mut automate),

@@ -78,9 +78,15 @@ impl Project {
         let Instrument::Sampler(params) = &self.channels[channel].instrument else {
             return None;
         };
-        let semitones = f64::from(note.pitch) - f64::from(params.root) + f64::from(params.tune);
+        // One that follows the tempo keeps its length whatever it is tuned to.
+        let (tune, bpm) = if params.follow_bpm > 0.0 {
+            (0.0, params.follow_bpm)
+        } else {
+            (params.tune, self.bpm)
+        };
+        let semitones = f64::from(note.pitch) - f64::from(params.root) + f64::from(tune);
         let speed = f64::from(rate) * 2f64.powf(semitones / 12.0);
-        let per_tick = speed * 60.0 / (f64::from(self.bpm) * f64::from(PPQ));
+        let per_tick = speed * 60.0 / (f64::from(bpm) * f64::from(PPQ));
         let first = f64::from(params.start) * total.saturating_sub(1) as f64;
         let room = self.pattern_ticks(pattern).saturating_sub(note.start);
         let most = if params.one_shot {
@@ -281,9 +287,22 @@ mod tests {
         // An octave up, the same file goes by in half the time.
         if let Instrument::Sampler(params) = &mut p.channels[channel].instrument {
             params.tune = 12.0;
+            params.follow_bpm = 0.0;
         }
         let cuts = p.place_audio(pattern, channel, &[96_000..144_000], RATE, 192_000);
         assert_eq!(cuts.unwrap()[0].start, 2 * PPQ);
+    }
+
+    #[test]
+    fn a_vocal_that_follows_the_tempo_is_cut_in_the_same_place_at_any() {
+        let (mut p, pattern, channel) = sung();
+        let parts = [48_000..120_000];
+        let before = p.place_audio(pattern, channel, &parts, RATE, 192_000);
+        p.bpm = 90.0;
+        assert_eq!(
+            p.place_audio(pattern, channel, &parts, RATE, 192_000),
+            before
+        );
     }
 
     #[test]

@@ -460,6 +460,7 @@ mod tests {
         let click = Arc::new(Sample {
             data: vec![0.9; 200],
             rate: 48_000,
+            stretch: 1.0,
         });
         let (out, mut handle) = crate::audio::start(Arc::new(Shared::new()));
         let out = out.expect("an audio output");
