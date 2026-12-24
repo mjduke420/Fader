@@ -4,7 +4,7 @@
 use crate::describe::describe;
 use crate::protocol::{NewInstrument, NoteSpec, Op};
 use fader_core::{
-    library, Channel, MixTrack, Note, Pattern, Project, MAX_BPM, MAX_CHANNELS, MAX_CLIPS,
+    library, presets, Channel, MixTrack, Note, Pattern, Project, MAX_BPM, MAX_CHANNELS, MAX_CLIPS,
     MAX_NOTES_PER_CHANNEL, MAX_PATTERN_BARS, MIN_BPM, PLAYLIST_TRACKS, STEPS_PER_BAR,
     TICKS_PER_STEP,
 };
@@ -191,14 +191,40 @@ fn check_index(what: &str, index: usize, count: usize) -> Result<(), String> {
     }
 }
 
+/// A preset's channel under the name asked for, or what there is to pick.
+fn named(
+    name: &str,
+    channel: Option<Channel>,
+    presets: impl Iterator<Item = &'static str>,
+) -> Result<Channel, String> {
+    let mut channel = channel.ok_or_else(|| {
+        let presets: Vec<_> = presets.collect();
+        format!("no such preset; there are {}", presets.join(", "))
+    })?;
+    channel.name = name.into();
+    Ok(channel)
+}
+
 fn new_channel(
     name: &str,
     instrument: &NewInstrument,
     library: &[PathBuf],
 ) -> Result<Channel, String> {
     Ok(match instrument {
-        NewInstrument::Synth => Channel::synth(name),
-        NewInstrument::Bass => Channel::bass(name),
+        NewInstrument::Synth { preset: None } => Channel::synth(name),
+        NewInstrument::Bass { preset: None } => Channel::bass(name),
+        NewInstrument::Synth {
+            preset: Some(preset),
+        } => {
+            let names = presets::synth_presets().into_iter().map(|p| p.0);
+            named(name, presets::synth_channel(preset), names)?
+        }
+        NewInstrument::Bass {
+            preset: Some(preset),
+        } => {
+            let names = presets::bass_presets().into_iter().map(|p| p.0);
+            named(name, presets::bass_channel(preset), names)?
+        }
         NewInstrument::Sampler { sound, path } => {
             let path = match (sound, path) {
                 (Some(sound), _) => kit_path(sound, library)?,

@@ -757,6 +757,7 @@ impl Engine {
         let vibrato = (self.vibrato_phase * std::f32::consts::TAU).sin() * VIBRATO_DEPTH;
         let live_ratio = 2f32.powf((self.bend + self.modulation * vibrato) / 12.0);
         let tracks = self.fx.len().min(snap.project.mixer.len());
+        let bpm = snap.project.bpm;
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let Some(channel) = snap.project.channels.get(voice.channel) else {
                 voice.active = false;
@@ -775,14 +776,21 @@ impl Engine {
             let ratio = if voice.live { live_ratio } else { 1.0 };
             let Some(deck) = voice.deck.map(usize::from).filter(|&d| d < DECKS) else {
                 let bus = &mut self.bus[track];
-                voice.render(channel, sample, self.rate, ratio, &mut bus[..frames * 2]);
+                voice.render(
+                    channel,
+                    sample,
+                    self.rate,
+                    bpm,
+                    ratio,
+                    &mut bus[..frames * 2],
+                );
                 continue;
             };
             // A deck's note: through the deck's filter and gain, then into
             // its insert as usual and out to the deck's sends.
             let scratch = &mut self.scratch[..frames * 2];
             scratch.fill(0.0);
-            voice.render(channel, sample, self.rate, ratio, scratch);
+            voice.render(channel, sample, self.rate, bpm, ratio, scratch);
             if let Some(filter) = &self.deck_filter[deck] {
                 filter.run(&mut voice.deck_filter, scratch);
             }

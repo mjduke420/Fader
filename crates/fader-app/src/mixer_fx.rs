@@ -10,8 +10,9 @@ use fader_core::dynamics::{
     LIMITER_MIN_CEILING_DB, LIMITER_MIN_RELEASE,
 };
 use fader_core::{
-    AmpFx, DuckFx, LimiterFx, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF, AMP_LEVEL_MAX, AMP_LEVEL_MIN,
-    AMP_TONE_RANGE, CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
+    AmpFx, AutoTarget, DuckFx, FilterKind, FxParam, LimiterFx, TrackFx, AMP_GATE_MAX, AMP_GATE_OFF,
+    AMP_LEVEL_MAX, AMP_LEVEL_MIN, AMP_TONE_RANGE, CRUSH_MAX_BITS, CRUSH_MAX_RATE, CRUSH_MIN_BITS,
+    CRUSH_MIN_RATE,
 };
 
 const EQ_WINDOW_SIZE: [f32; 2] = [680.0, 400.0];
@@ -51,12 +52,26 @@ impl FxKind {
         match self {
             FxKind::Amp => crate::plugins::AMP_NAME,
             FxKind::Eq => "Parametric EQ",
-            FxKind::Filter => "Low-pass filter",
+            FxKind::Filter => "Filter",
             FxKind::Crush => "Bitcrusher",
             FxKind::Delay => "Delay",
             FxKind::Reverb => "Reverb",
             FxKind::Duck => "Ducker",
             FxKind::Limiter => "Limiter",
+        }
+    }
+
+    /// Its on/off switch, as automation knows it.
+    fn on_param(self) -> FxParam {
+        match self {
+            FxKind::Amp => FxParam::AmpOn,
+            FxKind::Eq => FxParam::EqOn,
+            FxKind::Filter => FxParam::FilterOn,
+            FxKind::Crush => FxParam::CrushOn,
+            FxKind::Delay => FxParam::DelayOn,
+            FxKind::Reverb => FxParam::ReverbOn,
+            FxKind::Duck => FxParam::DuckOn,
+            FxKind::Limiter => FxParam::LimiterOn,
         }
     }
 
@@ -86,7 +101,9 @@ impl FxKind {
                     .count();
                 format!("{moved} of {} bands", fx.eq.bands.len())
             }
-            FxKind::Filter => format!("{:.0} Hz", fx.filter.cutoff),
+            FxKind::Filter => {
+                format!("{} {:.0} Hz", fx.filter.kind.label(), fx.filter.cutoff)
+            }
             FxKind::Crush => format!("{:.0} bits", fx.crush.bits),
             FxKind::Delay => format!("{} steps", fx.delay.steps),
             FxKind::Reverb => format!("mix {:.0}%", fx.reverb.mix * 100.0),
@@ -138,6 +155,25 @@ pub fn list(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Gives the controls of one track's effects their "Automate" menus, and
+/// remembers what was asked for.
+pub struct Automate {
+    track: usize,
+    wanted: Option<AutoTarget>,
+}
+
+impl Automate {
+    pub fn menu(&mut self, response: &egui::Response, param: FxParam) {
+        let target = AutoTarget::Fx(self.track, param);
+        widgets::automate_menu(response, target, &mut self.wanted);
+    }
+
+    fn slide(&mut self, ui: &mut egui::Ui, slider: Slider, param: FxParam) -> egui::Response {
+        let target = AutoTarget::Fx(self.track, param);
+        widgets::automated(ui, slider, target, &mut self.wanted)
+    }
+}
+
 /// Every open effect window, each for the track it was opened on.
 pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
     let open = std::mem::take(&mut app.view.fx_windows);
@@ -148,11 +184,16 @@ pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
         .map(|c| c.name.clone())
         .collect();
     let mut still_open = Vec::with_capacity(open.len());
+    let mut wanted = None;
     for (track, kind) in open {
         let Some(settings) = app.project.mixer.get_mut(track) else {
             continue;
         };
         let mut keep = true;
+        let mut automate = Automate {
+            track,
+            wanted: None,
+        };
         let title = format!("{} · {}", kind.title(), settings.name);
         let mut window = egui::Window::new(title)
             .id(egui::Id::new(("fx_window", track, kind)))
@@ -165,74 +206,100 @@ pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
         };
         window.show(ctx, |ui| {
             ui.push_id(("fx", track, kind), |ui| {
-                controls(ui, kind, &mut settings.fx, &channels)
+                controls(ui, kind, &mut settings.fx, &channels, &mut automate)
             });
         });
+        wanted = wanted.or(automate.wanted);
         if keep {
             still_open.push((track, kind));
         }
     }
     app.view.fx_windows = still_open;
+    if let Some(target) = wanted {
+        app.automate(target);
+    }
 }
 
-fn controls(ui: &mut egui::Ui, kind: FxKind, fx: &mut TrackFx, channels: &[String]) {
-    ui.checkbox(kind.switch(fx), "On");
+fn controls(
+    ui: &mut egui::Ui,
+    kind: FxKind,
+    fx: &mut TrackFx,
+    channels: &[String],
+    auto: &mut Automate,
+) {
+    let switch = ui.checkbox(kind.switch(fx), "On");
+    auto.menu(&switch, kind.on_param());
     let on = *kind.switch(fx);
     ui.add_enabled_ui(on, |ui| match kind {
-        FxKind::Amp => amp_controls(ui, &mut fx.amp),
+        FxKind::Amp => amp_controls(ui, &mut fx.amp, auto),
         FxKind::Eq => {
             let room = ui.available_size();
             let graph = vec2(room.x, (room.y - EQ_ROWS_HEIGHT).max(120.0));
-            eq_editor::show(ui, &mut fx.eq, graph);
+            eq_editor::show(ui, &mut fx.eq, graph, auto);
         }
         FxKind::Filter => {
-            ui.add(
-                Slider::new(&mut fx.filter.cutoff, 40.0..=18_000.0)
-                    .logarithmic(true)
-                    .suffix(" Hz")
-                    .text("Cutoff"),
-            );
-            ui.add(Slider::new(&mut fx.filter.resonance, 0.0..=1.0).text("Resonance"));
+            ui.horizontal(|ui| {
+                for kind in FilterKind::ALL {
+                    ui.selectable_value(&mut fx.filter.kind, kind, kind.label());
+                }
+            });
+            let cutoff = widgets::slider(ui, &mut fx.filter.cutoff, 40.0..=18_000.0)
+                .logarithmic(true)
+                .suffix(" Hz")
+                .text("Cutoff");
+            auto.slide(ui, cutoff, FxParam::FilterCutoff);
+            let resonance =
+                widgets::slider(ui, &mut fx.filter.resonance, 0.0..=1.0).text("Resonance");
+            auto.slide(ui, resonance, FxParam::FilterResonance);
         }
         FxKind::Crush => {
             let crush = &mut fx.crush;
-            ui.add(
-                Slider::new(&mut crush.bits, CRUSH_MIN_BITS..=CRUSH_MAX_BITS)
-                    .fixed_decimals(1)
-                    .text("Bits"),
-            );
-            ui.add(
-                Slider::new(&mut crush.rate, CRUSH_MIN_RATE..=CRUSH_MAX_RATE)
-                    .logarithmic(true)
-                    .fixed_decimals(0)
-                    .suffix(" Hz")
-                    .text("Rate"),
-            );
-            ui.add(Slider::new(&mut crush.mix, 0.0..=1.0).text("Mix"));
+            let bits = widgets::slider(ui, &mut crush.bits, CRUSH_MIN_BITS..=CRUSH_MAX_BITS)
+                .fixed_decimals(1)
+                .text("Bits");
+            auto.slide(ui, bits, FxParam::CrushBits);
+            let rate = widgets::slider(ui, &mut crush.rate, CRUSH_MIN_RATE..=CRUSH_MAX_RATE)
+                .logarithmic(true)
+                .fixed_decimals(0)
+                .suffix(" Hz")
+                .text("Rate");
+            auto.slide(ui, rate, FxParam::CrushRate);
+            let mix = widgets::slider(ui, &mut crush.mix, 0.0..=1.0).text("Mix");
+            auto.slide(ui, mix, FxParam::CrushMix);
         }
         FxKind::Delay => {
             let delay = &mut fx.delay;
-            ui.add(
-                Slider::new(&mut delay.steps, 1..=16)
-                    .suffix(" steps")
-                    .text("Time"),
-            );
-            ui.add(Slider::new(&mut delay.feedback, 0.0..=0.9).text("Feedback"));
-            ui.add(Slider::new(&mut delay.mix, 0.0..=1.0).text("Mix"));
+            let time = widgets::slider(ui, &mut delay.steps, 1..=16)
+                .suffix(" steps")
+                .text("Time");
+            auto.slide(ui, time, FxParam::DelayTime);
+            let feedback = widgets::slider(ui, &mut delay.feedback, 0.0..=0.9).text("Feedback");
+            auto.slide(ui, feedback, FxParam::DelayFeedback);
+            let mix = widgets::slider(ui, &mut delay.mix, 0.0..=1.0).text("Mix");
+            auto.slide(ui, mix, FxParam::DelayMix);
         }
         FxKind::Reverb => {
             let reverb = &mut fx.reverb;
-            ui.add(Slider::new(&mut reverb.size, 0.0..=1.0).text("Size"));
-            ui.add(Slider::new(&mut reverb.damp, 0.0..=1.0).text("Damping"));
-            ui.add(Slider::new(&mut reverb.mix, 0.0..=1.0).text("Mix"));
+            for (value, label, param) in [
+                (&mut reverb.size, "Size", FxParam::ReverbSize),
+                (&mut reverb.damp, "Damping", FxParam::ReverbDamp),
+                (&mut reverb.mix, "Mix", FxParam::ReverbMix),
+            ] {
+                auto.slide(ui, widgets::slider(ui, value, 0.0..=1.0).text(label), param);
+            }
         }
-        FxKind::Duck => duck_controls(ui, &mut fx.duck, channels),
-        FxKind::Limiter => limiter_controls(ui, &mut fx.limiter),
+        FxKind::Duck => duck_controls(ui, &mut fx.duck, channels, auto),
+        FxKind::Limiter => limiter_controls(ui, &mut fx.limiter, auto),
     });
+    ui.label(
+        RichText::new("Right-click a control to automate it.")
+            .color(theme::TEXT_DIM)
+            .small(),
+    );
 }
 
 /// The ducker: what triggers it, how deep, and how it comes back up.
-fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String]) {
+fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String], auto: &mut Automate) {
     let name = |source: Option<usize>| match source {
         None => "Every beat".to_string(),
         Some(c) => channels.get(c).map_or_else(
@@ -257,15 +324,16 @@ fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String]) {
         "Pick the kick: the track dips each time it plays, even if the kick itself is \
          muted on the mixer. Every beat pumps in time without one",
     );
-    ui.add(Slider::new(&mut duck.depth, 0.0..=1.0).text("Depth"));
-    ui.add(
-        Slider::new(&mut duck.release, DUCK_MIN_RELEASE..=DUCK_MAX_RELEASE)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Release"),
-    )
-    .on_hover_text("How long it takes to come back up");
-    ui.add(Slider::new(&mut duck.shape, 0.0..=1.0).text("Shape"))
+    let depth = widgets::slider(ui, &mut duck.depth, 0.0..=1.0).text("Depth");
+    auto.slide(ui, depth, FxParam::DuckDepth);
+    let release = widgets::slider(ui, &mut duck.release, DUCK_MIN_RELEASE..=DUCK_MAX_RELEASE)
+        .logarithmic(true)
+        .suffix(" s")
+        .text("Release");
+    auto.slide(ui, release, FxParam::DuckRelease)
+        .on_hover_text("How long it takes to come back up");
+    let shape = widgets::slider(ui, &mut duck.shape, 0.0..=1.0).text("Shape");
+    auto.slide(ui, shape, FxParam::DuckShape)
         .on_hover_text("Higher stays down longer, then swells back: more pump");
     curve_preview(ui, duck);
 }
@@ -289,32 +357,27 @@ fn curve_preview(ui: &mut egui::Ui, duck: &DuckFx) {
 }
 
 /// The limiter: boost into it, the ceiling and how fast it recovers.
-fn limiter_controls(ui: &mut egui::Ui, limiter: &mut LimiterFx) {
-    ui.add(
-        Slider::new(&mut limiter.gain_db, 0.0..=LIMITER_MAX_GAIN_DB)
-            .suffix(" dB")
-            .text("Gain"),
-    )
-    .on_hover_text("Turns the sound up into the limiter: louder, with the peaks held down");
-    ui.add(
-        Slider::new(&mut limiter.ceiling_db, LIMITER_MIN_CEILING_DB..=0.0)
-            .suffix(" dB")
-            .text("Ceiling"),
-    )
-    .on_hover_text("No peak goes over this");
-    ui.add(
-        Slider::new(
-            &mut limiter.release,
-            LIMITER_MIN_RELEASE..=LIMITER_MAX_RELEASE,
-        )
+fn limiter_controls(ui: &mut egui::Ui, limiter: &mut LimiterFx, auto: &mut Automate) {
+    let gain = widgets::slider(ui, &mut limiter.gain_db, 0.0..=LIMITER_MAX_GAIN_DB)
+        .suffix(" dB")
+        .text("Gain");
+    auto.slide(ui, gain, FxParam::LimiterGain)
+        .on_hover_text("Turns the sound up into the limiter: louder, with the peaks held down");
+    let ceiling = widgets::slider(ui, &mut limiter.ceiling_db, LIMITER_MIN_CEILING_DB..=0.0)
+        .suffix(" dB")
+        .text("Ceiling");
+    auto.slide(ui, ceiling, FxParam::LimiterCeiling)
+        .on_hover_text("No peak goes over this");
+    let range = LIMITER_MIN_RELEASE..=LIMITER_MAX_RELEASE;
+    let release = widgets::slider(ui, &mut limiter.release, range)
         .logarithmic(true)
         .suffix(" s")
-        .text("Release"),
-    );
+        .text("Release");
+    auto.slide(ui, release, FxParam::LimiterRelease);
 }
 
 /// The guitar amp: gate, pedal, preamp, tone stack, power amp and cab.
-fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx) {
+fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx, auto: &mut Automate) {
     egui::ComboBox::from_id_salt("amp-preset")
         .selected_text("Preset")
         .width(110.0)
@@ -326,29 +389,35 @@ fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx) {
             }
         });
     ui.horizontal(|ui| {
-        widgets::knob(ui, &mut amp.boost, 0.0..=1.0, 0.0, "Boost");
-        widgets::knob(ui, &mut amp.gain, 0.0..=1.0, 0.5, "Gain");
-        widgets::knob(ui, &mut amp.presence, 0.0..=1.0, 0.4, "Presence");
+        for (value, default, label, param) in [
+            (&mut amp.boost, 0.0, "Boost", FxParam::AmpBoost),
+            (&mut amp.gain, 0.5, "Gain", FxParam::AmpGain),
+            (&mut amp.presence, 0.4, "Presence", FxParam::AmpPresence),
+        ] {
+            let knob = widgets::knob(ui, value, 0.0..=1.0, default, label);
+            auto.menu(&knob, param);
+        }
     });
     let tone = -AMP_TONE_RANGE..=AMP_TONE_RANGE;
-    for (value, label) in [
-        (&mut amp.bass, "Bass"),
-        (&mut amp.mid, "Mid"),
-        (&mut amp.treble, "Treble"),
+    for (value, label, param) in [
+        (&mut amp.bass, "Bass", FxParam::AmpBass),
+        (&mut amp.mid, "Mid", FxParam::AmpMid),
+        (&mut amp.treble, "Treble", FxParam::AmpTreble),
     ] {
-        ui.add(Slider::new(value, tone.clone()).suffix(" dB").text(label));
+        let slider = widgets::slider(ui, value, tone.clone())
+            .suffix(" dB")
+            .text(label);
+        auto.slide(ui, slider, param);
     }
-    ui.add(
-        Slider::new(&mut amp.gate, AMP_GATE_OFF..=AMP_GATE_MAX)
-            .suffix(" dB")
-            .text("Gate"),
-    )
-    .on_hover_text("Silences hiss below this level; all the way left is off");
-    ui.add(
-        Slider::new(&mut amp.level, AMP_LEVEL_MIN..=AMP_LEVEL_MAX)
-            .suffix(" dB")
-            .text("Level"),
-    );
+    let gate = widgets::slider(ui, &mut amp.gate, AMP_GATE_OFF..=AMP_GATE_MAX)
+        .suffix(" dB")
+        .text("Gate");
+    auto.slide(ui, gate, FxParam::AmpGate)
+        .on_hover_text("Silences hiss below this level; all the way left is off");
+    let level = widgets::slider(ui, &mut amp.level, AMP_LEVEL_MIN..=AMP_LEVEL_MAX)
+        .suffix(" dB")
+        .text("Level");
+    auto.slide(ui, level, FxParam::AmpLevel);
     ui.checkbox(&mut amp.cab, "4x12 cabinet");
 }
 
@@ -372,7 +441,7 @@ mod tests {
         fx.delay.steps = 3;
         fx.filter.cutoff = 2_000.0;
         assert_eq!(FxKind::Delay.summary(&fx), "3 steps");
-        assert_eq!(FxKind::Filter.summary(&fx), "2000 Hz");
+        assert_eq!(FxKind::Filter.summary(&fx), "Low-pass 2000 Hz");
         assert_eq!(FxKind::Duck.summary(&fx), "dips every beat");
         fx.duck.source = Some(0);
         assert_eq!(FxKind::Duck.summary(&fx), "dips on channel 1");

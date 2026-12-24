@@ -6,7 +6,7 @@ use crate::app::FaderApp;
 use crate::plugin_rack::PluginRack;
 use crate::theme;
 use eframe::egui::{self, RichText};
-use fader_core::{AmpFx, Channel};
+use fader_core::{presets, AmpFx, Channel};
 
 /// The guitar amp's name in the interface.
 pub const AMP_NAME: &str = "Forge Amp";
@@ -15,6 +15,9 @@ pub const AMP_NAME: &str = "Forge Amp";
 pub enum Pick {
     Synth,
     Bass,
+    /// The bass synth or the synth, with a preset's sound.
+    BassSound(&'static str),
+    SynthSound(&'static str),
     /// A Fader Kit instrument, by its kit name, played by the sampler.
     Kit(&'static str),
     /// The Forge Amp with the preset at this index of `AmpFx::presets`.
@@ -110,6 +113,18 @@ pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
             ) {
                 picks.push(Pick::Bass);
             }
+            for (preset, label, tip) in BASS_SOUNDS {
+                if entry(ui, label, tip) {
+                    picks.push(Pick::BassSound(preset));
+                }
+            }
+            if entry(
+                ui,
+                "Supersaw",
+                "The synth with seven wide, detuned voices: big EDM chords and leads",
+            ) {
+                picks.push(Pick::SynthSound("Supersaw"));
+            }
             for (kit_name, label, tip) in KIT_INSTRUMENTS {
                 if entry(ui, label, tip) {
                     picks.push(Pick::Kit(kit_name));
@@ -163,8 +178,8 @@ pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
                 (Pick::Eq, "Parametric EQ", "Five-band EQ"),
                 (
                     Pick::LowPass,
-                    "Low-pass filter",
-                    "Cut the highs, with resonance",
+                    "Filter",
+                    "Low-pass, high-pass, band-pass or notch, with resonance",
                 ),
                 (
                     Pick::Duck,
@@ -184,6 +199,25 @@ pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
         });
     picks
 }
+
+/// Bass synth sounds offered in the Plugins list: preset, label, tip.
+const BASS_SOUNDS: [(&str, &str, &str); 3] = [
+    (
+        "808",
+        "808 bass",
+        "A booming sine with a punch at the front; overlap notes to slide",
+    ),
+    (
+        "Reese",
+        "Reese bass",
+        "Wide, slowly moving detuned saws, for drum and bass",
+    ),
+    (
+        "Wobble",
+        "Wobble bass",
+        "The filter opens and shuts in time; automate LFO 1 speed to change it",
+    ),
+];
 
 /// Fader Kit instruments offered in the Plugins list: kit name, label, tip.
 const KIT_INSTRUMENTS: [(&str, &str, &str); 3] = [
@@ -241,6 +275,18 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
     match pick {
         Pick::Synth => return added(app, Channel::synth("Synth")),
         Pick::Bass => return added(app, Channel::bass("Bass")),
+        Pick::BassSound(preset) => {
+            if let Some(channel) = presets::bass_channel(preset) {
+                added(app, channel);
+            }
+            return;
+        }
+        Pick::SynthSound(preset) => {
+            if let Some(channel) = presets::synth_channel(preset) {
+                added(app, channel);
+            }
+            return;
+        }
         Pick::Kit(kit_name) => {
             match kit_channel(kit_name) {
                 Ok(channel) => added(app, channel),
@@ -301,7 +347,7 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
         }
         Pick::LowPass => {
             fx.filter.on = true;
-            "Low-pass filter".into()
+            "Filter".into()
         }
         Pick::Duck => {
             fx.duck.on = true;
@@ -317,6 +363,8 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
         }
         Pick::Synth
         | Pick::Bass
+        | Pick::BassSound(_)
+        | Pick::SynthSound(_)
         | Pick::Kit(_)
         | Pick::PitchCorrector
         | Pick::Vocoder

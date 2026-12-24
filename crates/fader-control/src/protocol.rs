@@ -93,8 +93,15 @@ pub enum NewInstrument {
         #[serde(default)]
         path: Option<PathBuf>,
     },
-    Synth,
-    Bass,
+    /// `preset` is a sound from `fader_core::presets`.
+    Synth {
+        #[serde(default)]
+        preset: Option<String>,
+    },
+    Bass {
+        #[serde(default)]
+        preset: Option<String>,
+    },
 }
 
 fn default_length() -> f32 {

@@ -11,6 +11,7 @@ mod flkey;
 mod gauges;
 mod input;
 mod inputs;
+mod instruments;
 mod live;
 mod live_control;
 mod mic_test;

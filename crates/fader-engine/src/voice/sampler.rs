@@ -2,6 +2,7 @@
 //! channel's tuning), forwards or reversed, from a start point, through a
 //! fade-in, an optional decay and a release, and a quick fade when cut off.
 
+use super::motion::Level;
 use super::{Stage, Voice};
 use crate::sample::Sample;
 use fader_core::SamplerParams;
@@ -22,7 +23,7 @@ impl Voice {
         p: &SamplerParams,
         s: &Sample,
         rate: f32,
-        gains: (f32, f32),
+        mut gains: Level,
         out: &mut [f32],
     ) {
         let frames = s.frames();
@@ -48,6 +49,7 @@ impl Voice {
         let cut = 1.0 / (CUT_FADE * rate);
         for frame in out.chunks_exact_mut(2) {
             self.count_down_cut();
+            gains.advance();
             if !self.gate() {
                 continue;
             }
@@ -64,8 +66,8 @@ impl Voice {
             let l = d[index * 2] + (d[index * 2 + 2] - d[index * 2]) * t;
             let r = d[index * 2 + 1] + (d[index * 2 + 3] - d[index * 2 + 1]) * t;
             let level = self.env * self.cut_level;
-            frame[0] += l * gains.0 * level;
-            frame[1] += r * gains.1 * level;
+            frame[0] += l * gains.now.0 * level;
+            frame[1] += r * gains.now.1 * level;
             self.pos += step;
         }
     }

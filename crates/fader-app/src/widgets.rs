@@ -1,7 +1,8 @@
 //! Small custom widgets shared by the windows.
 
 use crate::theme;
-use eframe::egui::{self, vec2, Color32, Response, Sense, Ui};
+use eframe::egui::emath::Numeric;
+use eframe::egui::{self, vec2, Color32, Response, Sense, Slider, Ui};
 use fader_core::{AutoTarget, Project};
 use std::ops::RangeInclusive;
 
@@ -105,6 +106,42 @@ pub fn automate_menu(response: &Response, target: AutoTarget, wanted: &mut Optio
             ui.close_menu();
         }
     });
+}
+
+/// A slider that stays put under the right button, which egui's own would
+/// follow, so that a right-click can open a menu on it.
+pub fn slider<'a, N: Numeric>(ui: &Ui, value: &'a mut N, range: RangeInclusive<N>) -> Slider<'a> {
+    let held = ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released());
+    let range = range.start().to_f64()..=range.end().to_f64();
+    let slider = Slider::from_get_set(range, move |new| {
+        if let (Some(new), false) = (new, held) {
+            *value = N::from_f64(new);
+        }
+        value.to_f64()
+    });
+    if N::INTEGRAL {
+        slider.integer()
+    } else {
+        slider
+    }
+}
+
+/// Adds a [`slider`] with the "Automate" menu on all of it.
+pub fn automated(
+    ui: &mut Ui,
+    slider: Slider,
+    target: AutoTarget,
+    wanted: &mut Option<AutoTarget>,
+) -> Response {
+    let response = ui.add(slider);
+    // egui's slider feels clicks on its number only, not on its track.
+    let track = response
+        .rect
+        .with_max_x(response.rect.left() + ui.spacing().slider_width);
+    let track = ui.interact(track, response.id.with("automate"), Sense::click());
+    automate_menu(&track, target, wanted);
+    automate_menu(&response, target, wanted);
+    response
 }
 
 /// Where a fader ends up after a vertical drag of `delta_y` pixels over a

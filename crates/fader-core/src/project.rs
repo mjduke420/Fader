@@ -561,6 +561,7 @@ fn sanitize_sampler(s: &mut SamplerParams) {
     s.release = finite_or(s.release, 0.05).clamp(0.001, SAMPLER_MAX_RELEASE);
     s.cut = s.cut.min(CUT_GROUPS);
     s.glide = finite_or(s.glide, 0.0).clamp(0.0, SAMPLER_MAX_GLIDE);
+    s.mods.sanitize();
 }
 
 fn sanitize_bass(b: &mut BassParams) {
@@ -577,6 +578,8 @@ fn sanitize_bass(b: &mut BassParams) {
     b.decay = finite_or(b.decay, 0.3).clamp(0.001, 5.0);
     b.sustain = finite_or(b.sustain, 0.8).clamp(0.0, 1.0);
     b.release = finite_or(b.release, 0.08).clamp(0.001, 5.0);
+    b.unison.sanitize();
+    b.mods.sanitize();
 }
 
 fn sanitize_synth(s: &mut SynthParams) {
@@ -591,6 +594,8 @@ fn sanitize_synth(s: &mut SynthParams) {
     s.release = finite_or(s.release, 0.2).clamp(0.0, 10.0);
     s.cutoff = finite_or(s.cutoff, 4000.0).clamp(20.0, 20_000.0);
     s.resonance = finite_or(s.resonance, 0.2).clamp(0.0, 1.0);
+    s.unison.sanitize();
+    s.mods.sanitize();
 }
 
 #[cfg(test)]

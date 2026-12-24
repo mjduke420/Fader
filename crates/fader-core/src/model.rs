@@ -1,3 +1,4 @@
+use crate::modulation::{FilterKind, Mods, Unison};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -91,10 +92,16 @@ pub struct SynthParams {
     /// 0..1.
     pub sustain: f32,
     pub release: f32,
-    /// Low-pass cutoff in Hz.
+    /// Filter cutoff in Hz.
     pub cutoff: f32,
     /// 0..1.
     pub resonance: f32,
+    #[serde(default)]
+    pub filter: FilterKind,
+    #[serde(default)]
+    pub unison: Unison,
+    #[serde(default)]
+    pub mods: Mods,
 }
 
 impl Default for SynthParams {
@@ -126,12 +133,15 @@ impl Default for SynthParams {
             release: 0.2,
             cutoff: 4000.0,
             resonance: 0.2,
+            filter: FilterKind::Low,
+            unison: Unison::default(),
+            mods: Mods::default(),
         }
     }
 }
 
 /// A monophonic bass synth: one or two oscillators and a sub, a 24 dB
-/// resonant low-pass with its own envelope, drive, and glide between
+/// resonant filter with its own envelope, drive, and glide between
 /// overlapping notes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BassParams {
@@ -143,7 +153,7 @@ pub struct BassParams {
     pub reese: f32,
     /// How far the second oscillator is detuned, in cents.
     pub detune: f32,
-    /// Low-pass cutoff in Hz before the filter envelope.
+    /// Filter cutoff in Hz before the filter envelope.
     pub cutoff: f32,
     /// 0..1.
     pub resonance: f32,
@@ -159,6 +169,13 @@ pub struct BassParams {
     pub decay: f32,
     pub sustain: f32,
     pub release: f32,
+    #[serde(default)]
+    pub filter: FilterKind,
+    /// Thickens the oscillators; the sub stays single, in the middle.
+    #[serde(default)]
+    pub unison: Unison,
+    #[serde(default)]
+    pub mods: Mods,
 }
 
 impl Default for BassParams {
@@ -178,6 +195,9 @@ impl Default for BassParams {
             decay: 0.3,
             sustain: 0.8,
             release: 0.08,
+            filter: FilterKind::Low,
+            unison: Unison::default(),
+            mods: Mods::default(),
         }
     }
 }
@@ -224,6 +244,9 @@ pub struct SamplerParams {
     /// Mono only: seconds an overlapping note takes to glide to its pitch.
     #[serde(default)]
     pub glide: f32,
+    /// Its LFOs have no cutoff to move: the sampler has no filter.
+    #[serde(default)]
+    pub mods: Mods,
 }
 
 pub const SAMPLER_MAX_TUNE: f32 = 24.0;
@@ -252,6 +275,7 @@ impl Default for SamplerParams {
             cut: 0,
             mono: false,
             glide: 0.0,
+            mods: Mods::default(),
         }
     }
 }
@@ -388,6 +412,8 @@ pub struct Clip {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilterFx {
     pub on: bool,
+    #[serde(default)]
+    pub kind: FilterKind,
     pub cutoff: f32,
     pub resonance: f32,
 }
@@ -619,6 +645,7 @@ impl Default for TrackFx {
             eq: EqFx::default(),
             filter: FilterFx {
                 on: false,
+                kind: FilterKind::Low,
                 cutoff: 2000.0,
                 resonance: 0.2,
             },

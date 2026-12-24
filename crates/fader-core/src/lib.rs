@@ -8,13 +8,18 @@ pub mod groove;
 pub mod library;
 pub mod live_set;
 pub mod model;
+pub mod modulation;
 pub mod note_edit;
+pub mod params;
 pub mod plugin;
+pub mod presets;
 pub mod project;
 pub mod singing;
 
 pub use automation::*;
 pub use dynamics::{DuckFx, LimiterFx};
 pub use model::*;
+pub use modulation::*;
+pub use params::{BassParam, FxParam, SamplerParam, SynthParam};
 pub use plugin::{PluginParams, PluginState};
 pub use singing::{Scale, TuneFx, VocoderFx, VoiceSettings};

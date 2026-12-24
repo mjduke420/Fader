@@ -3,10 +3,11 @@
 //! scroll over the graph to widen or narrow the chosen band, double-click a
 //! handle to flatten it. The row below sets the chosen band exactly.
 
+use crate::mixer_fx::Automate;
 use crate::{theme, widgets};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense};
 use fader_core::{
-    EqFx, EqShape, EQ_BANDS, EQ_MAX_FREQ, EQ_MAX_GAIN, EQ_MAX_Q, EQ_MIN_FREQ, EQ_MIN_Q,
+    EqFx, EqShape, FxParam, EQ_BANDS, EQ_MAX_FREQ, EQ_MAX_GAIN, EQ_MAX_Q, EQ_MIN_FREQ, EQ_MIN_Q,
 };
 use fader_engine::eq_response_db;
 
@@ -75,7 +76,7 @@ fn nearest(rect: Rect, eq: &EqFx, at: Pos2) -> Option<usize> {
         .map(|(band, _)| band)
 }
 
-pub fn show(ui: &mut egui::Ui, eq: &mut EqFx, size: egui::Vec2) {
+pub fn show(ui: &mut egui::Ui, eq: &mut EqFx, size: egui::Vec2, auto: &mut Automate) {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let chosen_id = response.id.with("band");
     let held_id = response.id.with("held");
@@ -120,7 +121,7 @@ pub fn show(ui: &mut egui::Ui, eq: &mut EqFx, size: egui::Vec2) {
     });
 
     paint(ui, rect, eq, chosen);
-    band_row(ui, eq, chosen_id, chosen);
+    band_row(ui, eq, chosen_id, chosen, auto);
 }
 
 fn paint(ui: &egui::Ui, rect: Rect, eq: &EqFx, chosen: usize) {
@@ -182,7 +183,13 @@ fn paint(ui: &egui::Ui, rect: Rect, eq: &EqFx, chosen: usize) {
 }
 
 /// Coloured buttons to choose a band, and exact settings for the chosen one.
-fn band_row(ui: &mut egui::Ui, eq: &mut EqFx, chosen_id: egui::Id, chosen: usize) {
+fn band_row(
+    ui: &mut egui::Ui,
+    eq: &mut EqFx,
+    chosen_id: egui::Id,
+    chosen: usize,
+    auto: &mut Automate,
+) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         for band in 0..EQ_BANDS {
@@ -213,30 +220,32 @@ fn band_row(ui: &mut egui::Ui, eq: &mut EqFx, chosen_id: egui::Id, chosen: usize
         let band = &mut eq.bands[chosen];
         ui.visuals_mut().override_text_color = Some(band_colour(chosen));
         let freq_speed = band.freq * 0.01;
-        ui.add(
+        let [freq, gain, width] = FxParam::eq_band(chosen);
+        let response = ui.add(
             egui::DragValue::new(&mut band.freq)
                 .range(EQ_MIN_FREQ..=EQ_MAX_FREQ)
                 .speed(freq_speed)
                 .max_decimals(0)
                 .suffix(" Hz"),
-        )
-        .on_hover_text("Frequency");
-        ui.add(
+        );
+        auto.menu(&response.on_hover_text("Frequency"), freq);
+        let response = ui.add(
             egui::DragValue::new(&mut band.gain)
                 .range(-EQ_MAX_GAIN..=EQ_MAX_GAIN)
                 .speed(0.1)
                 .max_decimals(1)
                 .suffix(" dB"),
-        )
-        .on_hover_text("Boost or cut");
-        ui.add(
+        );
+        auto.menu(&response.on_hover_text("Boost or cut"), gain);
+        let response = ui.add(
             egui::DragValue::new(&mut band.q)
                 .range(EQ_MIN_Q..=EQ_MAX_Q)
                 .speed(0.02)
                 .max_decimals(2)
                 .prefix("Q "),
-        )
-        .on_hover_text("Width: low is broad, high is narrow");
+        );
+        let response = response.on_hover_text("Width: low is broad, high is narrow");
+        auto.menu(&response, width);
     });
 }
 

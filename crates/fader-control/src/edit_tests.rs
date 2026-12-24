@@ -229,3 +229,19 @@ fn the_sampler_ducker_and_limiter_settings_change_with_partial_objects() {
         (Some(0), 0.7, 4.0)
     );
 }
+
+#[test]
+fn a_channel_can_start_from_a_preset() {
+    let add = |preset: &str| {
+        let op = serde_json::from_value(json!({
+            "op": "add_channel", "name": "Low", "instrument": {"kind": "bass", "preset": preset},
+        }));
+        apply(&Project::new(), &op.expect("an op"), &[])
+    };
+    let project = add("808").expect("added").project.expect("a project");
+    assert_eq!(project.channels[0].name, "Low");
+    let wanted = fader_core::presets::bass_channel("808").expect("808");
+    assert_eq!(project.channels[0].instrument, wanted.instrument);
+    let error = add("909").expect_err("no such preset");
+    assert!(error.contains("Reese"), "{error}");
+}
