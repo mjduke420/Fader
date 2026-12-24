@@ -141,6 +141,7 @@ pub fn list() -> Value {
             json!({
                 "root": {"type": "integer", "minimum": 0, "maximum": 11, "description": "0 = C, 1 = C#, up to 11 = B."},
                 "scale": {"type": "string", "enum": ["Chromatic", "Major", "Minor", "HarmonicMinor", "MajorPentatonic", "MinorPentatonic", "Blues"]},
+                "lock": {"type": "boolean", "description": "Keep notes painted or played live, and the vocoder, in the key."},
             }),
             &["root", "scale"],
         ),

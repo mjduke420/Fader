@@ -533,7 +533,10 @@ impl Engine {
                 channel,
                 pitch,
                 vel,
-            } => self.key_down(channel, pitch, pitch, vel),
+            } => {
+                let played = self.snap.project.locked_key(channel).nearest(pitch);
+                self.key_down(channel, played, pitch, vel);
+            }
             Command::NoteOff { pitch } => self.note_off(pitch),
             Command::Tap {
                 channel,
@@ -589,7 +592,7 @@ impl Engine {
                 }
             }
             Command::SetMonitor(on) => self.monitor = on,
-            Command::VocoderKey { pitch, vel } => self.singer.vocoder.press(pitch, vel),
+            Command::VocoderKey { pitch, vel } => self.vocoder_key(pitch, vel),
             Command::RecordVoice(take) => self.record_voice(take),
             Command::CancelVoice => self.cancel_take(),
             Command::AddPlugin(slot) => self.add_plugin(slot),
@@ -611,10 +614,13 @@ impl Engine {
         match status & 0xF0 {
             // Pads on the drum channel still play their own sounds.
             0x90 if vel > 0 && !midi_note_is_pad(status) && self.vocoding() => {
-                self.singer.vocoder.press(key, vel);
+                self.vocoder_key(key, vel);
             }
             0x90 if vel > 0 => {
-                let (channel, pitch) = self.midi_target(status & 0x0F, key);
+                let (channel, mut pitch) = self.midi_target(status & 0x0F, key);
+                if !midi_note_is_pad(status) {
+                    pitch = self.snap.project.locked_key(channel).nearest(pitch);
+                }
                 self.key_down(channel, pitch, key, vel);
             }
             0x80 | 0x90 => self.note_off(key),

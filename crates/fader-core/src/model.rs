@@ -264,6 +264,10 @@ pub const SAMPLER_MAX_RELEASE: f32 = 5.0;
 pub const SAMPLER_MAX_GLIDE: f32 = 1.0;
 pub const CUT_GROUPS: u8 = 8;
 
+fn default_key_lock() -> bool {
+    true
+}
+
 fn default_sampler_release() -> f32 {
     0.05
 }
@@ -722,9 +726,12 @@ pub struct Project {
     pub bpm: f32,
     pub channels: Vec<Channel>,
     pub patterns: Vec<Pattern>,
-    /// The key it is written in, for the piano roll.
+    /// The key it is written in.
     #[serde(default)]
     pub key: crate::harmony::SongKey,
+    /// Notes painted in the piano roll or played live keep to the key.
+    #[serde(default = "default_key_lock")]
+    pub key_lock: bool,
     pub clips: Vec<Clip>,
     /// Recordings placed straight on the playlist.
     #[serde(default)]

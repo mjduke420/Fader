@@ -77,6 +77,9 @@ pub enum Op {
     SetKey {
         root: u8,
         scale: fader_core::singing::Scale,
+        /// Whether new notes keep to it; left as it is when not given.
+        #[serde(default)]
+        lock: Option<bool>,
     },
     Arrange {
         clips: Vec<Clip>,

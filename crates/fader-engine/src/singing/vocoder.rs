@@ -31,7 +31,9 @@ const SQUARE_LEVEL: f32 = 0.7;
 #[derive(Clone, Copy, Default)]
 struct Key {
     note: u8,
-    held: bool,
+    /// The keys holding this note, a bit each: with a scale lock two keys
+    /// can share one, and it lasts until both are let go.
+    held: u128,
     /// 0 is a free slot.
     level: f32,
     loudness: f32,
@@ -86,34 +88,38 @@ impl Vocoder {
         }
     }
 
-    pub fn press(&mut self, note: u8, velocity: u8) {
+    /// Sings `note` for as long as the key `src` is held.
+    pub fn press(&mut self, note: u8, src: u8, velocity: u8) {
         self.age += 1;
-        // The same key again, a free slot, or the longest-held key's.
+        self.release(src);
+        // The same note again, a free slot, or the longest-held key's.
         let slot = self
             .keys
             .iter()
-            .position(|k| k.level > 0.0 && k.note == note)
-            .or_else(|| self.keys.iter().position(|k| k.level <= 0.0 && !k.held))
-            .or_else(|| (0..KEYS).min_by_key(|&k| (self.keys[k].held, self.keys[k].age)));
+            .position(|k| (k.level > 0.0 || k.held != 0) && k.note == note)
+            .or_else(|| self.keys.iter().position(|k| k.level <= 0.0 && k.held == 0))
+            .or_else(|| (0..KEYS).min_by_key(|&k| (self.keys[k].held != 0, self.keys[k].age)));
         let Some(key) = slot.map(|slot| &mut self.keys[slot]) else {
             return;
         };
+        if key.note != note {
+            key.held = 0;
+        }
         key.note = note;
-        key.held = true;
+        key.held |= 1 << (src & 127);
         key.age = self.age;
         // The voice sets the loudness; velocity only leans on it.
         key.loudness = 0.6 + 0.4 * f32::from(velocity.min(127)) / 127.0;
     }
 
-    pub fn release(&mut self, note: u8) {
+    pub fn release(&mut self, src: u8) {
         self.keys
             .iter_mut()
-            .filter(|k| k.note == note)
-            .for_each(|k| k.held = false);
+            .for_each(|k| k.held &= !(1 << (src & 127)));
     }
 
     pub fn release_all(&mut self) {
-        self.keys.iter_mut().for_each(|k| k.held = false);
+        self.keys.iter_mut().for_each(|k| k.held = 0);
     }
 
     /// Replaces the voice in `buf` with the synth shaped by it. `bend` is
@@ -151,7 +157,7 @@ impl Vocoder {
     fn synth(&mut self, wave: Wave, steps: &[[f32; 2]; KEYS], rise: f32, fall: f32) -> f32 {
         let (mut sum, mut keys) = (0.0, 0.0f32);
         for (key, steps) in self.keys.iter_mut().zip(steps) {
-            key.level = if key.held {
+            key.level = if key.held != 0 {
                 (key.level + rise).min(1.0)
             } else {
                 (key.level - fall).max(0.0)
@@ -191,7 +197,7 @@ mod tests {
 
     fn vocode(keys: &[u8], settings: &VocoderFx, mut audio: Vec<f32>) -> Vec<f32> {
         let mut vocoder = Vocoder::new(RATE);
-        keys.iter().for_each(|&k| vocoder.press(k, 100));
+        keys.iter().for_each(|&k| vocoder.press(k, k, 100));
         for block in audio.chunks_mut(64) {
             vocoder.process(settings, 0.0, block);
         }
@@ -276,12 +282,28 @@ mod tests {
     fn letting_go_of_the_keys_ends_the_sound_and_keys_never_stick() {
         let mut vocoder = Vocoder::new(RATE);
         // More keys than slots, then all let go.
-        (40..60).for_each(|k| vocoder.press(k, 100));
+        (40..60).for_each(|k| vocoder.press(k, k, 100));
         (40..60).for_each(|k| vocoder.release(k));
         let mut audio = sing(Vowel::Ah, 0.6, RATE, |_| 130.0);
         for block in audio.chunks_mut(64) {
             vocoder.process(&on(), 0.0, block);
         }
         assert!(rms(&audio[audio.len() / 2..]) < 1e-5);
+    }
+
+    #[test]
+    fn two_keys_on_one_note_hold_it_until_both_are_let_go() {
+        let mut vocoder = Vocoder::new(48_000.0);
+        let sung = |v: &Vocoder| {
+            let held = v.keys.iter().filter(|k| k.held != 0);
+            held.map(|k| k.note).collect::<Vec<_>>()
+        };
+        vocoder.press(60, 60, 100);
+        vocoder.press(60, 61, 100);
+        assert_eq!(sung(&vocoder), [60], "one note, not two on top");
+        vocoder.release(60);
+        assert_eq!(sung(&vocoder), [60]);
+        vocoder.release(61);
+        assert!(sung(&vocoder).is_empty());
     }
 }

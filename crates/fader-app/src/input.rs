@@ -115,7 +115,8 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
                 pitch,
                 vel: TYPING_VELOCITY,
             });
-            note_started(app, channel, pitch, pitch, TYPING_VELOCITY);
+            let played = app.project.locked_key(channel).nearest(pitch);
+            note_started(app, channel, played, pitch, TYPING_VELOCITY);
         } else {
             plain_shortcut(app, key);
         }
@@ -213,12 +214,16 @@ fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
         // The engine gave this key to the vocoder.
         0x90 if vel > 0 && !midi_note_is_pad(status) && app.vocoder_plays() => {}
         0x90 if vel > 0 => {
-            let (channel, pitch) = midi_note_target(
+            let (channel, mut pitch) = midi_note_target(
                 status & 0x0F,
                 key,
                 app.project.channels.len(),
                 app.view.selected,
             );
+            // As the engine plays it: pads are not notes, so are left alone.
+            if !midi_note_is_pad(status) {
+                pitch = app.project.locked_key(channel).nearest(pitch);
+            }
             app.played.insert(channel, std::time::Instant::now());
             note_started(app, channel, pitch, key, vel);
         }

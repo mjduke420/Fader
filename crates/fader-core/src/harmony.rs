@@ -1,7 +1,7 @@
 //! The song's key, and chords built in it.
 
 use crate::singing::Scale;
-use crate::Note;
+use crate::{Instrument, Note, Project};
 use serde::{Deserialize, Serialize};
 
 /// The key and scale a song is written in. Chromatic is no key: any note.
@@ -64,6 +64,38 @@ impl SongKey {
 
     pub(crate) fn sanitize(&mut self) {
         self.root %= 12;
+    }
+}
+
+impl Project {
+    /// The key a channel's notes are in: none for a drum or a sliced break,
+    /// whose keys pick a sound and not a pitch. A one-shot set to mono is
+    /// played as a bass (an 808), so it has one.
+    pub fn channel_key(&self, channel: usize) -> SongKey {
+        match self.channels.get(channel).map(|c| &c.instrument) {
+            Some(Instrument::Sampler(s)) if !s.slices.is_empty() || (s.one_shot && !s.mono) => {
+                SongKey::default()
+            }
+            _ => self.key,
+        }
+    }
+
+    /// The key a channel's new notes must keep to: none with the lock off.
+    pub fn locked_key(&self, channel: usize) -> SongKey {
+        if self.key_lock {
+            self.channel_key(channel)
+        } else {
+            SongKey::default()
+        }
+    }
+
+    /// The note the vocoder sings for a key held down.
+    pub fn vocoder_note(&self, pitch: u8) -> u8 {
+        if self.key_lock {
+            self.key.nearest(pitch)
+        } else {
+            pitch
+        }
     }
 }
 
@@ -200,6 +232,32 @@ mod tests {
         let mut free = chord([57, 60, 64]);
         SongKey::default().shift(&mut free, 1);
         assert_eq!(free, chord([58, 61, 65]), "semitones with no key");
+    }
+
+    #[test]
+    fn the_lock_leaves_drums_and_slices_alone() {
+        use crate::Channel;
+        let mut p = Project::new();
+        p.key = A_MINOR;
+        let synth = p.add_channel(Channel::synth("Lead"));
+        let drum = p.add_channel(Channel::sampler("Kick", None));
+        let mut bass = Channel::sampler("808", None);
+        let mut sliced = bass.clone();
+        if let (Instrument::Sampler(b), Instrument::Sampler(s)) =
+            (&mut bass.instrument, &mut sliced.instrument)
+        {
+            b.mono = true;
+            (s.mono, s.slices) = (true, vec![0.0, 0.5]);
+        }
+        let (bass, sliced) = (p.add_channel(bass), p.add_channel(sliced));
+        let played = |p: &Project| {
+            [synth, drum, bass, sliced].map(|channel| p.locked_key(channel).nearest(61))
+        };
+        assert_eq!(played(&p), [60, 61, 60, 61]);
+        assert_eq!(p.vocoder_note(61), 60);
+        p.key_lock = false;
+        assert_eq!(played(&p), [61; 4]);
+        assert_eq!(p.vocoder_note(61), 61);
     }
 
     #[test]

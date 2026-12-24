@@ -93,6 +93,8 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                 ui.separator();
                 vocoder_section(&mut app.project.voice, ui);
                 ui.separator();
+                key_section(&mut app.project, ui);
+                ui.separator();
                 output_section(app, ui);
                 ui.separator();
                 record_section(app, ui);
@@ -291,6 +293,24 @@ fn vocoder_section(voice: &mut VoiceSettings, ui: &mut egui::Ui) {
         tip: "How much of your own S and T sounds come through, so the words are clear",
     };
     knob(ui, &mut vocoder.clarity, look);
+}
+
+/// Width of the song key column.
+const KEY_WIDTH: f32 = 236.0;
+
+/// The song's key, which the keys played for the vocoder can be kept to.
+fn key_section(project: &mut fader_core::Project, ui: &mut egui::Ui) {
+    section(ui, KEY_WIDTH, |ui| {
+        ui.label(RichText::new("Song key").strong());
+        ui.horizontal(|ui| widgets::song_key(ui, project));
+        let no_key = project.key.scale == fader_core::singing::Scale::Chromatic;
+        let hint = match (no_key, project.key_lock) {
+            (true, _) => "Pick a scale to lock the keys to it",
+            (false, true) => "Every key plays a note in the scale",
+            (false, false) => "Keys play any note",
+        };
+        ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
+    });
 }
 
 fn output_section(app: &mut FaderApp, ui: &mut egui::Ui) {

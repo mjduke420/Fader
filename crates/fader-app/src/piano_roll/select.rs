@@ -79,7 +79,7 @@ pub(super) fn interact(
     let press = ui.input(|i| i.pointer.press_origin());
     let shift = ui.input(|i| i.modifiers.shift);
     let on_keys = |point: Pos2| point.x < keys_left + KEYS_WIDTH;
-    let key = app.project.key;
+    let key = app.project.locked_key(view.1);
     // Borrow just the notes, so the piano state can change alongside.
     let Some(notes) = app
         .project
@@ -164,19 +164,12 @@ pub(super) fn interact(
                     let raw = grid.tick(point.x) - *tick;
                     let ticks = (raw as f64 / unit as f64).round() as i64 * unit;
                     let to = grid.pitch(point.y);
-                    let (mut all, mut moved) = if state.lock {
-                        // Along the key, so that chords stay in it.
-                        note_edit::moved(before, selected, ticks, 0, total)
-                    } else {
-                        let semitones = i32::from(to) - *pitch;
-                        note_edit::moved(before, selected, ticks, semitones, total)
-                    };
-                    if state.lock {
-                        let steps = key.steps_between(*pitch as u8, to);
-                        all = note_edit::without(before, selected);
-                        key.shift(&mut moved, steps);
-                        all.extend(moved.iter().cloned());
-                    }
+                    // Along the key, so that chords stay in it; by semitones
+                    // when there is none.
+                    let (_, mut moved) = note_edit::moved(before, selected, ticks, 0, total);
+                    key.shift(&mut moved, key.steps_between(*pitch as u8, to));
+                    let mut all = note_edit::without(before, selected);
+                    all.extend(moved.iter().cloned());
                     *notes = all;
                     state.selected = moved;
                 }
@@ -257,7 +250,7 @@ pub fn delete(app: &mut FaderApp) {
 
 /// Moves the selected notes, or all of them, to the nearest in the key.
 pub(super) fn fit_to_key(app: &mut FaderApp) {
-    let key = app.project.key;
+    let key = app.project.channel_key(app.view.selected);
     let mut picked = std::mem::take(&mut app.piano.selected);
     let Some(notes) = notes_on_show(app) else {
         return;

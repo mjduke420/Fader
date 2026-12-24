@@ -3,6 +3,7 @@
 use crate::theme;
 use eframe::egui::emath::Numeric;
 use eframe::egui::{self, vec2, Color32, Response, Sense, Slider, Ui};
+use fader_core::singing::{Scale, KEY_NAMES};
 use fader_core::{AutoTarget, Project};
 use std::ops::RangeInclusive;
 
@@ -149,6 +150,41 @@ pub fn automated(
 pub fn fader_drag(value: f32, delta_y: f32, range: &RangeInclusive<f32>, travel: f32) -> f32 {
     let (lo, hi) = (*range.start(), *range.end());
     (value - delta_y * (hi - lo) / travel.max(1.0)).clamp(lo, hi)
+}
+
+/// The song's key and scale, and the lock that keeps notes to them.
+pub fn song_key(ui: &mut egui::Ui, project: &mut Project) {
+    let scale_label = |scale| match scale {
+        Scale::Chromatic => "No scale",
+        other => other.label(),
+    };
+    let key = &mut project.key;
+    egui::ComboBox::from_id_salt("song_key")
+        .selected_text(KEY_NAMES[usize::from(key.root % 12)])
+        .width(44.0)
+        .show_ui(ui, |ui| {
+            for (root, name) in (0u8..).zip(KEY_NAMES) {
+                ui.selectable_value(&mut key.root, root, name);
+            }
+        });
+    egui::ComboBox::from_id_salt("song_scale")
+        .selected_text(scale_label(key.scale))
+        .width(124.0)
+        .show_ui(ui, |ui| {
+            for scale in Scale::ALL {
+                ui.selectable_value(&mut key.scale, scale, scale_label(scale));
+            }
+        })
+        .response
+        .on_hover_text("The song's key. Its notes are the light rows in the piano roll");
+    let has_key = key.scale != Scale::Chromatic;
+    ui.add_enabled_ui(has_key, |ui| {
+        ui.toggle_value(&mut project.key_lock, "Lock")
+            .on_hover_text(
+                "Notes you paint, move or play on the keyboard stay in the key, and so does \
+             the vocoder. Drums and sliced breaks are left alone",
+            );
+    });
 }
 
 #[cfg(test)]

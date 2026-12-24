@@ -47,6 +47,7 @@ impl Project {
             clips: Vec::new(),
             audio: Vec::new(),
             key: crate::harmony::SongKey::default(),
+            key_lock: true,
             mixer: (0..MIXER_TRACKS)
                 .map(|i| {
                     let mut track = MixTrack::new(mix_track_name(i));

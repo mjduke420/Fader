@@ -11,6 +11,13 @@ impl Engine {
         self.singer.plugged_in() && self.snap.project.voice.vocoder.on
     }
 
+    /// A key went down for the vocoder: it sings the nearest note in the
+    /// song's key while that is locked.
+    pub(super) fn vocoder_key(&mut self, key: u8, vel: u8) {
+        let note = self.snap.project.vocoder_note(key);
+        self.singer.vocoder.press(note, key, vel);
+    }
+
     pub(super) fn record_voice(&mut self, take: Box<VoiceTake>) {
         if !self.singer.plugged_in() {
             self.discard(Garbage::Take(take));

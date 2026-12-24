@@ -164,7 +164,7 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
             p.patterns[*pattern].swing = *swing;
             Ok(Outcome::edited(p, json!({ "swing": swing })))
         }
-        Op::SetKey { root, scale } => {
+        Op::SetKey { root, scale, lock } => {
             if *root > 11 {
                 return Err("root is 0 (C) to 11 (B)".into());
             }
@@ -172,6 +172,7 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
                 root: *root,
                 scale: *scale,
             };
+            p.key_lock = lock.unwrap_or(p.key_lock);
             Ok(Outcome::edited(p, json!({ "key": p_key(*root, *scale) })))
         }
         Op::Arrange { clips } => {

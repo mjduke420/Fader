@@ -11,7 +11,7 @@ use crate::{theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, FontId, Layout, PointerButton, Pos2, Rect, Sense,
 };
-use fader_core::singing::{Scale, KEY_NAMES};
+use fader_core::singing::Scale;
 use fader_core::{ChordKind, Note, SongKey, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
@@ -73,8 +73,6 @@ pub struct PianoState {
     snap: u32,
     /// New notes are slide notes.
     slide: bool,
-    /// Notes painted or moved keep to the song's key.
-    lock: bool,
     /// What each click paints, when it is more than one note.
     chord: Option<ChordKind>,
     /// What the lane under the notes edits.
@@ -98,7 +96,6 @@ impl Default for PianoState {
             zoom: 1.0,
             snap: TICKS_PER_STEP,
             slide: false,
-            lock: true,
             chord: None,
             lane: Lane::default(),
             scroll_x: 0.0,
@@ -112,18 +109,9 @@ impl PianoState {
         self.snap.clamp(1, TICKS_PER_STEP * 4)
     }
 
-    /// The key notes are kept to: none while the lock is off.
-    fn locked_key(&self, key: SongKey) -> SongKey {
-        if self.lock {
-            key
-        } else {
-            SongKey::default()
-        }
-    }
-
-    /// The notes a click on a pitch paints.
-    fn painted(&self, pitch: u8, key: SongKey) -> Vec<u8> {
-        let root = self.locked_key(key).nearest(pitch);
+    /// The notes a click on a pitch paints, kept to the key `locked`.
+    fn painted(&self, pitch: u8, locked: SongKey, key: SongKey) -> Vec<u8> {
+        let root = locked.nearest(pitch);
         self.chord
             .map_or_else(|| vec![root], |kind| kind.pitches(root, key))
     }
@@ -265,7 +253,7 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
             }
 
             let painter = ui.painter_at(rect);
-            let key = app.project.key;
+            let key = app.project.channel_key(channel);
             paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit, key);
             let notes = app
                 .project
@@ -398,30 +386,10 @@ fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
 fn harmony_controls(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut fit = false;
     ui.horizontal(|ui| {
-        let key = &mut app.project.key;
         ui.label("Key");
-        egui::ComboBox::from_id_salt("song_key")
-            .selected_text(KEY_NAMES[usize::from(key.root % 12)])
-            .width(44.0)
-            .show_ui(ui, |ui| {
-                for (root, name) in (0u8..).zip(KEY_NAMES) {
-                    ui.selectable_value(&mut key.root, root, name);
-                }
-            });
-        egui::ComboBox::from_id_salt("song_scale")
-            .selected_text(scale_label(key.scale))
-            .width(124.0)
-            .show_ui(ui, |ui| {
-                for scale in Scale::ALL {
-                    ui.selectable_value(&mut key.scale, scale, scale_label(scale));
-                }
-            })
-            .response
-            .on_hover_text("The song's key. Its notes are the light rows");
-        let has_key = key.scale != Scale::Chromatic;
+        widgets::song_key(ui, &mut app.project);
+        let has_key = app.project.channel_key(app.view.selected).scale != Scale::Chromatic;
         ui.add_enabled_ui(has_key, |ui| {
-            ui.toggle_value(&mut app.piano.lock, "Lock")
-                .on_hover_text("Notes you paint or move stay in the key");
             fit = ui
                 .button("Fit notes")
                 .on_hover_text(
@@ -450,13 +418,6 @@ fn harmony_controls(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
 }
 
-fn scale_label(scale: Scale) -> &'static str {
-    match scale {
-        Scale::Chromatic => "No scale",
-        other => other.label(),
-    }
-}
-
 fn interact(
     app: &mut FaderApp,
     ui: &egui::Ui,
@@ -469,7 +430,8 @@ fn interact(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let press = ui.input(|i| i.pointer.press_origin());
     let on_keys = |point: Pos2| point.x < keys_left + KEYS_WIDTH;
-    let key = app.project.key;
+    let key = app.project.channel_key(channel);
+    let locked = app.project.locked_key(channel);
     let Some(notes) = app
         .project
         .patterns
@@ -523,7 +485,7 @@ fn interact(
                 Some((index, _)) if shift => notes[index].slide = !notes[index].slide,
                 Some(_) => {}
                 None => {
-                    audition = state.painted(grid.pitch(point.y), key);
+                    audition = state.painted(grid.pitch(point.y), locked, key);
                     notes.extend(painted(&audition, point.x));
                 }
             }
@@ -547,7 +509,7 @@ fn interact(
                     grab: grid.tick(point.x) - notes[index].start as i64,
                 }),
                 None => {
-                    audition = state.painted(grid.pitch(point.y), key);
+                    audition = state.painted(grid.pitch(point.y), locked, key);
                     notes.extend(painted(&audition, point.x));
                     // A chord stays where it was put; one note follows on.
                     (audition.len() == 1).then(|| Drag {
@@ -571,7 +533,7 @@ fn interact(
                     let pitch = grid.pitch(point.y);
                     // One outside the key can still be moved in time alone.
                     if pitch != note.pitch {
-                        note.pitch = state.locked_key(key).nearest(pitch);
+                        note.pitch = locked.nearest(pitch);
                     }
                 }
             }
@@ -721,16 +683,16 @@ mod tests {
     #[test]
     fn painting_keeps_to_the_key_and_builds_chords() {
         let mut state = PianoState::default();
+        let none = SongKey::default();
         let key = SongKey {
             root: 9,
             scale: Scale::Minor,
         };
-        assert_eq!(state.painted(61, key), [60]);
-        assert_eq!(state.painted(61, SongKey::default()), [61]);
+        assert_eq!(state.painted(61, key, key), [60]);
+        assert_eq!(state.painted(61, none, none), [61]);
         state.chord = Some(ChordKind::InKey);
-        assert_eq!(state.painted(58, key), [57, 60, 64]);
-        state.lock = false;
-        assert_eq!(state.painted(58, key)[0], 58);
+        assert_eq!(state.painted(58, key, key), [57, 60, 64]);
+        assert_eq!(state.painted(58, none, key)[0], 58);
     }
 
     #[test]
