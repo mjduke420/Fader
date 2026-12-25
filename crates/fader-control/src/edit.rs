@@ -4,7 +4,7 @@
 use crate::describe::describe;
 use crate::protocol::{NewInstrument, NoteSpec, Op};
 use fader_core::{
-    library, Channel, MixTrack, Note, Pattern, Project, MAX_BPM, MAX_CHANNELS, MAX_CLIPS,
+    library, presets, Channel, MixTrack, Note, Pattern, Project, MAX_BPM, MAX_CHANNELS, MAX_CLIPS,
     MAX_NOTES_PER_CHANNEL, MAX_PATTERN_BARS, MIN_BPM, PLAYLIST_TRACKS, STEPS_PER_BAR,
     TICKS_PER_STEP,
 };
@@ -164,6 +164,17 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
             p.patterns[*pattern].swing = *swing;
             Ok(Outcome::edited(p, json!({ "swing": swing })))
         }
+        Op::SetKey { root, scale, lock } => {
+            if *root > 11 {
+                return Err("root is 0 (C) to 11 (B)".into());
+            }
+            p.key = fader_core::SongKey {
+                root: *root,
+                scale: *scale,
+            };
+            p.key_lock = lock.unwrap_or(p.key_lock);
+            Ok(Outcome::edited(p, json!({ "key": p_key(*root, *scale) })))
+        }
         Op::Arrange { clips } => {
             if clips.len() > MAX_CLIPS {
                 return Err(format!("a song holds at most {MAX_CLIPS} clips"));
@@ -183,6 +194,11 @@ pub fn apply(project: &Project, op: &Op, library: &[PathBuf]) -> Result<Outcome,
     }
 }
 
+fn p_key(root: u8, scale: fader_core::singing::Scale) -> String {
+    let name = fader_core::singing::KEY_NAMES[usize::from(root % 12)];
+    format!("{name} {}", scale.label())
+}
+
 fn check_index(what: &str, index: usize, count: usize) -> Result<(), String> {
     if index < count {
         Ok(())
@@ -191,14 +207,40 @@ fn check_index(what: &str, index: usize, count: usize) -> Result<(), String> {
     }
 }
 
+/// A preset's channel under the name asked for, or what there is to pick.
+fn named(
+    name: &str,
+    channel: Option<Channel>,
+    presets: impl Iterator<Item = &'static str>,
+) -> Result<Channel, String> {
+    let mut channel = channel.ok_or_else(|| {
+        let presets: Vec<_> = presets.collect();
+        format!("no such preset; there are {}", presets.join(", "))
+    })?;
+    channel.name = name.into();
+    Ok(channel)
+}
+
 fn new_channel(
     name: &str,
     instrument: &NewInstrument,
     library: &[PathBuf],
 ) -> Result<Channel, String> {
     Ok(match instrument {
-        NewInstrument::Synth => Channel::synth(name),
-        NewInstrument::Bass => Channel::bass(name),
+        NewInstrument::Synth { preset: None } => Channel::synth(name),
+        NewInstrument::Bass { preset: None } => Channel::bass(name),
+        NewInstrument::Synth {
+            preset: Some(preset),
+        } => {
+            let names = presets::synth_presets().into_iter().map(|p| p.0);
+            named(name, presets::synth_channel(preset), names)?
+        }
+        NewInstrument::Bass {
+            preset: Some(preset),
+        } => {
+            let names = presets::bass_presets().into_iter().map(|p| p.0);
+            named(name, presets::bass_channel(preset), names)?
+        }
         NewInstrument::Sampler { sound, path } => {
             let path = match (sound, path) {
                 (Some(sound), _) => kit_path(sound, library)?,
@@ -220,6 +262,11 @@ pub fn sampler_channel(name: &str, path: &Path) -> Channel {
         params.root = root;
         params.one_shot = false;
     }
+    if let (Some(bpm), fader_core::Instrument::Sampler(params)) =
+        (kit::effect_bpm(path), &mut channel.instrument)
+    {
+        params.follow_bpm = bpm;
+    }
     channel
 }
 
@@ -239,7 +286,11 @@ fn list_sounds(library: &[PathBuf], query: Option<&str>) -> Value {
         .map(|s| {
             json!({
                 "name": s.name,
-                "kind": if s.root.is_some() { "instrument" } else { "drum" },
+                "kind": match s.folder {
+                    kit::INSTRUMENTS_FOLDER => "instrument",
+                    kit::EFFECTS_FOLDER => "effect",
+                    _ => "drum",
+                },
                 "root_note": s.root,
             })
         })

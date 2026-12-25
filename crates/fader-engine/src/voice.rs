@@ -1,10 +1,13 @@
 //! One playing note: either a sample being read back or a synth voice.
 
 mod bass;
+mod motion;
 mod sampler;
 
 use crate::sample::Sample;
+use crate::svf::Svf;
 use fader_core::{Channel, Instrument, SynthParams, Wave};
+use motion::{Copies, Level, Motion, Moved, CONTROL_FRAMES, COPIES};
 use std::f32::consts::PI;
 /// Headroom so several synth voices do not clip the bus.
 const SYNTH_GAIN: f32 = 0.3;
@@ -45,14 +48,16 @@ pub struct Voice {
     /// Frames until release; `None` while a live key is held.
     hold: Option<u32>,
     pos: f64,
-    phase: [f32; 3],
+    /// The part of the sample it plays, in frames.
+    span: (f64, f64),
+    /// Where each oscillator is, for each copy unison plays.
+    phase: [[f32; 3]; COPIES],
     env: f32,
     stage: Stage,
-    ic1: f32,
-    ic2: f32,
-    /// Second filter stage of the bass synth.
-    ic3: f32,
-    ic4: f32,
+    /// Filter memory: left and right, then the bass synth's second stage.
+    filter: [[f32; 2]; 4],
+    /// The LFOs and pitch envelope.
+    motion: Motion,
     /// The bass synth's filter envelope, 1 at the start falling to 0.
     fenv: f32,
     rng: u32,
@@ -80,6 +85,22 @@ pub struct NoteStart {
     pub delay: u32,
     pub hold: Option<u32>,
     pub live: bool,
+}
+
+/// Where a note's oscillators start, spread so that stacked ones do not
+/// cancel.
+fn starting_phases(seed: u32, copy: usize) -> [f32; 3] {
+    let [a, b] = [(seed % 97) as f32 / 97.0, (seed % 89) as f32 / 89.0];
+    if copy == 0 {
+        return [0.0, a, b];
+    }
+    // Steps of the golden ratio never land close together.
+    let turn = copy as f32 * 0.618_034;
+    [
+        (turn + a).fract(),
+        (turn + b).fract(),
+        (turn + a + b).fract(),
+    ]
 }
 
 /// Constant-power pan, unity gain at the centre.
@@ -112,13 +133,12 @@ impl Voice {
             delay: 0,
             hold: None,
             pos: 0.0,
-            phase: [0.0; 3],
+            span: (0.0, 0.0),
+            phase: [[0.0; 3]; COPIES],
             env: 0.0,
             stage: Stage::Attack,
-            ic1: 0.0,
-            ic2: 0.0,
-            ic3: 0.0,
-            ic4: 0.0,
+            filter: [[0.0; 2]; 4],
+            motion: Motion::new(),
             fenv: 0.0,
             rng: 1,
             primed: false,
@@ -150,14 +170,13 @@ impl Voice {
             delay: note.delay,
             hold: note.hold,
             pos: 0.0,
+            span: (0.0, 0.0),
             // Spread the starting phases so stacked oscillators do not cancel.
-            phase: [0.0, (seed % 97) as f32 / 97.0, (seed % 89) as f32 / 89.0],
+            phase: std::array::from_fn(|copy| starting_phases(seed, copy)),
             env: 0.0,
             stage: Stage::Attack,
-            ic1: 0.0,
-            ic2: 0.0,
-            ic3: 0.0,
-            ic4: 0.0,
+            filter: [[0.0; 2]; 4],
+            motion: Motion::new(),
             fenv: 1.0,
             rng: seed,
             primed: false,
@@ -248,6 +267,7 @@ impl Voice {
         channel: &Channel,
         sample: Option<&Sample>,
         rate: f32,
+        bpm: f32,
         pitch_ratio: f32,
         out: &mut [f32],
     ) {
@@ -256,20 +276,43 @@ impl Voice {
         } else {
             channel.volume * self.gain
         };
-        let (left, right) = pan_gains(channel.pan + self.pan);
+        let pan = channel.pan + self.pan;
         let pitch_ratio = pitch_ratio * self.advance_slide((out.len() / 2) as u32);
-        let gains = (volume * left, volume * right);
+        let Some(mods) = motion::mods(channel) else {
+            let (left, right) = pan_gains(pan);
+            let still = Moved {
+                pitch_ratio,
+                cutoff_ratio: 1.0,
+                level: Level::steady((volume * left, volume * right)),
+            };
+            return self.render_stretch(channel, sample, rate, still, out);
+        };
+        for part in out.chunks_mut(CONTROL_FRAMES * 2) {
+            if !self.active {
+                return;
+            }
+            let mut moved = self.advance_motion(mods, (rate, bpm), part.len() / 2, volume, pan);
+            moved.pitch_ratio *= pitch_ratio;
+            self.render_stretch(channel, sample, rate, moved, part);
+        }
+    }
+
+    /// A stretch short enough that pitch and cutoff can hold still in it.
+    fn render_stretch(
+        &mut self,
+        channel: &Channel,
+        sample: Option<&Sample>,
+        rate: f32,
+        moved: Moved,
+        out: &mut [f32],
+    ) {
         match (&channel.instrument, sample) {
             (Instrument::Sampler(params), Some(sample)) => {
-                self.render_sampler(params, sample, rate / pitch_ratio, gains, out)
+                self.render_sampler(params, sample, rate / moved.pitch_ratio, moved.level, out)
             }
             (Instrument::Sampler(_), None) => self.active = false,
-            (Instrument::Synth(params), _) => {
-                self.render_synth(params, rate, pitch_ratio, gains, out)
-            }
-            (Instrument::Bass(params), _) => {
-                self.render_bass(params, rate, pitch_ratio, gains, out)
-            }
+            (Instrument::Synth(params), _) => self.render_synth(params, rate, moved, out),
+            (Instrument::Bass(params), _) => self.render_bass(params, rate, moved, out),
             // Plugins sound their own notes; see `step_plugin`.
             (Instrument::Plugin(_), _) => {}
         }
@@ -339,54 +382,57 @@ impl Voice {
         true
     }
 
-    fn render_synth(
-        &mut self,
-        p: &SynthParams,
-        rate: f32,
-        pitch_ratio: f32,
-        gains: (f32, f32),
-        out: &mut [f32],
-    ) {
+    fn render_synth(&mut self, p: &SynthParams, rate: f32, moved: Moved, out: &mut [f32]) {
         let attack = 1.0 / (p.attack.max(0.001) * rate);
         let decay = 1.0 - (-1.0 / (p.decay.max(0.001) * rate)).exp();
         let release = 1.0 - (-1.0 / (p.release.max(0.001) * rate)).exp();
-        let mut incs = [0.0f32; 3];
-        for (inc, osc) in incs.iter_mut().zip(&p.osc) {
-            let note = self.pitch as f32 + osc.coarse as f32 + osc.fine / 100.0;
-            *inc = (440.0 * 2f32.powf((note - 69.0) / 12.0) * pitch_ratio / rate).min(0.49);
+        let copies = Copies::new(&p.unison);
+        let mut incs = [[0.0f32; 3]; COPIES];
+        for (incs, ratio) in incs.iter_mut().zip(copies.ratio).take(copies.count) {
+            for (inc, osc) in incs.iter_mut().zip(&p.osc) {
+                let note = self.pitch as f32 + osc.coarse as f32 + osc.fine / 100.0;
+                let hz = 440.0 * 2f32.powf((note - 69.0) / 12.0) * moved.pitch_ratio;
+                *inc = (hz * ratio / rate).min(0.49);
+            }
         }
-        // Trapezoidal state-variable low-pass (stable at any cutoff).
-        let g = (PI * p.cutoff.clamp(20.0, rate * 0.45) / rate).tan();
+        let cutoff = p.cutoff * moved.cutoff_ratio;
+        let g = (PI * cutoff.clamp(20.0, rate * 0.45) / rate).tan();
         let k = 2.0 - 1.9 * p.resonance.clamp(0.0, 1.0);
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
+        let filter = Svf::new(p.filter, g, k);
+        let mut level = moved.level;
         for frame in out.chunks_exact_mut(2) {
+            level.advance();
             if !self.gate() {
                 continue;
             }
             if !self.step_envelope(attack, decay, p.sustain, release) {
                 return;
             }
-            let mut x = 0.0;
-            for i in 0..3 {
-                let osc = &p.osc[i];
-                if osc.level > 0.0 {
-                    x += osc.level * oscillator(osc.wave, self.phase[i], incs[i], &mut self.rng);
+            let (mut left, mut right) = (0.0, 0.0);
+            for (copy, incs) in incs.iter().enumerate().take(copies.count) {
+                let mut x = 0.0;
+                for ((osc, &inc), phase) in p.osc.iter().zip(incs).zip(&mut self.phase[copy]) {
+                    if osc.level > 0.0 {
+                        x += osc.level * oscillator(osc.wave, *phase, inc, &mut self.rng);
+                    }
+                    *phase += inc;
+                    if *phase >= 1.0 {
+                        *phase -= 1.0;
+                    }
                 }
-                self.phase[i] += incs[i];
-                if self.phase[i] >= 1.0 {
-                    self.phase[i] -= 1.0;
-                }
+                left += x * copies.left[copy];
+                right += x * copies.right[copy];
             }
-            let v3 = x - self.ic2;
-            let v1 = a1 * self.ic1 + a2 * v3;
-            let v2 = self.ic2 + a2 * self.ic1 + a3 * v3;
-            self.ic1 = 2.0 * v1 - self.ic1;
-            self.ic2 = 2.0 * v2 - self.ic2;
-            let y = v2 * self.env * SYNTH_GAIN;
-            frame[0] += y * gains.0;
-            frame[1] += y * gains.1;
+            // In this order, projects from before unison render bit for bit.
+            let env = self.env;
+            let left = filter.run(left, &mut self.filter[0]) * env * SYNTH_GAIN;
+            let right = if copies.wide {
+                filter.run(right, &mut self.filter[1]) * env * SYNTH_GAIN
+            } else {
+                left
+            };
+            frame[0] += left * level.now.0;
+            frame[1] += right * level.now.1;
         }
     }
 }
@@ -495,10 +541,10 @@ mod tests {
         voice.start(&note, 1);
         voice.slide_by(12.0, 100, 1_000);
         let mut out = [0.0; 200];
-        voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+        voice.render(&channel, None, 48_000.0, 120.0, 1.0, &mut out);
         assert_eq!(voice.bend, 0.0, "the slide has not started yet");
         for _ in 0..5 {
-            voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+            voice.render(&channel, None, 48_000.0, 120.0, 1.0, &mut out);
         }
         assert!(
             voice.bend > 5.0 && voice.bend < 7.0,
@@ -506,7 +552,7 @@ mod tests {
             voice.bend
         );
         for _ in 0..10 {
-            voice.render(&channel, None, 48_000.0, 1.0, &mut out);
+            voice.render(&channel, None, 48_000.0, 120.0, 1.0, &mut out);
         }
         assert_eq!(voice.bend, 12.0);
     }

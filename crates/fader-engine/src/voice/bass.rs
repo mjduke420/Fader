@@ -1,87 +1,77 @@
 //! The bass synth voice: oscillators and a sub into a 24 dB resonant
-//! low-pass swept by its own envelope, then drive.
+//! filter swept by its own envelope, then drive.
 
+use super::motion::{Copies, Moved};
 use super::{oscillator, Voice};
+use crate::svf::Svf;
 use fader_core::BassParams;
 use std::f32::consts::{PI, SQRT_2, TAU};
 
 /// Headroom so a driven, resonant bass does not clip the bus.
 const BASS_GAIN: f32 = 0.35;
 
-/// Coefficients of one trapezoidal state-variable low-pass stage.
-#[derive(Clone, Copy)]
-struct Stage {
-    a1: f32,
-    a2: f32,
-    a3: f32,
-}
-
-impl Stage {
-    fn new(g: f32, k: f32) -> Self {
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        Self { a1, a2, a3: g * a2 }
-    }
-
-    #[inline]
-    fn run(self, x: f32, ic1: &mut f32, ic2: &mut f32) -> f32 {
-        let v3 = x - *ic2;
-        let v1 = self.a1 * *ic1 + self.a2 * v3;
-        let v2 = *ic2 + self.a2 * *ic1 + self.a3 * v3;
-        *ic1 = 2.0 * v1 - *ic1;
-        *ic2 = 2.0 * v2 - *ic2;
-        v2
-    }
-}
-
 impl Voice {
-    pub(super) fn render_bass(
-        &mut self,
-        p: &BassParams,
-        rate: f32,
-        pitch_ratio: f32,
-        gains: (f32, f32),
-        out: &mut [f32],
-    ) {
+    pub(super) fn render_bass(&mut self, p: &BassParams, rate: f32, moved: Moved, out: &mut [f32]) {
         let attack = 1.0 / (p.attack.max(0.001) * rate);
         let decay = 1.0 - (-1.0 / (p.decay.max(0.001) * rate)).exp();
         let release = 1.0 - (-1.0 / (p.release.max(0.001) * rate)).exp();
         let filter_fall = (-1.0 / (p.env_decay.max(0.001) * rate)).exp();
-        let freq = 440.0 * 2f32.powf((f32::from(self.pitch) - 69.0) / 12.0) * pitch_ratio;
+        let freq = 440.0 * 2f32.powf((f32::from(self.pitch) - 69.0) / 12.0) * moved.pitch_ratio;
         let inc = (freq / rate).min(0.49);
-        let inc_reese = (inc * 2f32.powf(p.detune / 1200.0)).min(0.49);
-        let inc_sub = inc;
+        let reese = 2f32.powf(p.detune / 1200.0);
+        let copies = Copies::new(&p.unison);
         let osc_mix = 1.0 / (1.0 + p.reese + p.sub);
         // Resonance lives on the second stage; the first is a plain
         // Butterworth, so together they make a steep 24 dB slope.
         let resonance_k = 2.0 - 1.95 * p.resonance.clamp(0.0, 1.0);
         let drive = 1.0 + p.drive.clamp(0.0, 1.0) * 6.0;
         let drive_norm = 1.0 / drive.tanh();
+        let mut level = moved.level;
         for frame in out.chunks_exact_mut(2) {
+            level.advance();
             if !self.gate() {
                 continue;
             }
             if !self.step_envelope(attack, decay, p.sustain, release) {
                 return;
             }
-            let mut x = oscillator(p.wave, self.phase[0], inc, &mut self.rng);
-            if p.reese > 0.0 {
-                x += p.reese * oscillator(p.wave, self.phase[1], inc_reese, &mut self.rng);
+            let (mut left, mut right) = (0.0, 0.0);
+            for copy in 0..copies.count {
+                let inc = (inc * copies.ratio[copy]).min(0.49);
+                let inc_reese = (inc * reese).min(0.49);
+                let phase = &mut self.phase[copy];
+                let mut x = oscillator(p.wave, phase[0], inc, &mut self.rng);
+                if p.reese > 0.0 {
+                    x += p.reese * oscillator(p.wave, phase[1], inc_reese, &mut self.rng);
+                }
+                phase[0] = (phase[0] + inc).fract();
+                phase[1] = (phase[1] + inc_reese).fract();
+                left += x * copies.left[copy];
+                right += x * copies.right[copy];
             }
-            x += p.sub * (TAU * self.phase[2]).sin();
-            x *= osc_mix;
-            for (phase, step) in self.phase.iter_mut().zip([inc, inc_reese, inc_sub]) {
-                *phase = (*phase + step).fract();
-            }
+            // The sub stays single and in the middle: low notes smear when
+            // they are detuned or spread.
+            let sub = p.sub * (TAU * self.phase[0][2]).sin();
+            self.phase[0][2] = (self.phase[0][2] + inc).fract();
+            let (left, right) = ((left + sub) * osc_mix, (right + sub) * osc_mix);
 
-            let cutoff = (p.cutoff * 2f32.powf(p.env_amount * self.fenv)).clamp(20.0, rate * 0.45);
+            let cutoff = p.cutoff * moved.cutoff_ratio * 2f32.powf(p.env_amount * self.fenv);
             self.fenv *= filter_fall;
-            let g = (PI * cutoff / rate).tan();
-            let y = Stage::new(g, SQRT_2).run(x, &mut self.ic1, &mut self.ic2);
-            let y = Stage::new(g, resonance_k).run(y, &mut self.ic3, &mut self.ic4);
-            let y = (y * drive).tanh() * drive_norm * self.env * BASS_GAIN;
-            frame[0] += y * gains.0;
-            frame[1] += y * gains.1;
+            let g = (PI * cutoff.clamp(20.0, rate * 0.45) / rate).tan();
+            let stages = [
+                Svf::new(p.filter, g, SQRT_2),
+                Svf::new(p.filter, g, resonance_k),
+            ];
+            let env = self.env;
+            let mut finish = |x: f32, side: usize| {
+                let y = stages[0].run(x, &mut self.filter[side]);
+                let y = stages[1].run(y, &mut self.filter[side + 2]);
+                (y * drive).tanh() * drive_norm * env * BASS_GAIN
+            };
+            let left = finish(left, 0);
+            let right = if copies.wide { finish(right, 1) } else { left };
+            frame[0] += left * level.now.0;
+            frame[1] += right * level.now.1;
         }
     }
 }
@@ -121,7 +111,7 @@ mod tests {
         voice.start(&note(pitch), 1);
         let mut out = vec![0.0; (seconds * RATE) as usize * 2];
         for block in out.chunks_mut(512) {
-            voice.render(channel, None, RATE, 1.0, block);
+            voice.render(channel, None, RATE, 120.0, 1.0, block);
         }
         out.iter().step_by(2).copied().collect()
     }
@@ -191,13 +181,13 @@ mod tests {
         let mut voice = Voice::idle();
         voice.start(&note(40), 1);
         let mut out = vec![0.0; 4_800];
-        voice.render(&channel, None, RATE, 1.0, &mut out);
+        voice.render(&channel, None, RATE, 120.0, 1.0, &mut out);
         let env_before = voice.env;
         assert!(voice.held_after(0));
         voice.legato(&note(47), 480, 2);
         assert_eq!(voice.slide_target(), 7.0);
         assert_eq!(voice.src, 47);
-        voice.render(&channel, None, RATE, 1.0, &mut out);
+        voice.render(&channel, None, RATE, 120.0, 1.0, &mut out);
         assert!(voice.env > env_before * 0.5, "the envelope restarted");
     }
 

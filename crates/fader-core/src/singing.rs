@@ -56,6 +56,11 @@ impl Scale {
         }
     }
 
+    /// Whether a note so many semitones from the key is in the scale.
+    pub(crate) fn has(self, from_key: i32) -> bool {
+        self.semitones().contains(&from_key.rem_euclid(12))
+    }
+
     fn semitones(self) -> &'static [i32] {
         match self {
             Scale::Chromatic => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
@@ -99,9 +104,7 @@ impl Default for TuneFx {
 impl TuneFx {
     /// Whether a note is in the key and scale.
     pub fn allows(&self, note: i32) -> bool {
-        self.scale
-            .semitones()
-            .contains(&(note - i32::from(self.key)).rem_euclid(12))
+        self.scale.has(note - i32::from(self.key))
     }
 
     /// The note a voice at `pitch` (a MIDI note with a fraction) is pulled
@@ -247,6 +250,8 @@ impl Project {
         if let Instrument::Sampler(params) = &mut channel.instrument {
             // Not a one-shot, so stopping the deck or the song stops it too.
             params.one_shot = false;
+            // Sung in time with the song, so it stays so if the tempo changes.
+            params.follow_bpm = self.bpm;
         }
         channel.volume = self.voice.level;
         channel.mixer_track = self.voice.mixer_track;

@@ -21,11 +21,17 @@ const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct Sample {
     pub data: Vec<f32>,
     pub rate: u32,
+    /// How many times as long as the recording it is: 1 unless stretched.
+    pub stretch: f64,
 }
 
 impl Sample {
     pub fn frames(&self) -> usize {
         self.data.len() / 2
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.frames() as f64 / f64::from(self.rate.max(1))
     }
 
     /// Decodes a WAV, FLAC, OGG or MP3 file. Mono is duplicated to both
@@ -152,7 +158,11 @@ fn decode(path: &Path) -> Result<Sample, String> {
     if rate == 0 {
         return Err("file has no sample rate".to_string());
     }
-    Ok(Sample { data, rate })
+    Ok(Sample {
+        data,
+        rate,
+        stretch: 1.0,
+    })
 }
 
 fn finite(sample: f32) -> f32 {

@@ -8,6 +8,8 @@ mod fx;
 pub mod kit;
 mod sample;
 mod singing;
+mod stretch;
+mod svf;
 mod voice;
 
 pub use engine::{

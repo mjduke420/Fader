@@ -11,6 +11,8 @@ use fader_core::{
     TICKS_PER_BAR,
 };
 
+mod arp;
+mod clips;
 mod deck;
 mod live;
 mod plugins;
@@ -49,6 +51,13 @@ const MIDI_MOD_WHEEL: u8 = 1;
 pub struct Snapshot {
     project: Project,
     samples: Vec<Option<Arc<Sample>>>,
+    /// The decoded recording of each audio clip, by its place.
+    audio: Vec<Option<Arc<Sample>>>,
+    /// How much faster each channel's sample is read to stay in time.
+    pace: Vec<f32>,
+    /// Each channel's arpeggiator, if it is on. The project's own are off,
+    /// as its patterns are already spread out.
+    arps: Vec<Option<fader_core::Arp>>,
     /// Inserts in mixing order: each before the track it plays into.
     order: Vec<usize>,
     /// Where every automated control sits when no curve is moving it.
@@ -60,6 +69,13 @@ impl Snapshot {
     pub fn new(mut project: Project, mut samples: Vec<Option<Arc<Sample>>>) -> Self {
         project.sanitize();
         samples.resize(project.channels.len(), None);
+        let arps = spread_arps(&mut project);
+        let pace = project
+            .channels
+            .iter()
+            .zip(&samples)
+            .map(|(channel, sample)| pace(channel, sample.as_deref(), project.bpm))
+            .collect();
         let order = project.mixer_order();
         let base = project
             .automation
@@ -69,14 +85,31 @@ impl Snapshot {
         Self {
             project,
             samples,
+            audio: Vec::new(),
+            pace,
+            arps,
             order,
             base,
         }
     }
 
+    /// With the decoded recording of each audio clip on the playlist.
+    /// Stretched copies are played as long as they are; one not stretched
+    /// (yet) for the tempo still keeps time, but not its pitch.
+    pub fn with_audio(mut self, audio: Vec<Option<Arc<Sample>>>) -> Self {
+        self.audio = audio;
+        self
+    }
+
     /// The same samples with another version of the project.
     pub fn with_project(self, project: Project) -> Self {
-        Self::new(project, self.samples)
+        // This one's patterns may have been spread out already.
+        let arps = self.arps;
+        let mut made = Self::new(project, self.samples).with_audio(self.audio);
+        for (new, old) in made.arps.iter_mut().zip(arps) {
+            *new = new.or(old);
+        }
+        made
     }
 
     /// Puts every automated control back where the user left it.
@@ -90,6 +123,41 @@ impl Snapshot {
     pub fn project(&self) -> &Project {
         &self.project
     }
+}
+
+/// Turns the notes of every channel with its arpeggiator on into the run it
+/// plays, and switches it off so that only happens once.
+fn spread_arps(project: &mut Project) -> Vec<Option<fader_core::Arp>> {
+    let mut arps = Vec::with_capacity(project.channels.len());
+    for (index, channel) in project.channels.iter_mut().enumerate() {
+        let on = std::mem::take(&mut channel.arp.on);
+        let arp = channel.arp;
+        arps.push(on.then_some(arp));
+        if !on {
+            continue;
+        }
+        for pattern in &mut project.patterns {
+            if !pattern.notes(index).is_empty() {
+                let run = arp.spread(pattern.notes(index), pattern.ticks());
+                *pattern.notes_mut(index) = run;
+            }
+        }
+    }
+    arps
+}
+
+/// How much faster than its own speed a channel's sample must be read to
+/// last as long as it should: for one that follows the tempo, what its copy's
+/// stretching has not already done, and its tuning, which should not count.
+fn pace(channel: &fader_core::Channel, sample: Option<&Sample>, bpm: f32) -> f32 {
+    let (Instrument::Sampler(params), Some(sample)) = (&channel.instrument, sample) else {
+        return 1.0;
+    };
+    let wanted = fader_core::stretch_for(params.follow_bpm, params.tune, bpm);
+    if params.follow_bpm <= 0.0 || (sample.stretch - wanted).abs() < 1e-9 {
+        return 1.0;
+    }
+    (sample.stretch / wanted) as f32
 }
 
 pub enum Command {
@@ -310,6 +378,10 @@ pub struct Engine {
     take: TakeRecorder,
     /// The line inside this block that a take may start on.
     take_line: Option<Line>,
+    /// The song tick the recordings on the playlist carry on from.
+    clips_next: Option<f64>,
+    /// Keys held for the arpeggiator.
+    held: arp::HeldKeys,
     /// Plugins playing channels. Allocated at full size, and boxed, so the
     /// audio thread only moves pointers.
     #[allow(clippy::vec_box)]
@@ -364,6 +436,8 @@ impl Engine {
             monitor: true,
             take: TakeRecorder::new(),
             take_line: None,
+            clips_next: None,
+            held: arp::HeldKeys::default(),
             plugins: Self::plugin_slots(),
         };
         engine.grow_fx(MIXER_TRACKS);
@@ -460,24 +534,8 @@ impl Engine {
                 pitch,
                 vel,
             } => {
-                let note = NoteStart {
-                    deck: None,
-                    channel,
-                    pitch,
-                    src: pitch,
-                    vel,
-                    pan: 0.0,
-                    delay: 0,
-                    hold: None,
-                    live: true,
-                };
-                play_note(
-                    &self.snap.project,
-                    &mut self.voices,
-                    &mut self.age,
-                    &note,
-                    self.rate,
-                );
+                let played = self.snap.project.locked_key(channel).nearest(pitch);
+                self.key_down(channel, played, pitch, vel);
             }
             Command::NoteOff { pitch } => self.note_off(pitch),
             Command::Tap {
@@ -534,7 +592,7 @@ impl Engine {
                 }
             }
             Command::SetMonitor(on) => self.monitor = on,
-            Command::VocoderKey { pitch, vel } => self.singer.vocoder.press(pitch, vel),
+            Command::VocoderKey { pitch, vel } => self.vocoder_key(pitch, vel),
             Command::RecordVoice(take) => self.record_voice(take),
             Command::CancelVoice => self.cancel_take(),
             Command::AddPlugin(slot) => self.add_plugin(slot),
@@ -556,28 +614,14 @@ impl Engine {
         match status & 0xF0 {
             // Pads on the drum channel still play their own sounds.
             0x90 if vel > 0 && !midi_note_is_pad(status) && self.vocoding() => {
-                self.singer.vocoder.press(key, vel);
+                self.vocoder_key(key, vel);
             }
             0x90 if vel > 0 => {
-                let (channel, pitch) = self.midi_target(status & 0x0F, key);
-                let note = NoteStart {
-                    deck: None,
-                    channel,
-                    pitch,
-                    src: key,
-                    vel,
-                    pan: 0.0,
-                    delay: 0,
-                    hold: None,
-                    live: true,
-                };
-                play_note(
-                    &self.snap.project,
-                    &mut self.voices,
-                    &mut self.age,
-                    &note,
-                    self.rate,
-                );
+                let (channel, mut pitch) = self.midi_target(status & 0x0F, key);
+                if !midi_note_is_pad(status) {
+                    pitch = self.snap.project.locked_key(channel).nearest(pitch);
+                }
+                self.key_down(channel, pitch, key, vel);
             }
             0x80 | 0x90 => self.note_off(key),
             0xE0 => {
@@ -606,6 +650,7 @@ impl Engine {
 
     fn note_off(&mut self, key: u8) {
         self.singer.vocoder.release(key);
+        self.held.release(key);
         self.voices
             .iter_mut()
             .filter(|v| v.active && v.live && !v.released && v.src == key)
@@ -625,6 +670,9 @@ impl Engine {
         }
         self.beat_hit = None;
         self.take_line = None;
+        let song_at = automating.then_some(self.pos);
+        // Before the song moves on, to land on the same beats as its notes.
+        self.run_arp(frames);
         if self.playing {
             if automating {
                 self.snap.project.apply_automation(self.pos);
@@ -637,6 +685,7 @@ impl Engine {
         for bus in &mut self.bus {
             bus[..frames * 2].fill(0.0);
         }
+        self.render_clips(frames, song_at);
         self.render_voices(frames);
         self.render_plugins(frames);
         self.render_preview(frames);
@@ -757,6 +806,7 @@ impl Engine {
         let vibrato = (self.vibrato_phase * std::f32::consts::TAU).sin() * VIBRATO_DEPTH;
         let live_ratio = 2f32.powf((self.bend + self.modulation * vibrato) / 12.0);
         let tracks = self.fx.len().min(snap.project.mixer.len());
+        let bpm = snap.project.bpm;
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let Some(channel) = snap.project.channels.get(voice.channel) else {
                 voice.active = false;
@@ -773,16 +823,24 @@ impl Engine {
                 0
             };
             let ratio = if voice.live { live_ratio } else { 1.0 };
+            let ratio = ratio * snap.pace.get(voice.channel).copied().unwrap_or(1.0);
             let Some(deck) = voice.deck.map(usize::from).filter(|&d| d < DECKS) else {
                 let bus = &mut self.bus[track];
-                voice.render(channel, sample, self.rate, ratio, &mut bus[..frames * 2]);
+                voice.render(
+                    channel,
+                    sample,
+                    self.rate,
+                    bpm,
+                    ratio,
+                    &mut bus[..frames * 2],
+                );
                 continue;
             };
             // A deck's note: through the deck's filter and gain, then into
             // its insert as usual and out to the deck's sends.
             let scratch = &mut self.scratch[..frames * 2];
             scratch.fill(0.0);
-            voice.render(channel, sample, self.rate, ratio, scratch);
+            voice.render(channel, sample, self.rate, bpm, ratio, scratch);
             if let Some(filter) = &self.deck_filter[deck] {
                 filter.run(&mut voice.deck_filter, scratch);
             }
@@ -1001,6 +1059,10 @@ pub fn render_with_plugins(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_arp;
+#[cfg(test)]
+mod tests_audio;
 #[cfg(test)]
 mod tests_drums;
 #[cfg(test)]

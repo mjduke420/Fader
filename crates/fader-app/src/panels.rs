@@ -2,14 +2,10 @@
 //! window (connected devices and MIDI learn).
 
 use crate::app::FaderApp;
-use crate::{theme, widgets};
-use eframe::egui::{self, RichText, Slider};
+use crate::{instruments, theme};
+use eframe::egui::{self, RichText};
 use fader_core::library::AUDIO_EXTENSIONS;
-use fader_core::{
-    AutoTarget, BassParams, Instrument, SamplerParams, SynthParams, Wave, BASS_MAX_DETUNE,
-    BASS_MAX_ENV_OCTAVES, BASS_MAX_GLIDE, CUT_GROUPS, SAMPLER_MAX_ATTACK, SAMPLER_MAX_DECAY,
-    SAMPLER_MAX_GLIDE, SAMPLER_MAX_RELEASE, SAMPLER_MAX_TUNE,
-};
+use fader_core::Instrument;
 use fader_midi::Target;
 
 /// The selected channel's settings as a docked panel.
@@ -17,7 +13,7 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut browse = false;
     let mut automate = None;
     let mut problem = None;
-    let selected = app.view.selected;
+    let (selected, bpm) = (app.view.selected, app.project.bpm);
     let Some(channel) = app.project.channels.get_mut(app.view.selected) else {
         ui.label("No channel selected.");
         return;
@@ -26,11 +22,14 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.label("Name");
         ui.text_edit_singleline(&mut channel.name);
     });
+    instruments::arp(ui, &mut channel.arp);
     ui.separator();
     match &mut channel.instrument {
-        Instrument::Sampler(params) => browse = sampler(ui, params),
-        Instrument::Synth(params) => synth(ui, params, selected, &mut automate),
-        Instrument::Bass(params) => bass(ui, params),
+        Instrument::Sampler(params) => {
+            browse = instruments::sampler(ui, params, selected, bpm, &mut automate);
+        }
+        Instrument::Synth(params) => instruments::synth(ui, params, selected, &mut automate),
+        Instrument::Bass(params) => instruments::bass(ui, params, selected, &mut automate),
         Instrument::Plugin(params) => {
             problem = crate::plugin_panel::show(ui, params, &mut app.plugins);
         }
@@ -47,234 +46,6 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
             app.load_into_selected(&path);
         }
     }
-}
-
-/// Returns true when the user asked to browse for a sample.
-fn sampler(ui: &mut egui::Ui, params: &mut SamplerParams) -> bool {
-    let file = params
-        .path
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "(no sample)".to_string());
-    let mut browse = false;
-    ui.horizontal(|ui| {
-        ui.label("Sample");
-        ui.label(RichText::new(file).color(theme::ACCENT));
-        browse = ui.button("Browse…").clicked();
-    });
-    ui.horizontal(|ui| {
-        ui.label("Root note");
-        ui.add(egui::DragValue::new(&mut params.root).range(0..=127));
-        ui.label(RichText::new(widgets::note_name(params.root)).color(theme::TEXT_DIM));
-    });
-    ui.checkbox(
-        &mut params.one_shot,
-        "One-shot (play to the end, ignore note length)",
-    );
-    sampler_shape(ui, params);
-    ui.label(
-        RichText::new("Double-click a sample in the browser to add it as a new channel.")
-            .color(theme::TEXT_DIM)
-            .small(),
-    );
-    browse
-}
-
-/// Tuning, where it starts, its envelope, cut group and mono glide.
-fn sampler_shape(ui: &mut egui::Ui, p: &mut SamplerParams) {
-    ui.separator();
-    ui.label(
-        RichText::new("PITCH & START")
-            .color(theme::TEXT_DIM)
-            .small(),
-    );
-    ui.add(
-        Slider::new(&mut p.tune, -SAMPLER_MAX_TUNE..=SAMPLER_MAX_TUNE)
-            .step_by(0.01)
-            .suffix(" st")
-            .text("Tune"),
-    )
-    .on_hover_text("Semitones up or down; double-click to type, e.g. to put an 808 in key");
-    ui.add(Slider::new(&mut p.start, 0.0..=0.99).text("Start"))
-        .on_hover_text("Skip into the sample");
-    ui.checkbox(&mut p.reverse, "Reverse");
-    ui.separator();
-    ui.label(RichText::new("ENVELOPE").color(theme::TEXT_DIM).small());
-    ui.add(
-        Slider::new(&mut p.attack, 0.0..=SAMPLER_MAX_ATTACK)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Attack"),
-    );
-    ui.add(
-        Slider::new(&mut p.decay, 0.0..=SAMPLER_MAX_DECAY)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Decay"),
-    )
-    .on_hover_text(
-        "Fades the sound out over this time; 0 plays it whole. Shortens long 808s and crashes",
-    );
-    ui.add_enabled_ui(!p.one_shot, |ui| {
-        seconds(ui, &mut p.release, SAMPLER_MAX_RELEASE, "Release");
-    });
-    ui.separator();
-    ui.label(RichText::new("CUT & GLIDE").color(theme::TEXT_DIM).small());
-    ui.horizontal(|ui| {
-        ui.label("Cut group");
-        let label = |g: u8| {
-            if g == 0 {
-                "None".to_string()
-            } else {
-                g.to_string()
-            }
-        };
-        egui::ComboBox::from_id_salt("sampler-cut")
-            .selected_text(label(p.cut))
-            .width(60.0)
-            .show_ui(ui, |ui| {
-                for group in 0..=CUT_GROUPS {
-                    ui.selectable_value(&mut p.cut, group, label(group));
-                }
-            });
-    })
-    .response
-    .on_hover_text(
-        "Channels in the same group stop each other: put the open and closed hats in one",
-    );
-    ui.checkbox(&mut p.mono, "Mono (each note stops the one before)");
-    ui.add_enabled_ui(p.mono, |ui| {
-        ui.add(
-            Slider::new(&mut p.glide, 0.0..=SAMPLER_MAX_GLIDE)
-                .suffix(" s")
-                .text("Glide"),
-        )
-        .on_hover_text("Overlap two notes to slide between them, as an 808 does");
-    });
-}
-
-fn seconds(ui: &mut egui::Ui, value: &mut f32, max: f32, label: &str) {
-    ui.add(
-        Slider::new(value, 0.001..=max)
-            .logarithmic(true)
-            .suffix(" s")
-            .text(label),
-    );
-}
-
-/// The bass synth: mono, with glide between overlapping notes.
-fn bass(ui: &mut egui::Ui, p: &mut BassParams) {
-    ui.horizontal(|ui| {
-        ui.label("Wave");
-        egui::ComboBox::from_id_salt("bass-wave")
-            .selected_text(p.wave.label())
-            .width(80.0)
-            .show_ui(ui, |ui| {
-                for wave in Wave::ALL {
-                    ui.selectable_value(&mut p.wave, wave, wave.label());
-                }
-            });
-        widgets::knob(ui, &mut p.sub, 0.0..=1.0, 0.6, "Sub");
-        widgets::knob(ui, &mut p.reese, 0.0..=1.0, 0.0, "Reese");
-    });
-    ui.add(
-        Slider::new(&mut p.detune, 0.0..=BASS_MAX_DETUNE)
-            .suffix(" ct")
-            .text("Reese detune"),
-    );
-    ui.separator();
-    ui.label(RichText::new("FILTER").color(theme::TEXT_DIM).small());
-    ui.add(
-        Slider::new(&mut p.cutoff, 20.0..=8_000.0)
-            .logarithmic(true)
-            .suffix(" Hz")
-            .text("Cutoff"),
-    );
-    ui.add(Slider::new(&mut p.resonance, 0.0..=1.0).text("Resonance"));
-    ui.add(
-        Slider::new(&mut p.env_amount, 0.0..=BASS_MAX_ENV_OCTAVES)
-            .suffix(" oct")
-            .text("Env amount"),
-    );
-    seconds(ui, &mut p.env_decay, 5.0, "Env decay");
-    ui.add(Slider::new(&mut p.drive, 0.0..=1.0).text("Drive"));
-    ui.separator();
-    ui.label(RichText::new("AMP & GLIDE").color(theme::TEXT_DIM).small());
-    seconds(ui, &mut p.attack, 5.0, "Attack");
-    seconds(ui, &mut p.decay, 5.0, "Decay");
-    ui.add(Slider::new(&mut p.sustain, 0.0..=1.0).text("Sustain"));
-    seconds(ui, &mut p.release, 5.0, "Release");
-    ui.add(
-        Slider::new(&mut p.glide, 0.0..=BASS_MAX_GLIDE)
-            .suffix(" s")
-            .text("Glide"),
-    )
-    .on_hover_text("Overlap two notes to glide between them");
-}
-
-fn synth(
-    ui: &mut egui::Ui,
-    params: &mut SynthParams,
-    channel: usize,
-    automate: &mut Option<AutoTarget>,
-) {
-    for (index, osc) in params.osc.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(format!("Osc {}", index + 1));
-            egui::ComboBox::from_id_salt(("wave", index))
-                .selected_text(osc.wave.label())
-                .width(80.0)
-                .show_ui(ui, |ui| {
-                    for wave in Wave::ALL {
-                        ui.selectable_value(&mut osc.wave, wave, wave.label());
-                    }
-                });
-            ui.add(
-                egui::DragValue::new(&mut osc.coarse)
-                    .range(-48..=48)
-                    .suffix(" st"),
-            )
-            .on_hover_text("Semitones");
-            ui.add(
-                egui::DragValue::new(&mut osc.fine)
-                    .range(-100.0..=100.0)
-                    .suffix(" ct"),
-            )
-            .on_hover_text("Cents");
-            widgets::knob(ui, &mut osc.level, 0.0..=1.0, 0.5, "Level");
-        });
-    }
-    ui.separator();
-    ui.add(
-        Slider::new(&mut params.attack, 0.001..=5.0)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Attack"),
-    );
-    ui.add(
-        Slider::new(&mut params.decay, 0.001..=5.0)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Decay"),
-    );
-    ui.add(Slider::new(&mut params.sustain, 0.0..=1.0).text("Sustain"));
-    ui.add(
-        Slider::new(&mut params.release, 0.001..=5.0)
-            .logarithmic(true)
-            .suffix(" s")
-            .text("Release"),
-    );
-    ui.separator();
-    let cutoff = ui.add(
-        Slider::new(&mut params.cutoff, 40.0..=18_000.0)
-            .logarithmic(true)
-            .suffix(" Hz")
-            .text("Cutoff"),
-    );
-    widgets::automate_menu(&cutoff, AutoTarget::SynthCutoff(channel), automate);
-    let resonance = ui.add(Slider::new(&mut params.resonance, 0.0..=1.0).text("Resonance"));
-    widgets::automate_menu(&resonance, AutoTarget::SynthResonance(channel), automate);
 }
 
 fn learn_targets() -> Vec<Target> {

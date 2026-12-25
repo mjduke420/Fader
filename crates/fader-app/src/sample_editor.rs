@@ -31,6 +31,8 @@ pub enum EditorAction {
     Saved,
     /// New files to add as channels in the rack.
     AddChannels(Vec<PathBuf>),
+    /// One channel with these slices on its keys, and a pattern to play them.
+    Break(Vec<Range<usize>>),
     /// Make the pattern it was opened from play these parts instead.
     Replace {
         parts: Vec<Range<usize>>,
@@ -108,6 +110,7 @@ impl SampleEditor {
         Arc::new(Sample {
             data: chop::region(&self.sample.data, range),
             rate: self.sample.rate,
+            stretch: 1.0,
         })
     }
 
@@ -385,6 +388,18 @@ impl SampleEditor {
                 .clicked()
             {
                 self.save(&slices, chops_root, actions);
+            }
+            if ui
+                .add_enabled(
+                    !slices.is_empty(),
+                    egui::Button::new("Slices to one channel"),
+                )
+                .on_hover_text(
+                    "For a drum break: a slice on each key, and a pattern that plays them",
+                )
+                .clicked()
+            {
+                actions.push(EditorAction::Break(slices));
             }
         });
     }

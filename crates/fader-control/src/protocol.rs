@@ -73,6 +73,14 @@ pub enum Op {
         pattern: usize,
         swing: f32,
     },
+    /// The key the song is written in; it does not move notes.
+    SetKey {
+        root: u8,
+        scale: fader_core::singing::Scale,
+        /// Whether new notes keep to it; left as it is when not given.
+        #[serde(default)]
+        lock: Option<bool>,
+    },
     Arrange {
         clips: Vec<Clip>,
     },
@@ -93,8 +101,15 @@ pub enum NewInstrument {
         #[serde(default)]
         path: Option<PathBuf>,
     },
-    Synth,
-    Bass,
+    /// `preset` is a sound from `fader_core::presets`.
+    Synth {
+        #[serde(default)]
+        preset: Option<String>,
+    },
+    Bass {
+        #[serde(default)]
+        preset: Option<String>,
+    },
 }
 
 fn default_length() -> f32 {

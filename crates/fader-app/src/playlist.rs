@@ -1,11 +1,12 @@
 //! The playlist: patterns arranged on tracks along a bar timeline.
-//! Click to place the current pattern, drag to move a clip, right-click a
+//! Click to place the current pattern, drag a sample in, drag to move a clip, right-click a
 //! clip to rename, edit, split or delete it, right-click a track to name it, and
 //! click the ruler to move the playhead. Clips take the colour of the rack
-//! channel they play.
+//! channel they play. Holding Ctrl and dragging across clips deletes them.
 
 use crate::app::{edit_audio_menu, FaderApp};
-use crate::{automation_clips, gauges, theme, widgets};
+use crate::eraser::{Eraser, Line};
+use crate::{audio_clips, automation_clips, gauges, theme, widgets};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect, RichText, Sense,
 };
@@ -31,16 +32,22 @@ pub struct PlaylistState {
     drag: Option<(usize, i64)>,
     /// The automation clip or point being dragged.
     pub auto_drag: Option<automation_clips::Drag>,
+    /// The recording being moved or trimmed.
+    pub audio_drag: Option<audio_clips::Drag>,
     /// What the open right-click menu is about.
     menu: Option<Menu>,
     /// A drag that began on an empty spot, painting the current pattern.
     painting: bool,
+    /// Deletes clips while dragging with Ctrl held.
+    eraser: Eraser,
 }
 
 #[derive(Clone, Copy)]
 enum Menu {
     Clip(usize),
     Automation(usize),
+    /// A recording, and the tick clicked on.
+    Audio(usize, u32),
     Track(usize),
 }
 
@@ -85,7 +92,7 @@ pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         .get(app.view.pattern)
         .map_or("", |p| p.name.as_str());
     let hint = format!(
-        "Click or drag across empty bars to paint \"{pattern}\" · drag a clip to move it · right-click for more"
+        "Click or drag across empty bars to paint \"{pattern}\" · hold Ctrl to paint-delete · drag in samples · drag a clip to move it · right-click for more"
     );
     ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
     egui::ScrollArea::both()
@@ -188,7 +195,9 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
             CLIP_TEXT,
         );
     }
+    audio_clips::draw(app, ui, &painter, grid);
     automation_clips::draw(ui, &painter, &app.project, grid);
+    audio_clips::accept_drop(app, ui, grid);
     if app.is_playing() && app.view.song_mode && !app.view.live {
         let tick = app.shared.tick.load(Ordering::Relaxed);
         let x = grid.origin.x + tick as f32 / TICKS_PER_BAR as f32 * BAR_WIDTH;
@@ -201,6 +210,12 @@ fn canvas(app: &mut FaderApp, ui: &mut egui::Ui) {
 fn clip_fits(project: &Project, pattern: usize, track: usize, bar: u32) -> bool {
     let bars = |p: usize| project.patterns.get(p).map_or(1, |p| p.bars.max(1));
     let (start, end) = (bar, bar + bars(pattern));
+    let clear = |c: &fader_core::AudioClip| {
+        c.end() <= start * TICKS_PER_BAR || c.start >= end * TICKS_PER_BAR
+    };
+    if !project.audio.iter().filter(|c| c.track == track).all(clear) {
+        return false;
+    }
     project
         .clips
         .iter()
@@ -221,14 +236,36 @@ fn paint_clip(app: &mut FaderApp, grid: Grid, point: Pos2) {
     }
 }
 
+/// Deletes every clip a line crosses: patterns, recordings and automation.
+fn erase(project: &mut Project, grid: Grid, line: &Line) {
+    let mut clips = std::mem::take(&mut project.clips);
+    clips.retain(|c| !line.crosses(grid.clip_rect(project, c)));
+    project.clips = clips;
+    project
+        .audio
+        .retain(|c| !line.crosses(audio_clips::clip_rect(grid, c)));
+    project
+        .automation
+        .retain(|c| !line.crosses(automation_clips::clip_rect(grid, c)));
+}
+
 fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: Grid) {
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let press = ui.input(|i| i.pointer.press_origin());
     let in_grid = |point: &Pos2| point.x >= grid.origin.x;
+    let mut area = ui.clip_rect();
+    area.min = area.min.max(grid.origin);
+    if let Some(line) = app.playlist.eraser.follow(ui, response, area, (0, 0)) {
+        erase(&mut app.project, grid, &line);
+        return;
+    }
     if automation_clips::interact(app, ui, response, grid) {
         if response.secondary_clicked() {
             app.playlist.menu = None;
         }
+        return;
+    }
+    if audio_clips::interact(app, ui, response, grid) {
         return;
     }
     if response.clicked() {
@@ -247,6 +284,9 @@ fn interact(app: &mut FaderApp, ui: &egui::Ui, response: &egui::Response, grid: 
         app.playlist.menu = pointer.filter(|p| p.y >= grid.origin.y).map(|point| {
             if let Some(index) = automation_clips::clip_at(&app.project, grid, point) {
                 Menu::Automation(index)
+            } else if let Some(index) = audio_clips::clip_at(&app.project, grid, point) {
+                let along = (point.x - grid.origin.x) / BAR_WIDTH * TICKS_PER_BAR as f32;
+                Menu::Audio(index, along.max(0.0) as u32)
             } else if let Some(index) = grid.hit(&app.project, point) {
                 Menu::Clip(index)
             } else {
@@ -324,6 +364,12 @@ fn context_menu(app: &mut FaderApp, ui: &mut egui::Ui) {
                 ui.close_menu();
             }
         }
+        Some(Menu::Audio(index, tick)) if index < app.project.audio.len() => {
+            if audio_clips::menu(app, ui, index, tick) {
+                app.playlist.menu = None;
+                ui.close_menu();
+            }
+        }
         Some(Menu::Track(track)) => {
             ui.label("Track name");
             let mut name = app
@@ -373,6 +419,22 @@ mod tests {
         assert_eq!(GRID.track(20.0 + TRACK_HEIGHT * 1.5), 1);
         assert_eq!(GRID.track(-500.0), 0);
         assert_eq!(GRID.track(50_000.0), PLAYLIST_TRACKS - 1);
+    }
+
+    #[test]
+    fn erasing_deletes_the_clips_crossed_on_that_track_only() {
+        let mut project = Project::new();
+        for (track, bar) in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 1)] {
+            project.clips.push(Clip {
+                pattern: 0,
+                track,
+                bar,
+            });
+        }
+        let at = |bar: f32| pos2(70.0 + BAR_WIDTH * bar, 20.0 + TRACK_HEIGHT * 0.5);
+        erase(&mut project, GRID, &Line::new(at(1.5), at(2.5)));
+        let left: Vec<_> = project.clips.iter().map(|c| (c.track, c.bar)).collect();
+        assert_eq!(left, [(0, 0), (0, 3), (1, 1)]);
     }
 
     #[test]

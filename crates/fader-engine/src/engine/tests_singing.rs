@@ -236,3 +236,61 @@ fn stopping_cancels_a_take_and_no_microphone_means_no_take() {
     assert!(stage.take().is_some_and(|t| !t.finished));
     assert!(!stage.engine.playing, "nothing starts without a microphone");
 }
+
+#[test]
+fn a_locked_key_keeps_the_vocoder_and_the_keyboard_in_it() {
+    let mut project = plain_project();
+    let channel = project.add_channel(Channel::synth("Keys"));
+    project.key = fader_core::SongKey {
+        root: 9,
+        scale: fader_core::singing::Scale::Minor,
+    };
+    // C sharp, which A minor does not have.
+    let sounding = |project: &Project, vocoder: bool| {
+        let mut project = project.clone();
+        project.voice.vocoder.on = vocoder;
+        let sung = sing(Vowel::Ah, 1.0, RATE as f32, |_| 130.0);
+        // With the vocoder off the voice itself would be heard.
+        let voice = |i: usize| if vocoder { sung[i % sung.len()] } else { 0.0 };
+        let mut stage = Stage::new(project);
+        stage.handle.midi.push([0x90, 61, 100]).unwrap();
+        stage.play(9_600, voice);
+        let voices = stage.engine.voices.iter().filter(|v| v.active);
+        let pitches: Vec<u8> = voices.map(|v| v.pitch).collect();
+        // The key let go is the one pressed, whatever it played.
+        stage.handle.midi.push([0x80, 61, 0]).unwrap();
+        let after = stage.play(96_000, voice);
+        assert!(peak(&after[after.len() - 4_800..]) < 1e-3, "it hangs");
+        pitches
+    };
+    assert_eq!(sounding(&project, false), [60]);
+    assert!(sounding(&project, true).is_empty(), "the vocoder has it");
+    // A pad on the drum channel plays its sound as it is.
+    let mut stage = Stage::new(project.clone());
+    let pad = 36 + channel as u8;
+    stage.handle.midi.push([0x99, pad, 100]).unwrap();
+    stage.play(256, |_| 0.0);
+    let pad = stage.engine.voices.iter().find(|v| v.active).unwrap();
+    assert_eq!(pad.pitch, fader_core::ROOT_NOTE);
+    project.key_lock = false;
+    assert_eq!(sounding(&project, false), [61]);
+}
+
+#[test]
+fn a_locked_vocoder_sings_the_nearest_note_in_the_key() {
+    let sung = sing(Vowel::Ah, 1.0, RATE as f32, |_| 130.0);
+    let play = |key: u8, lock: bool| {
+        let mut project = plain_project();
+        project.voice.vocoder.on = true;
+        project.key.root = 9;
+        project.key.scale = fader_core::singing::Scale::Minor;
+        project.key_lock = lock;
+        let mut stage = Stage::new(project);
+        stage.handle.midi.push([0x90, key, 100]).unwrap();
+        stage.play(24_000, |i| sung[i % sung.len()])
+    };
+    let c = play(60, false);
+    assert!(peak(&c) > 0.05);
+    assert_eq!(play(61, true), c, "C sharp sings C");
+    assert_ne!(play(61, false), c, "and itself with the lock off");
+}

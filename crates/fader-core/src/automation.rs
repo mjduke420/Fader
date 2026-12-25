@@ -2,6 +2,7 @@
 //! as the song plays.
 
 use crate::model::*;
+use crate::params::{BassParam, FxParam, SamplerParam, SynthParam};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_AUTOMATION_CLIPS: usize = 64;
@@ -22,12 +23,22 @@ pub enum AutoTarget {
     MixerVolume(usize),
     MixerPan(usize),
     MixerOn(usize),
+    Synth(usize, SynthParam),
+    Bass(usize, BassParam),
+    Sampler(usize, SamplerParam),
+    /// A mixer track's effect.
+    Fx(usize, FxParam),
 }
 
 impl AutoTarget {
     /// Switches snap to on or off instead of moving smoothly.
     pub fn is_switch(self) -> bool {
-        matches!(self, AutoTarget::ChannelOn(_) | AutoTarget::MixerOn(_))
+        match self {
+            AutoTarget::ChannelOn(_) | AutoTarget::MixerOn(_) => true,
+            AutoTarget::Sampler(_, param) => param.is_switch(),
+            AutoTarget::Fx(_, param) => param.is_switch(),
+            _ => false,
+        }
     }
 
     /// The rack channel this target belongs to, if it is a channel control.
@@ -37,8 +48,14 @@ impl AutoTarget {
             | AutoTarget::ChannelPan(c)
             | AutoTarget::ChannelOn(c)
             | AutoTarget::SynthCutoff(c)
-            | AutoTarget::SynthResonance(c) => Some(c),
-            AutoTarget::MixerVolume(_) | AutoTarget::MixerPan(_) | AutoTarget::MixerOn(_) => None,
+            | AutoTarget::SynthResonance(c)
+            | AutoTarget::Synth(c, _)
+            | AutoTarget::Bass(c, _)
+            | AutoTarget::Sampler(c, _) => Some(c),
+            AutoTarget::MixerVolume(_)
+            | AutoTarget::MixerPan(_)
+            | AutoTarget::MixerOn(_)
+            | AutoTarget::Fx(..) => None,
         }
     }
 
@@ -49,6 +66,9 @@ impl AutoTarget {
             AutoTarget::ChannelOn(_) => AutoTarget::ChannelOn(channel),
             AutoTarget::SynthCutoff(_) => AutoTarget::SynthCutoff(channel),
             AutoTarget::SynthResonance(_) => AutoTarget::SynthResonance(channel),
+            AutoTarget::Synth(_, param) => AutoTarget::Synth(channel, param),
+            AutoTarget::Bass(_, param) => AutoTarget::Bass(channel, param),
+            AutoTarget::Sampler(_, param) => AutoTarget::Sampler(channel, param),
             mixer => mixer,
         }
     }
@@ -60,6 +80,10 @@ impl AutoTarget {
             AutoTarget::ChannelOn(_) | AutoTarget::MixerOn(_) => "on/off",
             AutoTarget::SynthCutoff(_) => "cutoff",
             AutoTarget::SynthResonance(_) => "resonance",
+            AutoTarget::Synth(_, param) => param.label(),
+            AutoTarget::Bass(_, param) => param.label(),
+            AutoTarget::Sampler(_, param) => param.label(),
+            AutoTarget::Fx(_, param) => param.label(),
         }
     }
 }
@@ -169,6 +193,16 @@ impl Project {
             AutoTarget::MixerVolume(t) => self.mixer.get(t)?.volume / VOLUME_MAX,
             AutoTarget::MixerPan(t) => (self.mixer.get(t)?.pan + 1.0) / 2.0,
             AutoTarget::MixerOn(t) => switch(!self.mixer.get(t)?.mute),
+            AutoTarget::Synth(c, param) => param.position(synth(c)?),
+            AutoTarget::Bass(c, param) => match &self.channels.get(c)?.instrument {
+                Instrument::Bass(bass) => param.position(bass),
+                _ => return None,
+            },
+            AutoTarget::Sampler(c, param) => match &self.channels.get(c)?.instrument {
+                Instrument::Sampler(sampler) => param.position(sampler),
+                _ => return None,
+            },
+            AutoTarget::Fx(t, param) => param.position(&self.mixer.get(t)?.fx),
         })
     }
 
@@ -219,7 +253,31 @@ impl Project {
                     track.mute = !on;
                 }
             }
+            AutoTarget::Synth(c, param) => {
+                if let Some(Instrument::Synth(synth)) = self.instrument_mut(c) {
+                    param.set_position(synth, value);
+                }
+            }
+            AutoTarget::Bass(c, param) => {
+                if let Some(Instrument::Bass(bass)) = self.instrument_mut(c) {
+                    param.set_position(bass, value);
+                }
+            }
+            AutoTarget::Sampler(c, param) => {
+                if let Some(Instrument::Sampler(sampler)) = self.instrument_mut(c) {
+                    param.set_position(sampler, value);
+                }
+            }
+            AutoTarget::Fx(t, param) => {
+                if let Some(track) = self.mixer.get_mut(t) {
+                    param.set_position(&mut track.fx, value);
+                }
+            }
         }
+    }
+
+    fn instrument_mut(&mut self, channel: usize) -> Option<&mut Instrument> {
+        self.channels.get_mut(channel).map(|c| &mut c.instrument)
     }
 
     /// What an automation clip is called on the arrangement, like "Kick volume".
@@ -227,9 +285,10 @@ impl Project {
         let owner = match target.channel() {
             Some(channel) => self.channels.get(channel).map(|c| c.name.as_str()),
             None => match target {
-                AutoTarget::MixerVolume(t) | AutoTarget::MixerPan(t) | AutoTarget::MixerOn(t) => {
-                    self.mixer.get(t).map(|t| t.name.as_str())
-                }
+                AutoTarget::MixerVolume(t)
+                | AutoTarget::MixerPan(t)
+                | AutoTarget::MixerOn(t)
+                | AutoTarget::Fx(t, _) => self.mixer.get(t).map(|t| t.name.as_str()),
                 _ => None,
             },
         };
@@ -249,6 +308,7 @@ impl Project {
         }
         let used = |track: usize| {
             self.clips.iter().any(|c| c.track == track)
+                || self.audio.iter().any(|c| c.track == track)
                 || self.automation.iter().any(|c| c.track == track)
         };
         let track = (0..PLAYLIST_TRACKS)
@@ -449,6 +509,28 @@ mod tests {
             targets,
             [AutoTarget::SynthCutoff(1), AutoTarget::MixerVolume(1)]
         );
+    }
+
+    #[test]
+    fn instrument_and_effect_settings_can_be_automated() {
+        let mut p = project();
+        p.add_channel(Channel::bass("Wob"));
+        let depth = AutoTarget::Bass(2, BassParam::Lfo1Depth);
+        let wet = AutoTarget::Fx(1, FxParam::ReverbMix);
+        assert!(p.automate(depth).is_some());
+        assert!(p.automate(wet).is_some());
+        assert_eq!(p.auto_label(depth), "Wob LFO 1 depth");
+        assert_eq!(p.auto_label(wet), "Insert 1 reverb mix");
+        assert_eq!(p.automate(AutoTarget::Bass(0, BassParam::Sub)), None);
+        let json = p.to_json().unwrap();
+        assert!(Project::from_json(&json).unwrap() == p, "saved and loaded");
+        p.remove_channel(0);
+        assert_eq!(
+            p.automation[0].target,
+            AutoTarget::Bass(1, BassParam::Lfo1Depth)
+        );
+        p.remove_channel(1);
+        assert_eq!(p.automation.len(), 1, "the effect's curve stays");
     }
 
     #[test]

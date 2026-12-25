@@ -1,7 +1,9 @@
 //! Small custom widgets shared by the windows.
 
 use crate::theme;
-use eframe::egui::{self, vec2, Color32, Response, Sense, Ui};
+use eframe::egui::emath::Numeric;
+use eframe::egui::{self, vec2, Color32, Response, Sense, Slider, Ui};
+use fader_core::singing::{Scale, KEY_NAMES};
 use fader_core::{AutoTarget, Project};
 use std::ops::RangeInclusive;
 
@@ -107,11 +109,82 @@ pub fn automate_menu(response: &Response, target: AutoTarget, wanted: &mut Optio
     });
 }
 
+/// A slider that stays put under the right button, which egui's own would
+/// follow, so that a right-click can open a menu on it.
+pub fn slider<'a, N: Numeric>(ui: &Ui, value: &'a mut N, range: RangeInclusive<N>) -> Slider<'a> {
+    let held = ui.input(|i| i.pointer.secondary_down() || i.pointer.secondary_released());
+    let range = range.start().to_f64()..=range.end().to_f64();
+    let slider = Slider::from_get_set(range, move |new| {
+        if let (Some(new), false) = (new, held) {
+            *value = N::from_f64(new);
+        }
+        value.to_f64()
+    });
+    if N::INTEGRAL {
+        slider.integer()
+    } else {
+        slider
+    }
+}
+
+/// Adds a [`slider`] with the "Automate" menu on all of it.
+pub fn automated(
+    ui: &mut Ui,
+    slider: Slider,
+    target: AutoTarget,
+    wanted: &mut Option<AutoTarget>,
+) -> Response {
+    let response = ui.add(slider);
+    // egui's slider feels clicks on its number only, not on its track.
+    let track = response
+        .rect
+        .with_max_x(response.rect.left() + ui.spacing().slider_width);
+    let track = ui.interact(track, response.id.with("automate"), Sense::click());
+    automate_menu(&track, target, wanted);
+    automate_menu(&response, target, wanted);
+    response
+}
+
 /// Where a fader ends up after a vertical drag of `delta_y` pixels over a
 /// travel of `travel` pixels: up is louder, and it stops at the ends.
 pub fn fader_drag(value: f32, delta_y: f32, range: &RangeInclusive<f32>, travel: f32) -> f32 {
     let (lo, hi) = (*range.start(), *range.end());
     (value - delta_y * (hi - lo) / travel.max(1.0)).clamp(lo, hi)
+}
+
+/// The song's key and scale, and the lock that keeps notes to them.
+pub fn song_key(ui: &mut egui::Ui, project: &mut Project) {
+    let scale_label = |scale| match scale {
+        Scale::Chromatic => "No scale",
+        other => other.label(),
+    };
+    let key = &mut project.key;
+    egui::ComboBox::from_id_salt("song_key")
+        .selected_text(KEY_NAMES[usize::from(key.root % 12)])
+        .width(44.0)
+        .show_ui(ui, |ui| {
+            for (root, name) in (0u8..).zip(KEY_NAMES) {
+                ui.selectable_value(&mut key.root, root, name);
+            }
+        });
+    egui::ComboBox::from_id_salt("song_scale")
+        .selected_text(scale_label(key.scale))
+        .width(124.0)
+        .show_ui(ui, |ui| {
+            for scale in Scale::ALL {
+                ui.selectable_value(&mut key.scale, scale, scale_label(scale));
+            }
+        })
+        .response
+        .on_hover_text("The song's key. Its notes are the light rows in the piano roll");
+    let has_key = key.scale != Scale::Chromatic;
+    ui.add_enabled_ui(has_key, |ui| {
+        ui.toggle_value(&mut project.key_lock, "Lock")
+            .on_hover_text(
+                "Notes you paint, move or play on the keyboard stay in the key, and so does \
+             the vocoder. Drums and sliced breaks are left alone",
+            );
+    });
 }
 
 #[cfg(test)]

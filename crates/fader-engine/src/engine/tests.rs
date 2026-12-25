@@ -22,6 +22,7 @@ fn click_sample() -> Arc<Sample> {
     Arc::new(Sample {
         data: vec![1.0; 200],
         rate: RATE,
+        stretch: 1.0,
     })
 }
 

@@ -45,6 +45,9 @@ impl Project {
             channels: Vec::new(),
             patterns: vec![Pattern::new("Pattern 1")],
             clips: Vec::new(),
+            audio: Vec::new(),
+            key: crate::harmony::SongKey::default(),
+            key_lock: true,
             mixer: (0..MIXER_TRACKS)
                 .map(|i| {
                     let mut track = MixTrack::new(mix_track_name(i));
@@ -81,7 +84,7 @@ impl Project {
     }
 
     /// Whether nothing sits on a playlist track over a run of bars.
-    pub(crate) fn track_free(&self, track: usize, bar: u32, bars: u32) -> bool {
+    pub fn track_free(&self, track: usize, bar: u32, bars: u32) -> bool {
         let overlaps = |start: u32, len: u32| start < bar + bars && bar < start + len;
         let patterns = self.clips.iter().any(|c| {
             c.track == track && overlaps(c.bar, self.pattern_ticks(c.pattern) / TICKS_PER_BAR)
@@ -90,7 +93,11 @@ impl Project {
             .automation
             .iter()
             .any(|c| c.track == track && overlaps(c.bar, c.bars));
-        !patterns && !curves
+        let audio = self.audio.iter().any(|c| {
+            let from = c.start / TICKS_PER_BAR;
+            c.track == track && overlaps(from, c.end().div_ceil(TICKS_PER_BAR) - from)
+        });
+        !patterns && !curves && !audio
     }
 
     /// Breaks a playlist clip into one clip per channel that plays in it,
@@ -321,8 +328,8 @@ impl Project {
             .map_or(TICKS_PER_BAR, Pattern::ticks)
     }
 
-    /// Length of the arrangement: the end of the last pattern or automation
-    /// clip, or four bars when the playlist is empty.
+    /// Length of the arrangement in whole bars: the end of the last pattern,
+    /// recording or automation clip, or four bars when the playlist is empty.
     pub fn song_ticks(&self) -> u32 {
         let patterns = self
             .clips
@@ -332,7 +339,15 @@ impl Project {
             .automation
             .iter()
             .map(|c| c.bar * TICKS_PER_BAR + c.ticks());
-        patterns.chain(curves).max().unwrap_or(4 * TICKS_PER_BAR)
+        let audio = self
+            .audio
+            .iter()
+            .map(|c| c.end().next_multiple_of(TICKS_PER_BAR));
+        patterns
+            .chain(curves)
+            .chain(audio)
+            .max()
+            .unwrap_or(4 * TICKS_PER_BAR)
     }
 
     pub fn step_on(&self, pattern: usize, channel: usize, step: u32) -> bool {
@@ -459,6 +474,7 @@ impl Project {
             channel.volume = finite_or(channel.volume, 0.8).clamp(0.0, 1.25);
             channel.pan = finite_or(channel.pan, 0.0).clamp(-1.0, 1.0);
             channel.mixer_track = channel.mixer_track.min(self.mixer.len() - 1);
+            channel.arp.sanitize();
             match &mut channel.instrument {
                 Instrument::Synth(s) => sanitize_synth(s),
                 Instrument::Bass(b) => sanitize_bass(b),
@@ -477,6 +493,8 @@ impl Project {
         let pattern_count = self.patterns.len();
         self.clips
             .retain(|c| c.pattern < pattern_count && c.track < PLAYLIST_TRACKS && c.bar < 10_000);
+        self.key.sanitize();
+        self.sanitize_audio();
         self.sanitize_automation();
     }
 
@@ -549,6 +567,8 @@ fn sanitize_fx(fx: &mut TrackFx) {
     fx.reverb.size = finite_or(fx.reverb.size, 0.6).clamp(0.0, 1.0);
     fx.reverb.damp = finite_or(fx.reverb.damp, 0.5).clamp(0.0, 1.0);
     fx.reverb.mix = finite_or(fx.reverb.mix, 0.25).clamp(0.0, 1.0);
+    fx.saturate.sanitize();
+    fx.ott.sanitize();
     fx.limiter.sanitize();
 }
 
@@ -561,6 +581,9 @@ fn sanitize_sampler(s: &mut SamplerParams) {
     s.release = finite_or(s.release, 0.05).clamp(0.001, SAMPLER_MAX_RELEASE);
     s.cut = s.cut.min(CUT_GROUPS);
     s.glide = finite_or(s.glide, 0.0).clamp(0.0, SAMPLER_MAX_GLIDE);
+    s.follow_bpm = crate::audio_clip::tidy_follow(s.follow_bpm);
+    s.slices = crate::audio_clip::tidy_slices(&s.slices);
+    s.mods.sanitize();
 }
 
 fn sanitize_bass(b: &mut BassParams) {
@@ -577,6 +600,8 @@ fn sanitize_bass(b: &mut BassParams) {
     b.decay = finite_or(b.decay, 0.3).clamp(0.001, 5.0);
     b.sustain = finite_or(b.sustain, 0.8).clamp(0.0, 1.0);
     b.release = finite_or(b.release, 0.08).clamp(0.001, 5.0);
+    b.unison.sanitize();
+    b.mods.sanitize();
 }
 
 fn sanitize_synth(s: &mut SynthParams) {
@@ -591,6 +616,8 @@ fn sanitize_synth(s: &mut SynthParams) {
     s.release = finite_or(s.release, 0.2).clamp(0.0, 10.0);
     s.cutoff = finite_or(s.cutoff, 4000.0).clamp(20.0, 20_000.0);
     s.resonance = finite_or(s.resonance, 0.2).clamp(0.0, 1.0);
+    s.unison.sanitize();
+    s.mods.sanitize();
 }
 
 #[cfg(test)]

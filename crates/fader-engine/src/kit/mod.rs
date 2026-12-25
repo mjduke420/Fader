@@ -4,6 +4,7 @@
 
 mod drums;
 mod dsp;
+mod effects;
 mod ensemble;
 mod tonal;
 
@@ -14,16 +15,19 @@ use std::path::{Path, PathBuf};
 pub const KIT_FOLDER: &str = "Fader Kit";
 pub const DRUMS_FOLDER: &str = "Drums";
 pub const INSTRUMENTS_FOLDER: &str = "Instruments";
+pub const EFFECTS_FOLDER: &str = "Effects";
 
 /// One sound in the kit.
 pub struct KitSound {
-    /// `DRUMS_FOLDER` or `INSTRUMENTS_FOLDER`.
+    /// `DRUMS_FOLDER`, `INSTRUMENTS_FOLDER` or `EFFECTS_FOLDER`.
     pub folder: &'static str,
     /// The file name without `.wav`.
     pub name: &'static str,
     /// The MIDI note a pitched instrument was rendered at; drums have none
     /// and play as one-shots.
     pub root: Option<u8>,
+    /// The tempo a riser fills whole bars at, so it can follow the song's.
+    pub bpm: Option<f32>,
     render: fn() -> Vec<f32>,
 }
 
@@ -51,6 +55,17 @@ const fn drum(name: &'static str, render: fn() -> Vec<f32>) -> KitSound {
         folder: DRUMS_FOLDER,
         name,
         root: None,
+        bpm: None,
+        render,
+    }
+}
+
+const fn effect(name: &'static str, bpm: Option<f32>, render: fn() -> Vec<f32>) -> KitSound {
+    KitSound {
+        folder: EFFECTS_FOLDER,
+        name,
+        root: None,
+        bpm,
         render,
     }
 }
@@ -60,6 +75,7 @@ const fn instrument(name: &'static str, root: u8, render: fn() -> Vec<f32>) -> K
         folder: INSTRUMENTS_FOLDER,
         name,
         root: Some(root),
+        bpm: None,
         render,
     }
 }
@@ -67,7 +83,7 @@ const fn instrument(name: &'static str, root: u8, render: fn() -> Vec<f32>) -> K
 /// The sample rate kit sounds are rendered and written at.
 pub const RATE: u32 = dsp::RATE as u32;
 
-static SOUNDS: [KitSound; 24] = [
+static SOUNDS: [KitSound; 32] = [
     drum("Kick", drums::kick),
     drum("Boom", drums::boom),
     drum("Snare", drums::snare),
@@ -81,6 +97,9 @@ static SOUNDS: [KitSound; 24] = [
     drum("High Tom", drums::high_tom),
     drum("Cowbell", drums::cowbell),
     drum("Shaker", drums::shaker),
+    drum("Punch Kick", drums::punch_kick),
+    drum("Break Snare", drums::break_snare),
+    drum("Trap Snare", drums::trap_snare),
     instrument("Bass Pluck", tonal::BASS_ROOT, tonal::bass_pluck),
     instrument("Sub Bass", tonal::BASS_ROOT, tonal::sub_bass),
     instrument("Electric Piano", tonal::KEYS_ROOT, tonal::electric_piano),
@@ -92,6 +111,11 @@ static SOUNDS: [KitSound; 24] = [
     instrument("Choir", tonal::KEYS_ROOT, ensemble::choir),
     instrument("Horns", tonal::KEYS_ROOT, ensemble::horns),
     instrument("80s Bass", tonal::BASS_ROOT, ensemble::eighties_bass),
+    effect("Riser", Some(effects::TEMPO), effects::riser),
+    effect("Synth Riser", Some(effects::TEMPO), effects::synth_riser),
+    effect("Downlifter", Some(effects::TEMPO), effects::downlifter),
+    effect("Impact", None, effects::impact),
+    effect("Sub Drop", None, effects::sub_drop),
 ];
 
 /// Every sound in the kit.
@@ -130,14 +154,21 @@ pub fn install(library: &Path) -> Result<usize, String> {
 /// The root note of a pitched kit instrument at `path`, or `None` for drums
 /// and any file that is not part of the kit.
 pub fn instrument_root(path: &Path) -> Option<u8> {
+    in_kit(path)?.root
+}
+
+/// The tempo a kit riser at `path` was made at, for one that should follow
+/// the song's.
+pub fn effect_bpm(path: &Path) -> Option<f32> {
+    in_kit(path)?.bpm
+}
+
+/// The kit sound a file is, going by its folders and name.
+fn in_kit(path: &Path) -> Option<&'static KitSound> {
     let folder = path.parent()?;
-    let in_kit =
-        folder.file_name()? == INSTRUMENTS_FOLDER && folder.parent()?.file_name()? == KIT_FOLDER;
-    if !in_kit {
-        return None;
-    }
-    let name = path.file_stem()?.to_str()?;
-    sound(name).and_then(|s| s.root)
+    let sound = sound(path.file_stem()?.to_str()?)?;
+    let here = folder.file_name()? == sound.folder && folder.parent()?.file_name()? == KIT_FOLDER;
+    here.then_some(sound)
 }
 
 #[cfg(test)]

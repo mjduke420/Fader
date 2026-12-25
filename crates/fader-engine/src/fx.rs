@@ -1,13 +1,18 @@
-//! Per-mixer-track effects: guitar amp, parametric EQ, bitcrusher, low-pass
-//! filter, tempo-synced delay and reverb.
+//! Per-mixer-track effects: guitar amp, parametric EQ, bitcrusher, filter,
+//! tempo-synced delay and reverb.
 //! All buffers are allocated up front so processing never allocates.
 
 mod amp;
 mod dynamics;
+mod ott;
+mod saturate;
 
+use crate::svf::Svf;
 use amp::AmpState;
 use dynamics::{DuckState, LimiterState};
-use fader_core::{CrushFx, DuckFx, EqBand, EqFx, EqShape, LimiterFx, TrackFx, EQ_BANDS};
+use fader_core::{CrushFx, DuckFx, EqBand, EqFx, EqShape, FilterFx, LimiterFx, TrackFx, EQ_BANDS};
+use ott::OttState;
+use saturate::SaturatorState;
 use std::f32::consts::PI;
 
 const MAX_DELAY_SECONDS: usize = 2;
@@ -174,11 +179,13 @@ pub struct FxState {
     amp: AmpState,
     /// Filter memory of each EQ band, for the left and right side.
     eq: [[[f32; 2]; 2]; EQ_BANDS],
-    filter_ic1: [f32; 2],
-    filter_ic2: [f32; 2],
+    /// Filter memory of the left and right side.
+    filter: [[f32; 2]; 2],
     /// How far through the current held sample the crusher is, 0..1.
     crush_phase: f32,
     crush_hold: [f32; 2],
+    saturate: SaturatorState,
+    ott: OttState,
     delay: Vec<f32>,
     delay_pos: usize,
     reverb: Reverb,
@@ -192,10 +199,11 @@ impl FxState {
         Self {
             amp: AmpState::default(),
             eq: [[[0.0; 2]; 2]; EQ_BANDS],
-            filter_ic1: [0.0; 2],
-            filter_ic2: [0.0; 2],
+            filter: [[0.0; 2]; 2],
             crush_phase: 1.0,
             crush_hold: [0.0; 2],
+            saturate: SaturatorState::default(),
+            ott: OttState::new(),
             delay: vec![0.0; delay_frames.max(2) * 2],
             delay_pos: 0,
             reverb: Reverb::new(rate),
@@ -223,8 +231,18 @@ impl FxState {
             self.crush_phase = 1.0;
             self.crush_hold = [0.0; 2];
         }
+        if fx.saturate.on {
+            self.saturate.process(&fx.saturate, buf);
+        } else {
+            self.saturate.reset();
+        }
         if fx.filter.on {
-            self.filter(fx.filter.cutoff, fx.filter.resonance, rate, buf);
+            self.filter(&fx.filter, rate, buf);
+        }
+        if fx.ott.on {
+            self.ott.process(&fx.ott, rate, buf);
+        } else {
+            self.ott.reset();
         }
         if fx.delay.on {
             let seconds = fx.delay.steps as f32 * 15.0 / bpm.max(1.0);
@@ -296,20 +314,14 @@ impl FxState {
         }
     }
 
-    fn filter(&mut self, cutoff: f32, resonance: f32, rate: f32, buf: &mut [f32]) {
-        let g = (PI * cutoff.clamp(20.0, rate * 0.45) / rate).tan();
-        let k = 2.0 - 1.9 * resonance.clamp(0.0, 1.0);
-        let a1 = 1.0 / (1.0 + g * (g + k));
-        let a2 = g * a1;
-        let a3 = g * a2;
+    fn filter(&mut self, fx: &FilterFx, rate: f32, buf: &mut [f32]) {
+        let g = (PI * fx.cutoff.clamp(20.0, rate * 0.45) / rate).tan();
+        let k = 2.0 - 1.9 * fx.resonance.clamp(0.0, 1.0);
+        let svf = Svf::new(fx.kind, g, k);
         for frame in buf.chunks_exact_mut(2) {
-            for side in 0..2 {
-                let v3 = frame[side] - self.filter_ic2[side];
-                let v1 = a1 * self.filter_ic1[side] + a2 * v3;
-                let v2 = self.filter_ic2[side] + a2 * self.filter_ic1[side] + a3 * v3;
-                self.filter_ic1[side] = 2.0 * v1 - self.filter_ic1[side];
-                self.filter_ic2[side] = 2.0 * v2 - self.filter_ic2[side] + ANTI_DENORMAL;
-                frame[side] = v2;
+            for (sample, memory) in frame.iter_mut().zip(&mut self.filter) {
+                *sample = svf.run(*sample, memory);
+                memory[1] += ANTI_DENORMAL;
             }
         }
     }

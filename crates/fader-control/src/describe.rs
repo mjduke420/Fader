@@ -79,7 +79,10 @@ pub fn describe(project: &Project) -> Value {
         "channels": channels,
         "patterns": patterns,
         "mixer": mixer,
+        "key": project.key,
+        "key_lock": project.key_lock,
         "clips": project.clips,
+        "audio_clips": project.audio,
         "guide": "Steps are sixteenth notes from 0; a bar has 16. Pitch is a MIDI note \
                   (60 = middle C, 36 = C2). Drum steps play at pitch 60. Mixer track 0 is \
                   the master. Change any setting shown here with update_channel or \

@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use fader_core::library::resolve_sample;
-use fader_core::{Channel, Instrument, Project, PPQ};
+use fader_core::{stretch_for, Channel, Instrument, Project, PPQ};
 use fader_engine::{render_offline, write_flac, write_wav, Sample, Snapshot};
 
 const RATE: u32 = 44_100;
@@ -70,7 +70,15 @@ fn render(input: &Path, output: &Path) -> Result<String, String> {
     for channel in &project.channels {
         samples.push(match &channel.instrument {
             Instrument::Sampler(params) => match &params.path {
-                Some(path) => Some(load(path, &roots, &channel.name)?),
+                Some(path) => {
+                    let sample = load(path, &roots, &format!("channel {:?}", channel.name))?;
+                    let stretch = stretch_for(params.follow_bpm, params.tune, project.bpm);
+                    Some(if params.follow_bpm > 0.0 {
+                        Arc::new(sample.stretched(stretch))
+                    } else {
+                        sample
+                    })
+                }
                 None => None,
             },
             Instrument::Synth(_) | Instrument::Bass(_) => None,
@@ -83,7 +91,14 @@ fn render(input: &Path, output: &Path) -> Result<String, String> {
             }
         });
     }
-    let audio = render_offline(Snapshot::new(project, samples), RATE, true, 0, TAIL_SECONDS);
+    let mut recordings = Vec::with_capacity(project.audio.len());
+    for clip in &project.audio {
+        let sample = load(&clip.path, &roots, &format!("audio clip {:?}", clip.name))?;
+        let stretch = stretch_for(clip.follow_bpm, clip.tune, project.bpm);
+        recordings.push(Some(Arc::new(sample.stretched(stretch))));
+    }
+    let snapshot = Snapshot::new(project, samples).with_audio(recordings);
+    let audio = render_offline(snapshot, RATE, true, 0, TAIL_SECONDS);
     let flac = output
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
@@ -102,9 +117,9 @@ fn render(input: &Path, output: &Path) -> Result<String, String> {
     ))
 }
 
-fn load(path: &Path, roots: &[PathBuf], channel: &str) -> Result<Arc<Sample>, String> {
+fn load(path: &Path, roots: &[PathBuf], what: &str) -> Result<Arc<Sample>, String> {
     let found = resolve_sample(path, roots)
-        .ok_or_else(|| format!("channel {channel:?}: sample {} not found", path.display()))?;
+        .ok_or_else(|| format!("{what}: sample {} not found", path.display()))?;
     Sample::load(&found).map(Arc::new)
 }
 

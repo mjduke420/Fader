@@ -14,6 +14,7 @@ fn sample(frames: usize, value: impl Fn(usize) -> f32) -> Arc<Sample> {
     Arc::new(Sample {
         data: (0..frames).flat_map(|i| [value(i), value(i)]).collect(),
         rate: RATE,
+        stretch: 1.0,
     })
 }
 
