@@ -44,7 +44,7 @@ enum Hit {
     Body(usize),
 }
 
-fn clip_rect(grid: Grid, clip: &AutomationClip) -> Rect {
+pub fn clip_rect(grid: Grid, clip: &AutomationClip) -> Rect {
     let min = pos2(
         grid.origin.x + clip.bar as f32 * BAR_WIDTH,
         grid.origin.y + clip.track as f32 * TRACK_HEIGHT,

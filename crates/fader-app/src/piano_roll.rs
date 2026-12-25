@@ -6,6 +6,7 @@
 //! it sets the song's key, which new notes keep to, and paints whole chords.
 
 use crate::app::FaderApp;
+use crate::eraser::Eraser;
 use crate::note_lane::{self, Lane};
 use crate::{theme, widgets};
 use eframe::egui::{
@@ -15,6 +16,7 @@ use fader_core::singing::Scale;
 use fader_core::{ChordKind, Note, SongKey, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
 use std::sync::atomic::Ordering;
 
+mod erase;
 mod select;
 
 pub use select::{chop, copy, cut, delete, paste, select_all};
@@ -56,6 +58,8 @@ const LANE_GAP: f32 = 6.0;
 pub struct PianoState {
     pub tool: Tool,
     drag: Option<Drag>,
+    /// Deletes notes while dragging with Ctrl held.
+    eraser: Eraser,
     /// Selected notes (by value) and the (pattern, channel) they are in.
     selected: Vec<Note>,
     select_view: (usize, usize),
@@ -86,6 +90,7 @@ impl Default for PianoState {
         Self {
             tool: Tool::Paint,
             drag: None,
+            eraser: Eraser::default(),
             selected: Vec::new(),
             select_view: (0, 0),
             select_drag: None,
@@ -247,7 +252,9 @@ fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32
                 app.piano.scrolled_to_root = true;
             }
             let keys_left = ui.clip_rect().left().max(rect.left());
+            let erasing = erase::interact(app, ui, &response, grid, keys_left);
             match app.piano.tool {
+                _ if erasing => {}
                 Tool::Paint => interact(app, ui, &response, grid, keys_left, total_ticks),
                 Tool::Select => select::interact(app, ui, &response, grid, keys_left),
             }
@@ -309,9 +316,15 @@ fn tool_button(ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str) -> boo
 fn tools(app: &mut FaderApp, ui: &mut egui::Ui) {
     let state = &mut app.piano;
     ui.selectable_value(&mut state.tool, Tool::Paint, "Paint")
-        .on_hover_text("Click to add notes, drag to move or lengthen one, right-click to delete");
+        .on_hover_text(
+            "Click to add notes, drag to move or lengthen one. \
+             Hold Ctrl and drag across notes to delete them, or right-click one",
+        );
     ui.selectable_value(&mut state.tool, Tool::Select, "Select")
-        .on_hover_text("Drag a box or click notes (Shift adds), drag to move them together");
+        .on_hover_text(
+            "Drag a box or click notes (Shift adds), drag to move them together. \
+             Hold Ctrl and drag across notes to delete them",
+        );
     if state.tool != Tool::Select {
         return;
     }

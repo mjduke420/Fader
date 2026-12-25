@@ -8,6 +8,7 @@ mod browser;
 mod config;
 mod dock;
 mod eq_editor;
+mod eraser;
 mod flkey;
 mod gauges;
 mod input;

@@ -61,7 +61,7 @@ fn tick_at(grid: Grid, x: f32, free: bool) -> i64 {
     ((tick / snap).round() * snap) as i64
 }
 
-fn clip_rect(grid: Grid, clip: &AudioClip) -> Rect {
+pub fn clip_rect(grid: Grid, clip: &AudioClip) -> Rect {
     let top = grid.origin.y + clip.track as f32 * TRACK_HEIGHT;
     Rect::from_min_max(
         pos2(x_of(grid, clip.start), top),
