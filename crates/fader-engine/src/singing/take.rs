@@ -14,8 +14,10 @@ const EDGE: f32 = 0.004;
 /// A vocal being recorded. Made by the UI thread with room for the longest
 /// take, filled by the engine, and handed back when done or cancelled.
 pub struct VoiceTake {
-    /// The voice, one channel.
+    /// The voice, one channel, or a guitar's left side.
     pub audio: Vec<f32>,
+    /// A guitar's right side; a voice has none.
+    pub right: Option<Vec<f32>>,
     pub bars: u32,
     /// Where on the playhead it began, in ticks.
     pub start: u32,
@@ -33,6 +35,7 @@ impl VoiceTake {
         let longest = bars as f32 * BEATS_PER_BAR * 60.0 / MIN_BPM * rate;
         Self {
             audio: Vec::with_capacity(longest as usize + 1),
+            right: None,
             bars,
             start: 0,
             finished: false,
@@ -40,17 +43,36 @@ impl VoiceTake {
         }
     }
 
+    /// A take of the guitar, in stereo.
+    pub fn guitar(bars: u32, delay: f32, rate: f32) -> Self {
+        let mut take = Self::new(bars, delay, rate);
+        take.right = Some(Vec::with_capacity(take.audio.capacity()));
+        take
+    }
+
+    pub fn is_guitar(&self) -> bool {
+        self.right.is_some()
+    }
+
+    /// Exact silence from start to end.
+    pub fn is_silent(&self) -> bool {
+        let mut all = self.audio.iter().chain(self.right.iter().flatten());
+        all.all(|s| *s == 0.0)
+    }
+
     /// The take as interleaved stereo with its ends faded, ready to save.
     pub fn stereo(&self, rate: f32) -> Vec<f32> {
         let edge = (EDGE * rate).max(1.0);
         let count = self.audio.len();
+        let right = self.right.as_ref().unwrap_or(&self.audio);
         self.audio
             .iter()
+            .zip(right)
             .enumerate()
-            .flat_map(|(i, &s)| {
+            .flat_map(|(i, (&l, &r))| {
                 let from_end = i.min(count - 1 - i) as f32;
-                let s = s * (from_end / edge).min(1.0);
-                [s, s]
+                let fade = (from_end / edge).min(1.0);
+                [l * fade, r * fade]
             })
             .collect()
     }
@@ -156,12 +178,14 @@ impl TakeRecorder {
         }
     }
 
-    /// Records a block of the voice; `line` is the line inside it, if any,
+    /// Records a block of the voice, or of a guitar's two sides (`right` is
+    /// the voice again for a voice); `line` is the line inside it, if any,
     /// and `engine_delay` how late the voice leaves the engine, in seconds.
     /// Returns the take once it is full.
     pub fn record(
         &mut self,
         voice: &[f32],
+        right: &[f32],
         line: Option<Line>,
         engine_delay: f32,
         bpm: f32,
@@ -180,17 +204,22 @@ impl TakeRecorder {
             take.start = line.tick;
             from = line.frame;
             // Never more than there is room for: this must not allocate.
-            let frames = (frames.round() as usize).min(take.audio.capacity());
+            let room = take.right.as_ref().map_or(usize::MAX, Vec::capacity);
+            let frames = (frames.round() as usize)
+                .min(take.audio.capacity())
+                .min(room);
             self.started = Some((delay, frames));
         }
         let (wait, frames) = self.started.as_mut()?;
-        let voice = &voice[from.min(voice.len())..];
-        let skipped = voice.len().min(*wait);
+        let from = from.min(voice.len());
+        let skipped = (voice.len() - from).min(*wait);
         *wait -= skipped;
-        let voice = &voice[skipped..];
-        let room = *frames - take.audio.len();
-        take.audio
-            .extend_from_slice(&voice[..voice.len().min(room)]);
+        let from = from + skipped;
+        let to = voice.len().min(from + *frames - take.audio.len());
+        take.audio.extend_from_slice(&voice[from..to]);
+        if let Some(side) = &mut take.right {
+            side.extend_from_slice(&right[from..to]);
+        }
         if take.audio.len() < *frames {
             return None;
         }

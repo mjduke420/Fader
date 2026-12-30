@@ -25,6 +25,18 @@ pub struct Config {
     /// none is picked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<crate::inputs::InputChoice>,
+    /// The amp to record; found by its name if none is picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guitar_input: Option<crate::inputs::InputChoice>,
+    /// Whether the amp's panel is shown with the guitar strip.
+    #[serde(default = "enabled")]
+    pub amp_panel: bool,
+    /// Whether the guitar is heard from Fader as well as from the amp.
+    #[serde(default)]
+    pub guitar_monitor: bool,
+    /// Like `voice_timing`, for recorded guitar.
+    #[serde(default)]
+    pub guitar_timing: f32,
     /// Where the main window's panels are docked, written as RON (which,
     /// unlike JSON, keeps the NaN sizes egui_dock uses for unset areas). An
     /// unreadable layout falls back to the default.
@@ -57,6 +69,10 @@ impl Default for Config {
             voice_monitor: true,
             voice_timing: 0.0,
             input: None,
+            guitar_input: None,
+            amp_panel: true,
+            guitar_monitor: false,
+            guitar_timing: 0.0,
             dock: None,
         }
     }
@@ -136,6 +152,7 @@ mod tests {
         assert_eq!(config.library_dirs, vec![PathBuf::from("/samples")]);
         assert!(!config.flkey_daw_mode);
         assert!(config.voice_monitor, "older settings hear themselves");
+        assert!(!config.guitar_monitor, "the amp is heard by itself");
         assert_eq!(config.dock, None);
     }
 

@@ -3,7 +3,7 @@
 
 use crate::app::FaderApp;
 use crate::inputs::{self, InputChoice};
-use crate::recorder::{open_input, Input};
+use crate::recorder::{open_exact, open_input, Input};
 use crate::theme;
 use eframe::egui::{self, vec2, Align2, Color32, FontId, RichText, Sense};
 use std::time::{Duration, Instant};
@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 pub const NOTHING_RECORDED: &str =
     "The microphone sent complete silence, so nothing was recorded. Press Test to check it.";
 pub const SILENT_HELP: &str = "The microphone is connected but sends complete silence, not even background noise. It may be muted. If it is an Elgato Wave that also plays your sound, it can get stuck like this: unplug it, plug it back in, and start recording before anything plays through it.";
+pub const NO_GUITAR_RECORDED: &str =
+    "The amp sent complete silence, so nothing was recorded. Check its volume and the guitar's.";
+pub const AMP_SILENT_HELP: &str = "The amp is connected but sends nothing. That is normal while you are not playing, if its noise suppressor is on. If playing does not move the meter, check the guitar's volume, the amp's, and its USB level in Boss Tone Studio.";
 
 /// Exact silence for this long means the microphone is muted or stuck.
 const SILENT_AFTER: Duration = Duration::from_millis(1500);
@@ -53,6 +56,10 @@ impl SilenceWatch {
 }
 
 pub struct MicTest {
+    /// For the guitar amp instead of the microphone.
+    pub for_amp: bool,
+    /// The amp being listened to.
+    amp: Option<InputChoice>,
     input: Result<Input, String>,
     devices: Vec<InputChoice>,
     silence: SilenceWatch,
@@ -63,8 +70,26 @@ pub struct MicTest {
 
 impl MicTest {
     pub fn open(choice: Option<&InputChoice>) -> Self {
+        let input = open_input(choice, Some(BUFFER_FRAMES)).or_else(|_| open_input(choice, None));
+        Self::with(input, false, None)
+    }
+
+    /// The same for the amp, or just the list to pick it from.
+    pub fn open_amp(choice: Option<&InputChoice>) -> Self {
+        let input = match choice {
+            Some(choice) => {
+                open_exact(choice, Some(BUFFER_FRAMES)).or_else(|_| open_exact(choice, None))
+            }
+            None => Err("Plug the amp in by USB and press Rescan, or pick its input above.".into()),
+        };
+        Self::with(input, true, choice.cloned())
+    }
+
+    fn with(input: Result<Input, String>, for_amp: bool, amp: Option<InputChoice>) -> Self {
         Self {
-            input: open_input(choice, Some(BUFFER_FRAMES)).or_else(|_| open_input(choice, None)),
+            for_amp,
+            amp,
+            input,
             devices: inputs::list(),
             silence: SilenceWatch::new(),
             level: 0.0,
@@ -119,8 +144,16 @@ fn verdict(loudest: f32, silent: bool) -> Verdict {
 }
 
 impl Verdict {
-    fn words(self) -> (&'static str, Color32) {
+    fn words(self, for_amp: bool) -> (&'static str, Color32) {
         match self {
+            Verdict::Silent if for_amp => ("No signal: play something", theme::TEXT),
+            Verdict::OnlyNoise if for_amp => {
+                ("It works. Now play as hard as you will", theme::TEXT)
+            }
+            Verdict::Quiet if for_amp => ("Quiet: turn the amp's USB level up", theme::ACCENT),
+            Verdict::TooLoud if for_amp => {
+                ("Too loud: turn the amp's USB level down", theme::RECORD)
+            }
             Verdict::Silent => ("No sound at all", theme::RECORD),
             Verdict::OnlyNoise => (
                 "It works. Now sing or talk as loud as you will",
@@ -145,15 +178,26 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
     };
     test.listen();
     let mut open = true;
-    let mut chosen = app.config.input.clone();
+    let for_amp = test.for_amp;
+    let mut chosen = if for_amp {
+        test.amp.clone()
+    } else {
+        app.config.input.clone()
+    };
+    let before = chosen.clone();
+    let title = if for_amp {
+        "Amp level"
+    } else {
+        "Microphone test"
+    };
     let mut rescan = false;
-    egui::Window::new("Microphone test")
+    egui::Window::new(title)
         .open(&mut open)
         .resizable(false)
         .default_pos([480.0, 180.0])
         .show(ctx, |ui| {
             ui.set_width(METER.x);
-            rescan = device_row(ui, &test.devices, &mut chosen);
+            rescan = device_row(ui, &test.devices, &mut chosen, for_amp);
             ui.add_space(8.0);
             match &test.input {
                 Ok(input) => {
@@ -165,9 +209,11 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                     meter(ui, test.level, test.loudest);
                     ui.add_space(6.0);
                     let silent = test.silence.is_silent();
-                    let (words, colour) = verdict(test.loudest, silent).words();
+                    let (words, colour) = verdict(test.loudest, silent).words(for_amp);
                     ui.label(RichText::new(words).size(17.0).strong().color(colour));
-                    let help = if silent {
+                    let help = if silent && for_amp {
+                        AMP_SILENT_HELP
+                    } else if silent {
                         SILENT_HELP
                     } else {
                         "Aim for the green part. Nothing is being recorded."
@@ -179,12 +225,22 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                 }
             }
         });
-    if chosen != app.config.input {
-        app.choose_input(chosen);
-        rescan = true;
-    }
-    if rescan {
-        test = MicTest::open(app.config.input.as_ref());
+    if for_amp {
+        if chosen != before {
+            app.choose_amp(chosen);
+            rescan = true;
+        }
+        if rescan {
+            test = MicTest::open_amp(app.amp_choice().as_ref());
+        }
+    } else {
+        if chosen != before {
+            app.choose_input(chosen);
+            rescan = true;
+        }
+        if rescan {
+            test = MicTest::open(app.config.input.as_ref());
+        }
     }
     if open {
         app.mic_test = Some(test);
@@ -196,17 +252,23 @@ fn device_row(
     ui: &mut egui::Ui,
     devices: &[InputChoice],
     chosen: &mut Option<InputChoice>,
+    for_amp: bool,
 ) -> bool {
+    let none = if for_amp {
+        "Pick the amp's input"
+    } else {
+        "System default"
+    };
     ui.horizontal(|ui| {
-        let current = chosen
-            .as_ref()
-            .map_or("System default", |c| c.name.as_str())
-            .to_owned();
+        let current = chosen.as_ref().map_or(none, |c| c.name.as_str()).to_owned();
         egui::ComboBox::from_id_salt("mic_device")
             .width(330.0)
             .selected_text(current)
             .show_ui(ui, |ui| {
-                ui.selectable_value(chosen, None, "System default");
+                // The default is a microphone, so an amp has to be picked.
+                if !for_amp {
+                    ui.selectable_value(chosen, None, none);
+                }
                 for device in devices {
                     ui.selectable_value(chosen, Some(device.clone()), &device.name);
                 }

@@ -62,6 +62,7 @@ impl Project {
             track_names: Vec::new(),
             live: crate::live_set::LiveSet::default(),
             voice: crate::singing::VoiceSettings::default(),
+            guitar: crate::guitar::GuitarSettings::default(),
         }
     }
 
@@ -428,6 +429,7 @@ impl Project {
         self.sanitize_routing();
         self.live.sanitize(self.patterns.len());
         self.voice.sanitize(self.mixer.len());
+        self.guitar.sanitize(self.mixer.len());
         self.track_names.truncate(PLAYLIST_TRACKS);
         let names = self
             .track_names

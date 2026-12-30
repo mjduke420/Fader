@@ -112,6 +112,16 @@ impl Singer {
         self.feed.is_some()
     }
 
+    /// True while a guitar is plugged in instead of a microphone.
+    pub fn has_guitar(&self) -> bool {
+        self.feed.as_ref().is_some_and(|f| f.is_stereo())
+    }
+
+    /// Seconds a guitar's sound waits in the queue.
+    pub fn guitar_delay(&self) -> f32 {
+        self.feed.as_ref().map_or(0.0, |f| f.delay())
+    }
+
     /// Seconds from a sound reaching the queue to it leaving here.
     pub fn delay(&self, settings: &VoiceSettings) -> f32 {
         self.feed.as_ref().map_or(0.0, |f| f.delay()) + self.tuner.delay(&settings.tune)
@@ -143,9 +153,52 @@ impl Singer {
         true
     }
 
+    /// Fills both sides with the next frames of the guitar, before its
+    /// level: only the gate touches it. False when nothing is plugged in.
+    pub fn play_guitar(
+        &mut self,
+        threshold: f32,
+        shown: &VoiceState,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> bool {
+        let Some(feed) = &mut self.feed else {
+            shown.hide();
+            return false;
+        };
+        feed.read_stereo(left, right, self.rate);
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |most, s| most.max(s.abs()));
+        if threshold > VOICE_GATE_OFF {
+            let (target, step) = self.gate_moves(threshold, peak, left.len());
+            for (l, r) in left.iter_mut().zip(right) {
+                self.gate_level += (target - self.gate_level) * step;
+                *l *= self.gate_level;
+                *r *= self.gate_level;
+            }
+        } else {
+            // Off: the take is exactly what the amp sent.
+            self.gate_level = 1.0;
+        }
+        shown.show(peak, (None, None));
+        true
+    }
+
     /// Takes out rumble, and everything while the voice is quieter than the
     /// gate. `peak` is this block's loudest moment.
     fn gate(&mut self, threshold: f32, peak: f32, buf: &mut [f32]) {
+        let (target, step) = self.gate_moves(threshold, peak, buf.len());
+        for sample in buf {
+            self.gate_level += (target - self.gate_level) * step;
+            *sample = self.rumble.run(*sample) * self.gate_level;
+        }
+    }
+
+    /// Where the gate is heading in a block of `frames`, and how much of
+    /// the way it goes each frame.
+    fn gate_moves(&mut self, threshold: f32, peak: f32, frames: usize) -> (f32, f32) {
         let open_at = if threshold <= VOICE_GATE_OFF {
             0.0
         } else {
@@ -154,18 +207,14 @@ impl Singer {
         if peak >= open_at || (self.gate_hold > 0 && peak >= open_at * GATE_GRIP) {
             self.gate_hold = (GATE_HOLD * self.rate) as u32;
         } else {
-            self.gate_hold = self.gate_hold.saturating_sub(buf.len() as u32);
+            self.gate_hold = self.gate_hold.saturating_sub(frames as u32);
         }
         let (target, seconds) = if self.gate_hold > 0 {
             (1.0, GATE_OPEN)
         } else {
             (0.0, GATE_CLOSE)
         };
-        let step = 1.0 - (-1.0 / (seconds * self.rate)).exp();
-        for sample in buf {
-            self.gate_level += (target - self.gate_level) * step;
-            *sample = self.rumble.run(*sample) * self.gate_level;
-        }
+        (target, 1.0 - (-1.0 / (seconds * self.rate)).exp())
     }
 }
 

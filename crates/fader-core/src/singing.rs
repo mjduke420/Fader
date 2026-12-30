@@ -243,6 +243,20 @@ impl Project {
         bars: u32,
         place: VocalPlace,
     ) -> Option<AddedVocal> {
+        let (level, track) = (self.voice.level, self.voice.mixer_track);
+        self.add_take(name, path, bars, place, level, track)
+    }
+
+    /// The same for any take, at a given level and through a given track.
+    pub(crate) fn add_take(
+        &mut self,
+        name: &str,
+        path: PathBuf,
+        bars: u32,
+        place: VocalPlace,
+        level: f32,
+        mixer_track: usize,
+    ) -> Option<AddedVocal> {
         if self.channels.len() >= MAX_CHANNELS || self.patterns.len() >= MAX_PATTERNS {
             return None;
         }
@@ -253,8 +267,8 @@ impl Project {
             // Sung in time with the song, so it stays so if the tempo changes.
             params.follow_bpm = self.bpm;
         }
-        channel.volume = self.voice.level;
-        channel.mixer_track = self.voice.mixer_track;
+        channel.volume = level;
+        channel.mixer_track = mixer_track;
         let channel = self.add_channel(channel);
         let mut pattern = Pattern::new(name);
         pattern.bars = bars.clamp(1, MAX_PATTERN_BARS);

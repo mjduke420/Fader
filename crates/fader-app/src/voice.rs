@@ -5,7 +5,7 @@
 use crate::app::FaderApp;
 use crate::inputs::InputChoice;
 use crate::mic_test::{self, SilenceWatch};
-use crate::recorder::{open_input, Input, InputStream};
+use crate::recorder::{open_exact, open_input, Input, InputStream};
 use crate::{gauges, theme, widgets};
 use eframe::egui::{self, vec2, Align2, Button, Color32, FontId, RichText, Sense};
 use fader_core::singing::{
@@ -23,7 +23,7 @@ const DEFAULT_DELAY: f32 = 0.025;
 /// How fast the level meter falls, per frame drawn.
 const METER_FALL: f32 = 0.88;
 
-const STRIP_HEIGHT: f32 = 106.0;
+pub const STRIP_HEIGHT: f32 = 106.0;
 const KNOB_DIAMETER: f32 = 38.0;
 const KNOB_WIDTH: f32 = 58.0;
 const METER: egui::Vec2 = vec2(150.0, 8.0);
@@ -47,14 +47,31 @@ impl Microphone {
     /// Opens the chosen input (or the default one), and the feed that carries
     /// it to the engine.
     pub fn open(choice: Option<&InputChoice>) -> Result<(Microphone, MicFeed), String> {
+        let (microphone, incoming, channels, rate) =
+            Self::open_with(|buffer| open_input(choice, buffer))?;
+        Ok((microphone, MicFeed::new(incoming, channels, rate)))
+    }
+
+    /// Opens an amp, in stereo. Never falls back to another input: that
+    /// would record the room instead of the guitar.
+    pub fn open_amp(choice: &InputChoice) -> Result<(Microphone, MicFeed), String> {
+        let (amp, incoming, channels, rate) = Self::open_with(|buffer| open_exact(choice, buffer))?;
+        let feed = MicFeed::new(incoming, channels, rate).in_stereo();
+        Ok((amp, feed))
+    }
+
+    #[allow(clippy::type_complexity, reason = "split up again by both callers")]
+    fn open_with(
+        open: impl Fn(Option<u32>) -> Result<Input, String>,
+    ) -> Result<(Microphone, rtrb::Consumer<f32>, usize, u32), String> {
         // Not every device takes a small buffer; any is better than none.
-        let small = open_input(choice, Some(BUFFER_FRAMES));
+        let small = open(Some(BUFFER_FRAMES));
         let (input, delay) = match small {
             Ok(input) => {
                 let delay = BUFFER_FRAMES as f32 / 4.0 / input.rate as f32;
                 (input, delay)
             }
-            Err(_) => (open_input(choice, None)?, DEFAULT_DELAY),
+            Err(_) => (open(None)?, DEFAULT_DELAY),
         };
         let Input {
             stream,
@@ -71,17 +88,34 @@ impl Microphone {
             level: 0.0,
             silence: SilenceWatch::new(),
         };
-        Ok((microphone, MicFeed::new(incoming, channels, rate)))
+        Ok((microphone, incoming, channels, rate))
+    }
+
+    /// Takes in the loudest it has been since the last frame.
+    pub fn hear(&mut self, peak: f32) {
+        self.silence.heard(peak);
+        self.level = peak.max(self.level * METER_FALL);
+    }
+
+    /// True once its input has stopped: it was switched off or unplugged.
+    pub fn is_lost(&self) -> bool {
+        self._stream.is_lost()
+    }
+
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    pub fn is_silent(&self) -> bool {
+        self.silence.is_silent()
     }
 }
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    let peak = app.shared.voice.take_peak();
     let Some(microphone) = &mut app.voice else {
         return;
     };
-    microphone.silence.heard(peak);
-    microphone.level = peak.max(microphone.level * METER_FALL);
+    microphone.hear(app.shared.voice.take_peak());
     egui::TopBottomPanel::bottom("voice")
         .exact_height(STRIP_HEIGHT)
         .show(ctx, |ui| {
@@ -104,7 +138,7 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
 
 /// A column of the strip, as wide as it says so that nothing beside it
 /// moves when its text changes.
-fn section(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+pub fn section(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     let size = vec2(width, ui.available_height());
     ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.set_width(width);
@@ -160,28 +194,32 @@ fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
 
+/// How loud the input is, with a line where the gate opens.
+pub fn level_meter(ui: &mut egui::Ui, level: f32, gate: f32) {
+    let (rect, _) = ui.allocate_exact_size(METER, Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, theme::WELL);
+    // 60 dB across, so a quiet voice still shows.
+    let share = |level: f32| ((20.0 * level.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
+    let mut lit = rect;
+    lit.set_width(rect.width() * share(level));
+    let colour = if level > 0.95 {
+        theme::RECORD
+    } else {
+        theme::PLAYHEAD
+    };
+    ui.painter().rect_filled(lit, 2.0, colour);
+    if gate > VOICE_GATE_OFF {
+        let x = rect.left() + rect.width() * share(10f32.powf(gate / 20.0));
+        ui.painter()
+            .vline(x, rect.y_range(), theme::stroke(1.0, theme::TEXT));
+    }
+}
+
 fn microphone_section(app: &mut FaderApp, ui: &mut egui::Ui) {
     section(ui, 170.0, |ui| {
         ui.label(RichText::new("VOICE").strong().color(theme::ACCENT));
         let level = app.voice.as_ref().map_or(0.0, |m| m.level);
-        let (rect, _) = ui.allocate_exact_size(METER, Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, theme::WELL);
-        // 60 dB across, so a quiet voice still shows.
-        let share = |level: f32| ((20.0 * level.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0);
-        let mut lit = rect;
-        lit.set_width(rect.width() * share(level));
-        let colour = if level > 0.95 {
-            theme::RECORD
-        } else {
-            theme::PLAYHEAD
-        };
-        ui.painter().rect_filled(lit, 2.0, colour);
-        let gate = app.project.voice.gate;
-        if gate > VOICE_GATE_OFF {
-            let x = rect.left() + rect.width() * share(10f32.powf(gate / 20.0));
-            ui.painter()
-                .vline(x, rect.y_range(), theme::stroke(1.0, theme::TEXT));
-        }
+        level_meter(ui, level, app.project.voice.gate);
         let (note, colour) = match app.shared.voice.notes() {
             Some((heard, target)) => (note_reading(heard, target), theme::TEXT),
             None => ("no note".to_string(), theme::TEXT_DIM),
@@ -313,56 +351,75 @@ fn key_section(project: &mut fader_core::Project, ui: &mut egui::Ui) {
     });
 }
 
-fn output_section(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let default = VoiceSettings::default();
-    let gate = app.project.voice.gate;
+/// The gate and volume knobs; each comes with its default.
+pub fn output_knobs(
+    ui: &mut egui::Ui,
+    (gate, gate_default): (&mut f32, f32),
+    (level, level_default): (&mut f32, f32),
+    level_tip: &str,
+) {
     let look = Knob {
         label: "Gate",
-        reading: if gate <= VOICE_GATE_OFF {
+        reading: if *gate <= VOICE_GATE_OFF {
             "off".to_string()
         } else {
             format!("{gate:.0} dB")
         },
         range: VOICE_GATE_OFF..=VOICE_GATE_MAX,
-        default: default.gate,
+        default: gate_default,
         colour: theme::ACCENT,
         tip: "Anything quieter is silenced; the line on the meter shows where",
     };
-    knob(ui, &mut app.project.voice.gate, look);
-    let level = app.project.voice.level;
+    knob(ui, gate, look);
     let look = Knob {
         label: "Volume",
-        reading: percent(level),
+        reading: percent(*level),
         range: 0.0..=VOICE_MAX_LEVEL,
-        default: default.level,
+        default: level_default,
         colour: theme::ACCENT,
-        tip: "How loud your voice is, now and in the recorded pattern",
+        tip: level_tip,
     };
-    knob(ui, &mut app.project.voice.level, look);
+    knob(ui, level, look);
+}
+
+/// Picks the mixer track the input plays through.
+pub fn mixer_picker(
+    ui: &mut egui::Ui,
+    mixer: &[fader_core::MixTrack],
+    chosen: &mut usize,
+    tip: &str,
+) {
+    ui.label(
+        RichText::new("Plays through")
+            .color(theme::TEXT_DIM)
+            .small(),
+    );
+    let name = |track: usize| mixer.get(track).map_or("Master", |t| t.name.as_str());
+    egui::ComboBox::from_id_salt("voice_track")
+        .width(120.0)
+        .selected_text(name(*chosen))
+        .show_ui(ui, |ui| {
+            for track in 0..mixer.len() {
+                ui.selectable_value(chosen, track, name(track));
+            }
+        })
+        .response
+        .on_hover_text(tip);
+}
+
+fn output_section(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let default = VoiceSettings::default();
+    let voice = &mut app.project.voice;
+    output_knobs(
+        ui,
+        (&mut voice.gate, default.gate),
+        (&mut voice.level, default.level),
+        "How loud your voice is, now and in the recorded pattern",
+    );
     section(ui, 132.0, |ui| {
-        ui.label(
-            RichText::new("Plays through")
-                .color(theme::TEXT_DIM)
-                .small(),
-        );
-        let name = |track: usize| {
-            app.project
-                .mixer
-                .get(track)
-                .map_or("Master", |t| t.name.as_str())
-        };
-        let mut chosen = app.project.voice.mixer_track;
-        egui::ComboBox::from_id_salt("voice_track")
-            .width(120.0)
-            .selected_text(name(chosen))
-            .show_ui(ui, |ui| {
-                for track in 0..app.project.mixer.len() {
-                    ui.selectable_value(&mut chosen, track, name(track));
-                }
-            })
-            .response
-            .on_hover_text("The mixer track whose effects your voice goes through, such as reverb");
-        app.project.voice.mixer_track = chosen;
+        let tip = "The mixer track whose effects your voice goes through, such as reverb";
+        let project = &mut app.project;
+        mixer_picker(ui, &project.mixer, &mut project.voice.mixer_track, tip);
         let hear = ui
             .checkbox(&mut app.config.voice_monitor, "Hear myself")
             .on_hover_text("Untick to record without your own voice in the headphones");
@@ -373,44 +430,60 @@ fn output_section(app: &mut FaderApp, ui: &mut egui::Ui) {
     });
 }
 
+/// How many bars to record; fixed while a take is running.
+pub fn take_bars(ui: &mut egui::Ui, idle: bool, chosen: &mut u32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.add_enabled_ui(idle, |ui| {
+            for bars in VOICE_TAKE_BARS {
+                ui.selectable_value(chosen, bars, bars.to_string());
+            }
+        });
+        ui.label(RichText::new("bars").color(theme::TEXT_DIM).small());
+    });
+}
+
+/// Moves takes earlier or later, in milliseconds. True once it is changed.
+pub fn timing(ui: &mut egui::Ui, value: &mut f32, tip: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Timing").color(theme::TEXT_DIM).small());
+        let timing = egui::DragValue::new(value)
+            .range(TIMING_RANGE)
+            .speed(0.5)
+            .fixed_decimals(0)
+            .suffix(" ms");
+        let changed = ui.add(timing).on_hover_text(tip);
+        changed.drag_stopped() || changed.lost_focus()
+    })
+    .inner
+}
+
 fn record_section(app: &mut FaderApp, ui: &mut egui::Ui) {
     section(ui, 200.0, |ui| {
         let progress = app.shared.voice.take.progress();
         let idle = progress == TakeProgress::Idle;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.add_enabled_ui(idle, |ui| {
-                for bars in VOICE_TAKE_BARS {
-                    ui.selectable_value(&mut app.project.voice.take_bars, bars, bars.to_string());
-                }
-            });
-            ui.label(RichText::new("bars").color(theme::TEXT_DIM).small());
-        });
-        if record_button(ui, progress)
+        take_bars(ui, idle, &mut app.project.voice.take_bars);
+        if record_button(ui, progress, "Record voice", "Sing in")
             .on_hover_text("Records your voice, as it sounds here, in time with the music, and makes it a new pattern. Press again to cancel.")
             .clicked()
         {
-            app.toggle_voice_take();
+            app.toggle_take();
         }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Timing").color(theme::TEXT_DIM).small());
-            let timing = egui::DragValue::new(&mut app.config.voice_timing)
-                .range(TIMING_RANGE)
-                .speed(0.5)
-                .fixed_decimals(0)
-                .suffix(" ms");
-            let changed = ui.add(timing).on_hover_text(
-                "If recorded vocals play late, raise this; if they play early, lower it. It applies to the next take.",
-            );
-            if changed.drag_stopped() || changed.lost_focus() {
-                app.save_config();
-            }
-        });
+        let tip = "If recorded vocals play late, raise this; if they play early, lower it. It applies to the next take.";
+        if timing(ui, &mut app.config.voice_timing, tip) {
+            app.save_config();
+        }
     });
 }
 
 /// The record button, which fills up as the take is recorded.
-fn record_button(ui: &mut egui::Ui, progress: TakeProgress) -> egui::Response {
+/// `rest` is its label at rest, and `ready` goes before the beats left.
+pub fn record_button(
+    ui: &mut egui::Ui,
+    progress: TakeProgress,
+    rest: &str,
+    ready: &str,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(RECORD_BUTTON, Sense::click());
     let painter = ui.painter();
     let base = if response.hovered() {
@@ -420,10 +493,10 @@ fn record_button(ui: &mut egui::Ui, progress: TakeProgress) -> egui::Response {
     };
     painter.rect_filled(rect, 5.0, base);
     let (text, colour) = match progress {
-        TakeProgress::Idle => ("Record voice".to_string(), theme::TEXT),
+        TakeProgress::Idle => (rest.to_string(), theme::TEXT),
         TakeProgress::Waiting(beats) => {
             painter.rect_stroke(rect.shrink(1.0), 5.0, theme::stroke(2.0, theme::RECORD));
-            (format!("Sing in {:.0}", beats.ceil()), theme::RECORD)
+            (format!("{ready} {:.0}", beats.ceil()), theme::RECORD)
         }
         TakeProgress::Recording(share) => {
             let mut done = rect;
@@ -452,6 +525,54 @@ mod tests {
         assert_eq!(note_reading(60.3, 60), "C5 +30 > C5");
         assert_eq!(note_reading(60.8, 62), "C#5 -20 > D5");
         assert_eq!(note_reading(57.0, 57), "A4 +0 > A4");
+    }
+
+    /// Records a bar from every input of a plugged-in amp, through the
+    /// engine, into memory: `cargo test -p fader-app -- --ignored amp`
+    #[test]
+    #[ignore = "needs a guitar amp on USB"]
+    fn a_plugged_in_amp_fills_a_stereo_take() {
+        use fader_engine::{Garbage, Shared, Snapshot, VoiceTake};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let inputs = crate::inputs::list();
+        let amp = crate::inputs::find_amp(&inputs).expect("an amp");
+        println!("found by itself: {}", amp.name);
+        let brand = amp.name.split_whitespace().next().unwrap();
+        for input in inputs.iter().filter(|i| i.name.starts_with(brand)) {
+            let (out, mut handle) = crate::audio::start(Arc::new(Shared::new()));
+            let out = out.expect("an audio output");
+            let (amp, feed) = Microphone::open_amp(input).expect("the amp opens");
+            let take = VoiceTake::guitar(1, out.delay + amp.delay, handle.rate);
+            let project = fader_core::Project::new();
+            for command in [
+                Command::SetSnapshot(Box::new(Snapshot::new(project, vec![]))),
+                Command::SetMonitor(false),
+                Command::SetMic(Some(Box::new(feed))),
+                Command::RecordVoice(Box::new(take)),
+            ] {
+                assert!(handle.commands.push(command).is_ok());
+            }
+            let started = Instant::now();
+            let take = loop {
+                assert!(started.elapsed() < Duration::from_secs(20), "no take");
+                std::thread::sleep(Duration::from_millis(20));
+                if let Ok(Garbage::Take(take)) = handle.garbage.pop() {
+                    break take;
+                }
+            };
+            let right = take.right.as_ref().expect("two sides");
+            assert!(take.finished && take.audio.len() == right.len());
+            let peak = |side: &[f32]| side.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            println!(
+                "{}: {} frames, peak {:e} left, {:e} right",
+                input.name,
+                right.len(),
+                peak(&take.audio),
+                peak(right)
+            );
+        }
     }
 
     /// Plays a click on every beat and records what the microphone hears of

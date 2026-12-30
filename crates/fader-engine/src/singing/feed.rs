@@ -27,7 +27,9 @@ pub struct MicFeed {
     channels: usize,
     rate: f32,
     /// The last four samples read, and how far between the middle two we are.
-    recent: [f32; 4],
+    /// One row for each side; a mono feed uses only the first.
+    recent: [[f32; 4]; 2],
+    stereo: bool,
     between: f32,
     /// False until enough is waiting to start, and after running dry.
     running: bool,
@@ -50,7 +52,8 @@ impl MicFeed {
             incoming,
             channels: channels.max(1),
             rate,
-            recent: [0.0; 4],
+            recent: [[0.0; 4]; 2],
+            stereo: false,
             between: 0.0,
             running: false,
             fade: 0.0,
@@ -62,6 +65,17 @@ impl MicFeed {
         }
     }
 
+    /// Keeps the first two channels apart, for a guitar amp: it is recorded
+    /// as it is, without the voice's effects.
+    pub fn in_stereo(mut self) -> Self {
+        self.stereo = true;
+        self
+    }
+
+    pub fn is_stereo(&self) -> bool {
+        self.stereo
+    }
+
     /// Seconds a sample waits in the queue on average.
     pub fn delay(&self) -> f32 {
         self.waiting / self.rate
@@ -70,16 +84,28 @@ impl MicFeed {
     /// Fills `out` with the next mono frames at `out_rate`, or silence
     /// while the microphone has nothing to give.
     pub fn read(&mut self, out: &mut [f32], out_rate: f32) {
+        self.read_sides(out, None, out_rate);
+    }
+
+    /// The same for both sides of a stereo feed, which are equally long.
+    pub fn read_stereo(&mut self, left: &mut [f32], right: &mut [f32], out_rate: f32) {
+        self.read_sides(left, Some(right), out_rate);
+    }
+
+    fn read_sides(&mut self, out: &mut [f32], mut right: Option<&mut [f32]>, out_rate: f32) {
         let waiting = self.frames_waiting();
         if !self.running {
             // Twice the reserve, as what waits falls between deliveries.
             if (waiting as f32) < self.reserve * 2.0 + 4.0 {
                 out.fill(0.0);
+                if let Some(right) = right {
+                    right.fill(0.0);
+                }
                 return;
             }
             self.running = true;
             self.fade = 0.0;
-            self.recent = [0.0; 4];
+            self.recent = [[0.0; 4]; 2];
             self.waiting = waiting as f32;
             self.lowest = usize::MAX;
             self.until_check = CHECK_EVERY * self.rate;
@@ -91,14 +117,22 @@ impl MicFeed {
                 let Some(next) = self.next_frame() else {
                     self.ran_dry();
                     out[index..].fill(0.0);
+                    if let Some(right) = right {
+                        right[index..].fill(0.0);
+                    }
                     return;
                 };
-                self.recent.rotate_left(1);
-                self.recent[3] = next;
+                for (recent, next) in self.recent.iter_mut().zip(next) {
+                    recent.rotate_left(1);
+                    recent[3] = next;
+                }
                 self.between -= 1.0;
             }
             self.fade = (self.fade + fade).min(1.0);
-            out[index] = hermite(&self.recent, self.between) * self.fade;
+            out[index] = hermite(&self.recent[0], self.between) * self.fade;
+            if let Some(right) = &mut right {
+                right[index] = hermite(&self.recent[1], self.between) * self.fade;
+            }
             self.between += step;
         }
         self.keep_reserve(out.len() as f32 * step);
@@ -108,19 +142,25 @@ impl MicFeed {
         self.incoming.slots() / self.channels
     }
 
-    fn next_frame(&mut self) -> Option<f32> {
+    /// The next frame's two sides, which are the same unless in stereo.
+    fn next_frame(&mut self) -> Option<[f32; 2]> {
         if self.frames_waiting() == 0 {
             return None;
         }
         let (mut sum, mut used) = (0.0, 0.0);
+        let mut sides = [0.0; 2];
         for channel in 0..self.channels {
             let sample = self.incoming.pop().ok()?;
-            if channel < 2 && sample.is_finite() {
+            if let Some(side) = sides.get_mut(channel).filter(|_| sample.is_finite()) {
                 sum += sample;
                 used += 1.0;
+                *side = sample;
             }
         }
-        Some(sum / f32::max(used, 1.0))
+        if self.stereo && self.channels > 1 {
+            return Some(sides);
+        }
+        Some([sum / f32::max(used, 1.0); 2])
     }
 
     fn ran_dry(&mut self) {
@@ -270,5 +310,22 @@ mod tests {
         let mut out = [0.0; 1_024];
         feed.read(&mut out, RATE);
         assert!((out[1_000] - 0.3).abs() < 1e-4, "{}", out[1_000]);
+    }
+
+    #[test]
+    fn a_stereo_feed_keeps_its_sides_and_mono_goes_to_both() {
+        for (channels, expected) in [(2, [0.4, 0.2]), (1, [0.4, 0.4])] {
+            let (mut tx, rx) = RingBuffer::new(9_600);
+            for _ in 0..4_800 {
+                for side in &[0.4, 0.2][..channels] {
+                    tx.push(*side).unwrap();
+                }
+            }
+            let mut feed = MicFeed::new(rx, channels, 44_100).in_stereo();
+            let (mut left, mut right) = ([0.0; 1_024], [0.0; 1_024]);
+            feed.read_stereo(&mut left, &mut right, RATE);
+            assert!((left[1_000] - expected[0]).abs() < 1e-4);
+            assert!((right[1_000] - expected[1]).abs() < 1e-4);
+        }
     }
 }

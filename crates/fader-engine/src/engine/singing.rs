@@ -8,7 +8,7 @@ use fader_core::{PPQ, TICKS_PER_BAR};
 impl Engine {
     /// True while the keyboard plays the vocoder instead of a channel.
     pub(super) fn vocoding(&self) -> bool {
-        self.singer.plugged_in() && self.snap.project.voice.vocoder.on
+        self.singer.plugged_in() && !self.singer.has_guitar() && self.snap.project.voice.vocoder.on
     }
 
     /// A key went down for the vocoder: it sings the nearest note in the
@@ -76,35 +76,47 @@ impl Engine {
         self.shared.voice.take.publish(progress);
     }
 
-    /// Runs the microphone through its effects, into the mixer and the take.
+    /// Runs the microphone through its effects, or the guitar as it is, into
+    /// the mixer and the take.
     pub(super) fn render_singer(&mut self, frames: usize) {
-        let settings = &self.snap.project.voice;
-        let voice = &mut self.voice_out[..frames];
-        if !self
-            .singer
-            .sing(settings, self.bend, &self.shared.voice, voice)
-        {
+        let project = &self.snap.project;
+        let guitar = self.singer.has_guitar();
+        let shown = &self.shared.voice;
+        let [voice, right] = &mut self.voice_out;
+        let (voice, right) = (&mut voice[..frames], &mut right[..frames]);
+        let plugged_in = if guitar {
+            self.singer
+                .play_guitar(project.guitar.gate, shown, voice, right)
+        } else {
+            self.singer.sing(&project.voice, self.bend, shown, voice)
+        };
+        if !plugged_in {
             return;
         }
+        let (level, mixer_track, delay, right) = if guitar {
+            let settings = &project.guitar;
+            let delay = self.singer.guitar_delay();
+            (settings.level, settings.mixer_track, delay, &*right)
+        } else {
+            let settings = &project.voice;
+            let delay = self.singer.delay(settings);
+            (settings.level, settings.mixer_track, delay, &*voice)
+        };
         if self.monitor {
-            let track = if settings.mixer_track < self.fx.len().min(self.snap.project.mixer.len()) {
-                settings.mixer_track
+            let track = if mixer_track < self.fx.len().min(project.mixer.len()) {
+                mixer_track
             } else {
                 0
             };
             let bus = &mut self.bus[track][..frames * 2];
-            for (frame, sample) in bus.chunks_exact_mut(2).zip(voice.iter()) {
-                frame[0] += sample * settings.level;
-                frame[1] += sample * settings.level;
+            for (frame, (l, r)) in bus.chunks_exact_mut(2).zip(voice.iter().zip(right)) {
+                frame[0] += l * level;
+                frame[1] += r * level;
             }
         }
-        let done = self.take.record(
-            voice,
-            self.take_line,
-            self.singer.delay(settings),
-            self.snap.project.bpm,
-            self.rate,
-        );
+        let done = self
+            .take
+            .record(voice, right, self.take_line, delay, project.bpm, self.rate);
         if let Some(take) = done {
             self.shared.voice.take.publish(TakeProgress::Idle);
             self.discard(Garbage::Take(take));

@@ -208,7 +208,8 @@ pub enum Command {
     StopPreview,
     /// Effect state for one more mixer track, built off the audio thread.
     AddFx(Box<FxState>),
-    /// Plugs in the microphone, built off the audio thread, or unplugs it.
+    /// Plugs in the microphone (or, with a stereo feed, a guitar), built off
+    /// the audio thread, or unplugs it.
     SetMic(Option<Box<MicFeed>>),
     /// Whether the voice is heard as well as recorded.
     SetMonitor(bool),
@@ -372,8 +373,9 @@ pub struct Engine {
     beat_hit: Option<u32>,
     /// The microphone's gate, pitch corrector and vocoder.
     singer: Singer,
-    /// The finished voice of this block, one channel.
-    voice_out: [f32; BLOCK],
+    /// The finished voice of this block in the first, or a guitar's two
+    /// sides.
+    voice_out: [[f32; BLOCK]; 2],
     monitor: bool,
     take: TakeRecorder,
     /// The line inside this block that a take may start on.
@@ -432,7 +434,7 @@ impl Engine {
             hit_age: 0,
             beat_hit: None,
             singer: Singer::new(rate),
-            voice_out: [0.0; BLOCK],
+            voice_out: [[0.0; BLOCK]; 2],
             monitor: true,
             take: TakeRecorder::new(),
             take_line: None,

@@ -2,6 +2,7 @@
 //! Controllers are handled as standard class-compliant MIDI devices; an
 //! FLkey's second ("DAW") port is also asked to report its buttons.
 
+pub mod katana;
 mod mapping;
 mod pads;
 

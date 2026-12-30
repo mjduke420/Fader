@@ -220,6 +220,106 @@ fn a_live_take_starts_on_the_launch_line() {
     assert_in_time(&errors);
 }
 
+/// A stage with a guitar plugged in: `Stage::play` gives it mono, so the
+/// two sides are pushed here.
+fn guitar_stage(project: Project) -> Stage {
+    let mut stage = Stage::new(project);
+    let (mic, incoming) = RingBuffer::new(RATE as usize);
+    stage.mic = mic;
+    let feed = MicFeed::new(incoming, 2, RATE).in_stereo();
+    stage.send(Command::SetMic(Some(Box::new(feed))));
+    stage
+}
+
+fn strum(stage: &mut Stage, frames: usize, sides: impl Fn(usize) -> [f32; 2]) -> Vec<f32> {
+    let mut out = vec![0.0; frames * 2];
+    for block in out.chunks_mut(256) {
+        for _ in 0..block.len() / 2 {
+            for side in sides(stage.sung) {
+                stage.mic.push(side).unwrap();
+            }
+            stage.sung += 1;
+        }
+        stage.engine.process(block);
+    }
+    out
+}
+
+#[test]
+fn a_guitar_take_is_stereo_in_time_and_untouched_by_the_voice_effects() {
+    let mut project = plain_project();
+    // All of these would spoil it if the guitar went through them.
+    project.voice.tune.on = true;
+    project.voice.vocoder.on = true;
+    project.voice.gate = fader_core::singing::VOICE_GATE_MAX;
+    let late = 1_440;
+    let beat = BAR / 4;
+    let sides = |i: usize| {
+        let click = f32::from(i >= late && (i - late) % beat < 96);
+        // A steady -60 dB under it: a ringing note the voice gate would cut.
+        [click * 0.8 + 0.001, click * 0.4 + 0.0005]
+    };
+    let mut stage = guitar_stage(project);
+    strum(&mut stage, BAR, sides);
+    let take = VoiceTake::guitar(1, late as f32 / RATE as f32, RATE as f32);
+    let room = take.audio.capacity();
+    stage.send(Command::RecordVoice(Box::new(take)));
+    let mut found = None;
+    for _ in 0..60 {
+        strum(&mut stage, BAR / 4, sides);
+        found = found.or_else(|| stage.take());
+    }
+    let take = found.expect("the take finishes");
+    let right = take.right.as_ref().expect("two sides");
+    assert!(take.finished && !take.is_silent());
+    assert_eq!((take.audio.len(), right.len()), (BAR, BAR));
+    assert_eq!(take.audio.capacity(), room, "nothing was allocated");
+    for b in 1..4 {
+        let from = b * beat - 2_000;
+        let at = (from..from + 4_000)
+            .find(|&i| take.audio[i] > 0.4)
+            .expect("a click on every beat");
+        assert_in_time(&[at as i64 - (b * beat) as i64]);
+        assert!((take.audio[at + 40] - 0.801).abs() < 0.01);
+        assert!((right[at + 40] - 0.4005).abs() < 0.01);
+    }
+    let ringing = beat / 2;
+    assert!((take.audio[ringing] - 0.001).abs() < 1e-5);
+    assert!((right[ringing] - 0.0005).abs() < 1e-5);
+}
+
+#[test]
+fn a_guitar_is_heard_in_stereo_at_its_own_level_and_leaves_the_keys_alone() {
+    let mut project = plain_project();
+    project.add_channel(Channel::synth("Keys"));
+    project.voice.vocoder.on = true;
+    project.voice.level = 0.0;
+    project.guitar.level = 1.0;
+    let mut stage = guitar_stage(project);
+    let out = strum(&mut stage, 9_600, |i| [tone(i), 0.0]);
+    let side = |s: usize| out[9_600 + s..].iter().step_by(2).copied();
+    assert!(peak(&side(0).collect::<Vec<_>>()) > 0.2);
+    assert!(peak(&side(1).collect::<Vec<_>>()) < 1e-4);
+    stage.send(Command::SetMonitor(false));
+    let quiet = strum(&mut stage, 9_600, |i| [tone(i), 0.0]);
+    assert_eq!(peak(&quiet), 0.0);
+    stage.handle.midi.push([0x90, 60, 100]).unwrap();
+    strum(&mut stage, 256, |_| [0.0; 2]);
+    assert!(stage.engine.voices.iter().any(|v| v.active));
+}
+
+#[test]
+fn the_guitars_gate_works_when_it_is_asked_for() {
+    let mut project = plain_project();
+    project.guitar.level = 1.0;
+    let hum = |i: usize| [tone(i) * 0.01; 2];
+    let mut open = guitar_stage(project.clone());
+    assert!(peak(&strum(&mut open, 48_000, hum)[48_000..]) > 1e-3);
+    project.guitar.gate = -40.0;
+    let mut gated = guitar_stage(project);
+    assert!(peak(&strum(&mut gated, 48_000, hum)[48_000..]) < 1e-5);
+}
+
 #[test]
 fn stopping_cancels_a_take_and_no_microphone_means_no_take() {
     let mut stage = Stage::new(plain_project());

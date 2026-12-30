@@ -749,4 +749,7 @@ pub struct Project {
     /// The microphone's pitch corrector, vocoder and routing.
     #[serde(default)]
     pub voice: crate::singing::VoiceSettings,
+    /// The guitar amp's level, gate and routing.
+    #[serde(default)]
+    pub guitar: crate::guitar::GuitarSettings,
 }

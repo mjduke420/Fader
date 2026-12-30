@@ -214,6 +214,13 @@ pub struct FaderApp {
     editor: Option<crate::sample_editor::SampleEditor>,
     /// The microphone being sung into, while the voice strip is open.
     pub voice: Option<voice::Microphone>,
+    /// The amp being played, while the guitar strip is open. Never together
+    /// with the voice.
+    pub guitar: Option<voice::Microphone>,
+    /// When the amp's sound was last looked for, after it was switched off.
+    amp_looked_for: std::time::Instant,
+    /// The amp's own panel, while it is shown.
+    pub amp_panel: Option<crate::katana_panel::AmpPanel>,
     /// The microphone test window, when open.
     pub mic_test: Option<crate::mic_test::MicTest>,
     /// Seconds of sound queued ahead of the speakers.
@@ -290,6 +297,9 @@ impl FaderApp {
             recorder: None,
             editor: None,
             voice: None,
+            guitar: None,
+            amp_looked_for: std::time::Instant::now(),
+            amp_panel: None,
             mic_test: None,
             output_delay,
             plugins: Default::default(),
@@ -901,7 +911,7 @@ impl FaderApp {
         // Dropping here frees what the audio thread handed back.
         while let Ok(item) = self.garbage.pop() {
             match item {
-                Garbage::Take(take) => self.finish_voice_take(&take),
+                Garbage::Take(take) => self.finish_take_from_engine(&take),
                 Garbage::Plugin(slot) => self.plugins.returned(*slot, &mut self.commands),
                 _ => {}
             }
@@ -1000,6 +1010,9 @@ impl eframe::App for FaderApp {
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
         voice::show(self, ctx);
+        self.find_lost_amp();
+        crate::guitar::show(self, ctx);
+        crate::katana_panel::show(self, ctx);
         if self.view.live {
             live::show(self, ctx);
         } else {
@@ -1020,6 +1033,8 @@ impl eframe::App for FaderApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Lets go of the amp properly.
+        self.amp_panel = None;
         self.plugins.close(&mut self.commands, &mut self.garbage);
         match dock::to_text(&self.dock) {
             Ok(layout) => self.config.dock = Some(layout),

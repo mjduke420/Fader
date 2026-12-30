@@ -11,9 +11,11 @@ mod eq_editor;
 mod eraser;
 mod flkey;
 mod gauges;
+mod guitar;
 mod input;
 mod inputs;
 mod instruments;
+mod katana_panel;
 mod live;
 mod live_control;
 mod mic_test;
@@ -67,6 +69,8 @@ fn main() -> eframe::Result {
     let live = args.iter().any(|a| a == "--live");
     // `--voice` opens the voice strip, and with it the microphone.
     let voice = args.iter().any(|a| a == "--voice");
+    // `--guitar` opens the guitar strip, and with it the amp.
+    let guitar = args.iter().any(|a| a == "--guitar");
     // `--mic-test` opens the microphone test.
     let mic_test = args.iter().any(|a| a == "--mic-test");
 
@@ -90,6 +94,9 @@ fn main() -> eframe::Result {
             app.view.live = live;
             if voice {
                 app.toggle_voice();
+            }
+            if guitar {
+                app.toggle_guitar();
             }
             if mic_test {
                 app.toggle_mic_test();
