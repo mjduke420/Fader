@@ -11,7 +11,7 @@ use fader_midi::PadMode;
 const TRANSPORT_BUTTON: [f32; 2] = [96.0, 38.0];
 const TRANSPORT_TEXT: f32 = 20.0;
 /// The PAT, SONG and LIVE buttons: as tall as the transport buttons.
-const MODE_BUTTON: [f32; 2] = [72.0, 38.0];
+const MODE_BUTTON: [f32; 2] = [62.0, 38.0];
 const MODE_TEXT: f32 = 17.0;
 
 /// Room on the left of a transport button for its drawn icon.
@@ -83,11 +83,13 @@ fn mic_button(app: &mut FaderApp, ui: &mut egui::Ui) {
     {
         app.toggle_audio_recording();
     }
-    let testing = app.mic_test.is_some();
-    if ui
-        .selectable_label(testing, "Test")
-        .on_hover_text("Test the microphone: see its level and pick which one to use")
-        .clicked()
+    let testing = app.mic_test.as_ref().is_some_and(|test| !test.for_amp);
+    // Its place goes to the time and level while recording.
+    if !recording
+        && ui
+            .selectable_label(testing, "Test")
+            .on_hover_text("Test the microphone: see its level and pick which one to use")
+            .clicked()
     {
         app.toggle_mic_test();
     }
@@ -249,6 +251,18 @@ fn menus(app: &mut FaderApp, ui: &mut egui::Ui) {
     });
 }
 
+/// Opens the voice or the guitar strip; lit while it is open.
+fn input_button(ui: &mut egui::Ui, label: &str, on: bool, colour: egui::Color32) -> egui::Response {
+    let text = RichText::new(label).strong().size(MODE_TEXT).color(if on {
+        egui::Color32::BLACK
+    } else {
+        theme::TEXT
+    });
+    let fill = if on { colour } else { theme::ROW_LIGHT };
+    let size = vec2(MODE_BUTTON[0], MODE_BUTTON[1]);
+    ui.add(Button::new(text).min_size(size).fill(fill))
+}
+
 fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
     let modes = [
         ("PAT", false, false, "Play the current pattern (L)"),
@@ -306,28 +320,19 @@ fn transport(app: &mut FaderApp, ui: &mut egui::Ui) {
         app.toggle_record();
     }
     mic_button(app, ui);
-    let singing = app.voice.is_some();
-    let text = RichText::new("Voice")
-        .strong()
-        .size(MODE_TEXT)
-        .color(if singing {
-            egui::Color32::BLACK
-        } else {
-            theme::TEXT
-        });
-    let button = Button::new(text)
-        .min_size(vec2(MODE_BUTTON[0], MODE_BUTTON[1]))
-        .fill(if singing {
-            theme::ACCENT
-        } else {
-            theme::ROW_LIGHT
-        });
-    if ui
-        .add(button)
+    if input_button(ui, "Voice", app.voice.is_some(), theme::ACCENT)
         .on_hover_text("Sing along: pitch correction, a vocoder played from the keys, and recording your voice as a new pattern. Wear headphones, or the microphone will hear the speakers.")
         .clicked()
     {
         app.toggle_voice();
+    }
+    if input_button(ui, "Guitar", app.guitar.is_some(), crate::guitar::COLOUR)
+        .on_hover_text(
+            "Play your amp along with the music over USB, and record it in stereo as a new pattern",
+        )
+        .clicked()
+    {
+        app.toggle_guitar();
     }
     ui.add(
         egui::DragValue::new(&mut app.project.bpm)

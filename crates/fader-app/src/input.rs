@@ -357,7 +357,7 @@ fn press(app: &mut FaderApp, target: Target) {
         Target::TogglePlay => app.toggle_play(),
         Target::ToggleRecord if app.view.live => crate::live_control::toggle_loading(app),
         Target::ToggleRecord => app.toggle_record(),
-        Target::RecordVoice => app.toggle_voice_take(),
+        Target::RecordVoice => app.toggle_take(),
         Target::ToggleVocoder => app.project.voice.vocoder.on ^= true,
         Target::PrevChannel if browsing(app) => crate::live_control::browse(app, -1),
         Target::NextChannel if browsing(app) => crate::live_control::browse(app, 1),

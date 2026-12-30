@@ -51,6 +51,18 @@ pub enum InputStream {
     Chosen(#[allow(dead_code, reason = "held, never read")] PipeInput),
 }
 
+impl InputStream {
+    /// True once a chosen input gives nothing any more. The system's
+    /// default is moved to another input by the system itself.
+    pub fn is_lost(&self) -> bool {
+        match self {
+            InputStream::Default(_) => false,
+            #[cfg(target_os = "linux")]
+            InputStream::Chosen(input) => input.is_lost(),
+        }
+    }
+}
+
 /// Opens and starts an audio input, the system's default unless `choice` is
 /// another one that is plugged in, with a buffer of `buffer` frames if given.
 pub fn open_input(choice: Option<&InputChoice>, buffer: Option<u32>) -> Result<Input, String> {
@@ -63,6 +75,14 @@ pub fn open_input(choice: Option<&InputChoice>, buffer: Option<u32>) -> Result<I
     let mut input = open_default(buffer)?;
     input.device = format!("the default input ({} is not plugged in)", choice.name);
     Ok(input)
+}
+
+/// Opens exactly this input, or says that it is not there.
+pub fn open_exact(choice: &InputChoice, buffer: Option<u32>) -> Result<Input, String> {
+    if !inputs::list().iter().any(|found| found.id == choice.id) {
+        return Err(format!("{} is not plugged in", choice.name));
+    }
+    open_chosen(choice, buffer)
 }
 
 #[cfg(target_os = "linux")]

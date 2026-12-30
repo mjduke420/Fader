@@ -30,6 +30,8 @@ FLkey Mini, or any class-compliant MIDI keyboard, out of the box.
 - **Recording**: **● Mic** records the chosen audio input (time and level show beside it). Stopping saves `Take NNN.wav` to `~/Fader/Library/Recordings` and opens it in the sample editor.
 - **Plugins**: plays CLAP instruments, the open plugin format, such as the free synth Surge XT. Put them in `~/.clap` and they appear under **Installed plugins** in the browser's Plugins list; click one to add it as a channel. The **Channel** panel has its ready-made sounds (search, pick a kind, or step with ◀ ▶) and all its controls. Its settings are saved in the project and covered by undo, and it plays in exports and live mode. A project only names its plugins, so one from someone else never runs anything you have not installed. Slide notes do not bend a plugin, and in live mode all of a plugin's notes go through the deck that played it last. A plugin runs inside Fader, so one that crashes takes Fader with it.
 - **Singing along** (the **Voice** button, or **Pitch corrector** and **Vocoder** in the browser's Plugins list): sing into the microphone over the pattern, song or decks and hear yourself through Fader. **Pitch** pulls your voice onto the nearest note of a key and scale, gently or hard (**Speed** at 100% is the robotic effect). **Vocoder** turns the voice into a synth chord: hold keys on the FLkey (or the computer keyboard) and sing, and the keys set the notes while your voice makes the words; the pads keep launching patterns. **Record voice** records 1, 2, 4 or 8 bars of the finished sound in time with the music (from the top of the pattern, the next bar of the song, or live mode's launch line) and makes it a new pattern: on a free pad in live mode, on the playlist at the bar you sang it in song mode. Wear headphones, or the microphone hears the speakers. If takes land early or late, move **Timing**. A recorded vocal follows the tempo if you change it later.
+- **Playing guitar along** (the **Guitar** button, beside **Voice**): plug in an amp that has USB audio and press it. A Boss Katana is found by itself, by its finished sound (**Processed Signal**); any other input can be picked under **Amp level and input**, such as the Katana's dry **DI Capture**, and is remembered apart from the microphone. **Record guitar** works like **Record voice**, but in stereo and exactly as the amp sends it, with no pitch correction or gate. **Hear through Fader** is off to begin with, as you hear the amp itself. Voice and Guitar take turns: opening one closes the other.
+- **Amp panel** (a Boss Katana MkII, with the guitar strip): the amp's own top panel, read from the amp over USB, so it follows the knobs, buttons and foot pedal as well as the mouse. Drag a knob or use the wheel; the double knobs turn the inner effect in the middle and the outer one on the ring. Click an effect's button for its next colour, right-click it to pick one by name. The row above plays the eight stored presets; **Save** and **Save to…** store the sound on the amp, after copying the preset they replace to `~/Fader/Katana backups`, and **Undo save** puts it back. Changes made on PANEL are kept by the amp itself. Master and power control only work on the amp.
 - **Sample editor**: waveform; drag to select, play all or the selection, trim to sound; split evenly or **Auto-chop** where each word or hit starts; **Save … to rack** writes each piece (faded, optionally normalised) to `Recordings/Chops/<name>/` and adds it as a channel, ready for the step sequencer, piano roll and FLkey pads. The original take is never changed.
 - **Editing a recording in its pattern**: right-click a pattern (its clip on the playlist, its pad or row in live mode, or the pattern picker) or its channel in the rack, and choose **Edit audio (trim, chop)…**. **Trim pattern to selection** keeps only the part you drag across, and **Chop pattern into slices** gives each slice a channel of its own in the pattern. Everything stays in time with the music unless **Move to the start** is ticked. Undo brings the old version back.
 - **MIDI**: keys play the selected channel, the pitch and modulation wheels bend and add vibrato to played notes, pads work in three modes, knobs set mixer volumes, MIDI learn for knobs and buttons, and recording: **Rec** plays the pattern and puts pad hits and keys on the nearest step.
@@ -171,9 +173,7 @@ when Fader closes.
 ## Not built yet
 
 See the [roadmap](docs/ROADMAP.md). Next up: a sample player for free
-piano and orchestra libraries. The
-**Voice** strip can stand in for a live guitar input: pick a mixer track with the Forge Amp on it
-and switch **Pitch** off, as it is built for one voice.
+piano and orchestra libraries.
 
 ## Layout
 
@@ -196,7 +196,8 @@ FADER_LIBRARY=~/Fader/Library cargo test --workspace -- --ignored
 ```
 
 `fader --screenshot out.png` saves a picture of the window and exits; add
-`--live` for live mode, `--voice` for the voice strip and `--mic-test` for
+`--live` for live mode, `--voice` for the voice strip, `--guitar` for the
+guitar strip and `--mic-test` for
 the microphone test.
 
 To check that recorded vocals land on the beat, loop the output back to the

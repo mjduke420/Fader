@@ -41,6 +41,18 @@ pub fn list() -> Vec<InputChoice> {
         .collect()
 }
 
+/// The guitar amp among the inputs, if one is plugged in, preferring the
+/// amp's finished sound to the dry guitar ("DI") some send beside it.
+pub fn find_amp(inputs: &[InputChoice]) -> Option<&InputChoice> {
+    const AMPS: [&str; 2] = ["katana", "guitar"];
+    let is_amp = |input: &&InputChoice| {
+        let name = input.name.to_lowercase();
+        AMPS.iter().any(|amp| name.contains(amp))
+    };
+    let is_dry = |input: &InputChoice| input.name.split_whitespace().any(|word| word == "DI");
+    inputs.iter().filter(is_amp).min_by_key(|i| is_dry(i))
+}
+
 /// The inputs in PipeWire's description of itself.
 #[cfg(target_os = "linux")]
 fn sources(dump: &serde_json::Value) -> Vec<InputChoice> {
@@ -52,8 +64,11 @@ fn sources(dump: &serde_json::Value) -> Vec<InputChoice> {
         .flatten()
         .filter_map(|object| object.pointer("/info/props"))
         // Not "Audio/Duplex": the sound server does not record from those.
+        // Nor "Internal": the raw side of a device it splits into parts.
         .filter(|props| {
-            text(props, "media.class").is_some_and(|class| class.starts_with("Audio/Source"))
+            text(props, "media.class").is_some_and(|class| {
+                class.starts_with("Audio/Source") && !class.ends_with("/Internal")
+            })
         })
         .filter_map(|props| {
             let id = text(props, "node.name")?;
@@ -79,10 +94,15 @@ mod linux {
     const WAIT_MS: u32 = 50;
     /// Errors in a row before giving up on the input (it was unplugged).
     const MAX_ERRORS: u32 = 20;
+    /// Waits in a row without a sample, not even silence, before the input
+    /// counts as gone: a second and a half.
+    const MAX_WAITS: u32 = 30;
 
     /// An input being read from PipeWire. Dropping it closes it.
     pub struct PipeInput {
         stop: Arc<AtomicBool>,
+        /// Nothing comes in any more.
+        dry: Arc<AtomicBool>,
         reader: Option<JoinHandle<()>>,
     }
 
@@ -107,6 +127,8 @@ mod linux {
             let period = set_up(&pcm, channels, rate, frames).map_err(fail)?;
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = Arc::clone(&stop);
+            let dry = Arc::new(AtomicBool::new(false));
+            let ran_dry = Arc::clone(&dry);
             let buffer = vec![0.0f32; period * channels as usize];
             let reader = std::thread::Builder::new()
                 .name("fader-input".into())
@@ -118,13 +140,19 @@ mod linux {
                         producer,
                         &stopped,
                         &overflowed,
+                        &ran_dry,
                     )
                 })
                 .map_err(|e| format!("could not start reading the audio input: {e}"))?;
             Ok(PipeInput {
                 stop,
+                dry,
                 reader: Some(reader),
             })
+        }
+
+        pub fn is_lost(&self) -> bool {
+            self.dry.load(Ordering::Relaxed) || self.reader.as_ref().is_none_or(|r| r.is_finished())
         }
     }
 
@@ -160,20 +188,28 @@ mod linux {
         mut producer: Producer<f32>,
         stop: &AtomicBool,
         overflowed: &AtomicBool,
+        dry: &AtomicBool,
     ) {
         let Ok(io) = pcm.io_f32() else {
             return;
         };
         let mut errors = 0;
+        let mut waits = 0;
         while !stop.load(Ordering::Relaxed) && errors < MAX_ERRORS {
             let got = match pcm.wait(Some(WAIT_MS)) {
-                Ok(false) => continue,
+                Ok(false) => {
+                    waits += 1;
+                    dry.store(waits > MAX_WAITS, Ordering::Relaxed);
+                    continue;
+                }
                 Ok(true) => io.readi(&mut buffer),
                 Err(e) => Err(e),
             };
             match got {
                 Ok(frames) => {
                     errors = 0;
+                    waits = 0;
+                    dry.store(false, Ordering::Relaxed);
                     for &sample in &buffer[..frames * channels] {
                         if producer.push(sample).is_err() {
                             overflowed.store(true, Ordering::Relaxed);
@@ -197,12 +233,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_amps_finished_sound_is_picked_over_the_dry_one_and_never_a_mic() {
+        let input = |name: &str| InputChoice {
+            id: name.to_lowercase(),
+            name: name.into(),
+        };
+        let mic = input("Elgato Wave 3 Mono");
+        let dry = input("KATANA DI Capture");
+        let amp = input("KATANA Processed Signal");
+        let all = [mic.clone(), dry.clone(), amp.clone()];
+        assert_eq!(find_amp(&all), Some(&amp));
+        assert_eq!(find_amp(&[mic.clone(), dry.clone()]), Some(&dry));
+        assert_eq!(find_amp(&[mic]), None);
+    }
+
+    #[test]
     fn only_inputs_are_listed_by_the_name_people_know() {
         let dump = serde_json::json!([
             {"type": "PipeWire:Interface:Core", "info": {}},
             {"info": {"props": {"media.class": "Audio/Sink", "node.name": "out"}}},
             {"info": {"props": {"media.class": "Audio/Source", "node.name": "usb-mic",
                 "node.description": "Wave 3"}}},
+            {"info": {"props": {"media.class": "Audio/Source/Internal", "node.name": "raw"}}},
             {"info": {"props": {"media.class": "Audio/Source/Virtual", "node.name": "clean"}}},
             {"info": {"props": {"media.class": "Stream/Input/Audio", "node.name": "firefox"}}}
         ]);
