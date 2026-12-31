@@ -18,10 +18,11 @@ pub fn channel_panel(app: &mut FaderApp, ui: &mut egui::Ui) {
         ui.label("No channel selected.");
         return;
     };
-    ui.horizontal(|ui| {
-        ui.label("Name");
-        ui.text_edit_singleline(&mut channel.name);
-    });
+    let name = egui::TextEdit::singleline(&mut channel.name)
+        .font(crate::theme::font(crate::theme::LARGE))
+        .desired_width(f32::INFINITY);
+    ui.add(name).on_hover_text("The channel's name");
+    ui.add_space(4.0);
     instruments::arp(ui, &mut channel.arp);
     ui.separator();
     match &mut channel.instrument {
@@ -65,6 +66,20 @@ fn learn_targets() -> Vec<Target> {
     ];
     targets.extend((1..fader_core::MIXER_TRACKS).map(Target::MixerVolume));
     targets
+}
+
+/// The FLkey's pads as they are lit, in a window of their own.
+pub fn flkey_pads(app: &mut FaderApp, ctx: &egui::Context) {
+    let mut open = app.view.show_flkey;
+    egui::Window::new("FLkey pads")
+        .open(&mut open)
+        .default_pos([1_000.0, 120.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            crate::flkey::panel(app, ui);
+        });
+    app.view.show_flkey = open;
 }
 
 pub fn midi_settings(app: &mut FaderApp, ctx: &egui::Context) {
@@ -156,7 +171,7 @@ fn learn_row(app: &mut FaderApp, ui: &mut egui::Ui, target: Target) {
     } else {
         "Learn"
     };
-    if ui.add(egui::Button::new(label).selected(waiting)).clicked() {
+    if crate::widgets::pick(ui, waiting, label).clicked() {
         app.learn = if waiting { None } else { Some(target) };
     }
     if ui.button("Clear").clicked() {

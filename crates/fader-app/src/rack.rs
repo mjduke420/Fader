@@ -1,31 +1,66 @@
-//! The channel rack: one row per instrument with a step sequencer.
+//! The channel rack: one row per instrument, its controls on the left and
+//! its steps on the same ruler as the piano roll below. A channel with a
+//! melody shows its notes instead, as steps could not.
 
 use crate::app::FaderApp;
-use crate::{gauges, theme, widgets};
-use eframe::egui::{self, vec2, Button, Sense};
+use crate::write::{Timeline, GUTTER};
+use crate::{theme, widgets};
+use eframe::egui::{self, pos2, vec2, Rect, Sense, UiBuilder};
 use fader_core::groove::{Ramp, ROLLS};
-use fader_core::{AutoTarget, Channel, MAX_PATTERN_BARS, STEPS_PER_BAR, TICKS_PER_STEP};
+use fader_core::{AutoTarget, Instrument, Note, Project, ROOT_NOTE, TICKS_PER_STEP};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
-const STEP_SIZE: egui::Vec2 = vec2(15.0, 22.0);
-const NAME_WIDTH: f32 = 120.0;
-/// Room taken by the mute light, knobs, name and mixer-track box of a row.
-const CONTROLS_WIDTH: f32 = 310.0;
-const SWATCH_WIDTH: f32 = 12.0;
+const ROW_HEIGHT: f32 = 28.0;
+const STEP_HEIGHT: f32 = 22.0;
+const NAME_WIDTH: f32 = 126.0;
+const SWATCH: egui::Vec2 = vec2(10.0, 22.0);
 const PALETTE_SWATCH: f32 = 18.0;
-const MAX_RACK_WIDTH: f32 = 900.0;
+
+/// How tall the rack is with all of its channels in sight.
+pub fn height(channels: usize) -> f32 {
+    channels as f32 * ROW_HEIGHT + 4.0
+}
 
 enum RowAction {
     Delete(usize),
     Clone(usize),
 }
 
-/// The channel rack as a docked panel. A sample dropped anywhere on the
-/// panel becomes a new channel.
-pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let area = ui.max_rect();
-    body(app, ui);
+/// The channel rack. A sample dropped anywhere on it becomes a new channel.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui, area: Rect, time: Timeline) {
+    // The step under the playhead, to mark while the pattern plays.
+    let playing_step = (app.is_playing() && app.view.pattern_mode())
+        .then(|| app.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP);
+    let mut action = None;
+    ui.set_clip_rect(area.intersect(ui.clip_rect()));
+    egui::ScrollArea::vertical()
+        .id_salt("rack")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for index in 0..app.project.channels.len() {
+                let size = vec2(area.width(), ROW_HEIGHT);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                if ui.is_rect_visible(rect) {
+                    row(app, ui, rect, index, time, playing_step, &mut action);
+                }
+            }
+            if app.project.channels.is_empty() {
+                ui.label(
+                    "No channels yet. Double-click a sound on the left, or press Add channel.",
+                );
+            }
+        });
+    match action {
+        Some(RowAction::Delete(index)) => app.project.remove_channel(index),
+        Some(RowAction::Clone(index)) => {
+            if let Some(copy) = app.project.clone_channel(index) {
+                app.view.selected = copy;
+            }
+        }
+        None => {}
+    }
     accept_dropped_sample(app, ui.ctx(), area);
 }
 
@@ -43,7 +78,11 @@ fn accept_dropped_sample(app: &mut FaderApp, ctx: &egui::Context, rack: egui::Re
         egui::Order::Foreground,
         egui::Id::new("rack_drop"),
     ))
-    .rect_stroke(rack, 4.0, theme::stroke(2.0, theme::ACCENT));
+    .rect_stroke(
+        rack,
+        crate::theme::ROUNDING,
+        theme::stroke(2.0, theme::ACCENT),
+    );
     if released {
         if let Some(path) = egui::DragAndDrop::take_payload::<PathBuf>(ctx) {
             app.add_sampler_channel(&path);
@@ -51,97 +90,108 @@ fn accept_dropped_sample(app: &mut FaderApp, ctx: &egui::Context, rack: egui::Re
     }
 }
 
-fn body(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let pattern = app.view.pattern;
-    if let Some(p) = app.project.patterns.get_mut(pattern) {
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(140.0));
-            ui.add(
-                egui::DragValue::new(&mut p.bars)
-                    .range(1..=MAX_PATTERN_BARS)
-                    .suffix(" bar(s)"),
-            )
-            .on_hover_text("Pattern length");
-            widgets::knob(ui, &mut p.swing, 0.0..=1.0, 0.0, "Swing").on_hover_text(
-                "Pushes every second 16th late: about 66% is a triplet shuffle. \
-                 Double-click to reset",
-            );
-            ui.label(format!("Swing {:.0}%", p.swing * 100.0));
-        });
-    }
-    ui.separator();
-    // The step under the playhead, to light up while the pattern plays.
-    let playing_step = (app.is_playing() && app.view.pattern_mode())
-        .then(|| app.shared.tick.load(Ordering::Relaxed) / TICKS_PER_STEP);
-    let mut action = None;
-    // Wide enough for one bar's steps without scrolling; longer patterns scroll.
-    let steps = app.project.patterns.get(pattern).map_or(1, |p| p.bars) * STEPS_PER_BAR;
-    let row_width = CONTROLS_WIDTH + steps as f32 * (STEP_SIZE.x + 2.75);
-    ui.set_min_width(row_width.min(MAX_RACK_WIDTH));
-    egui::ScrollArea::horizontal()
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for index in 0..app.project.channels.len() {
-                ui.horizontal(|ui| row(app, ui, index, playing_step, &mut action));
-            }
-        });
-    ui.separator();
-    ui.menu_button("+", |ui| {
-        if ui.button("Sample from the packs…").clicked() {
-            ui.close_menu();
-            app.add_channel_from_file();
-        }
-        if ui.button("Empty sampler").clicked() {
-            ui.close_menu();
-            app.view.selected = app.project.add_channel(Channel::sampler("Sampler", None));
-            app.view.show_channel = true;
-        }
-        if ui.button("Bass synth").clicked() {
-            ui.close_menu();
-            app.view.selected = app.project.add_channel(Channel::bass("Bass"));
-            app.view.show_channel = true;
-        }
-        if ui.button("Synth").clicked() {
-            ui.close_menu();
-            app.view.selected = app.project.add_channel(Channel::synth("Synth"));
-        }
-        ui.add_enabled(false, Button::new("VST plugin…"))
-            .on_disabled_hover_text("Plugin hosting is not built yet");
-    })
-    .response
-    .on_hover_text("Add a channel");
-    match action {
-        Some(RowAction::Delete(index)) => app.project.remove_channel(index),
-        Some(RowAction::Clone(index)) => {
-            if let Some(copy) = app.project.clone_channel(index) {
-                app.view.selected = copy;
-            }
-        }
-        None => {}
-    }
-}
-
 fn row(
     app: &mut FaderApp,
     ui: &mut egui::Ui,
+    rect: Rect,
     index: usize,
+    time: Timeline,
     playing_step: Option<u32>,
     action: &mut Option<RowAction>,
 ) {
+    let selected = app.view.selected == index;
+    let gutter = Rect::from_min_size(rect.min, vec2(GUTTER - 6.0, ROW_HEIGHT));
+    if selected {
+        let painter = ui.painter();
+        painter.rect_filled(gutter, theme::ROUNDING, theme::RAISED);
+        painter.rect_filled(gutter.with_max_x(gutter.left() + 2.0), 0.0, theme::ACCENT);
+    }
+    let inside = UiBuilder::new()
+        .max_rect(gutter.with_min_x(gutter.left() + 7.0))
+        .layout(egui::Layout::left_to_right(egui::Align::Center));
+    ui.allocate_new_ui(inside, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.push_id(index, |ui| {
+            ui.horizontal_centered(|ui| controls(app, ui, index, action));
+        });
+    });
+    let across = rect.with_min_x(time.left).with_max_x(time.right);
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(clip.intersect(across));
+    let melody = melody(&app.project, app.view.pattern, index);
+    if melody {
+        notes(app, ui, across, index, time);
+    } else {
+        steps(app, ui, across, index, time, playing_step);
+    }
+    ui.set_clip_rect(clip);
+}
+
+/// Whether steps cannot show what a channel plays in a pattern: notes of
+/// other pitches, or held ones. A one-shot drum always gets its steps.
+fn melody(project: &Project, pattern: usize, channel: usize) -> bool {
+    let one_shot = matches!(
+        project.channels.get(channel).map(|c| &c.instrument),
+        Some(Instrument::Sampler(sampler)) if sampler.one_shot
+    );
+    let tune = |note: &Note| note.pitch != ROOT_NOTE || note.len > TICKS_PER_STEP;
+    let notes = project.patterns.get(pattern).map(|p| p.notes(channel));
+    !one_shot && notes.is_some_and(|notes| notes.iter().any(tune))
+}
+
+/// The channel's notes, small; the piano roll below is where to edit them.
+fn notes(app: &mut FaderApp, ui: &egui::Ui, across: Rect, channel: usize, time: Timeline) {
+    let rect = across.shrink2(vec2(0.0, (ROW_HEIGHT - STEP_HEIGHT) / 2.0));
+    let end = time.x(time.steps() * TICKS_PER_STEP);
+    let id = ui.id().with(("notes", channel));
+    let response = ui
+        .interact(rect.with_max_x(rect.right().min(end)), id, Sense::click())
+        .on_hover_text("Its notes. Click to edit them in the piano roll");
+    if response.clicked() {
+        app.view.selected = channel;
+    }
+    let painter = ui.painter();
+    let back = Rect::from_min_max(pos2(time.x(0), rect.top()), pos2(end, rect.bottom()));
+    painter.rect_filled(back.shrink2(vec2(1.0, 0.0)), theme::ROUNDING, theme::WELL);
+    let Some(pattern) = app.project.patterns.get(app.view.pattern) else {
+        return;
+    };
+    let notes = pattern.notes(channel);
+    let (low, high) = notes.iter().fold((127, 0), |(low, high), n| {
+        (n.pitch.min(low), n.pitch.max(high))
+    });
+    let span = f32::from(high.max(low) - low).max(1.0);
+    let colour = widgets::channel_colour(&app.project, channel);
+    for note in notes {
+        let up = if high == low {
+            0.5
+        } else {
+            f32::from(note.pitch - low) / span
+        };
+        let y = rect.bottom() - 4.0 - up * (rect.height() - 8.0);
+        let right = time.x(note.start.saturating_add(note.len)) - 1.0;
+        let bar = Rect::from_min_max(
+            pos2(time.x(note.start), y - 1.5),
+            pos2(right.min(end), y + 1.5),
+        );
+        painter.rect_filled(bar, 0.0, colour);
+    }
+}
+
+/// A channel's colour, mute, pan, volume, name and mixer track.
+fn controls(app: &mut FaderApp, ui: &mut egui::Ui, index: usize, action: &mut Option<RowAction>) {
     let last_mixer_track = app.project.mixer.len().saturating_sub(1);
     let colour = widgets::channel_colour(&app.project, index);
-    let lit = app.recently_played(index);
-    // The channel's colour; it turns white for a moment when the channel is played.
-    let (swatch, swatch_response) =
-        ui.allocate_exact_size(vec2(SWATCH_WIDTH, STEP_SIZE.y), Sense::click());
-    ui.painter()
-        .rect_filled(swatch, 2.0, if lit { egui::Color32::WHITE } else { colour });
-    colour_picker(
-        app,
-        ui,
-        index,
-        &swatch_response.on_hover_text("Channel colour"),
-    );
+    // It turns green for a moment when the channel is played by hand.
+    let colour = if app.recently_played(index) {
+        theme::SIGNAL
+    } else {
+        colour
+    };
+    let (swatch, swatch_response) = ui.allocate_exact_size(SWATCH, Sense::click());
+    ui.painter().rect_filled(swatch, theme::ROUNDING, colour);
+    let swatch = swatch_response.on_hover_text("Channel colour");
+    colour_picker(app, ui, index, &swatch);
     let mut automate = None;
     let channel = &mut app.project.channels[index];
     let mut on = !channel.mute;
@@ -152,15 +202,22 @@ fn row(
     widgets::automate_menu(&pan, AutoTarget::ChannelPan(index), &mut automate);
     let volume = widgets::knob(ui, &mut channel.volume, 0.0..=1.25, 0.8, "Volume");
     widgets::automate_menu(&volume, AutoTarget::ChannelVolume(index), &mut automate);
-    let name = Button::new(channel.name.as_str())
-        .selected(app.view.selected == index)
-        .truncate();
-    let name = if lit {
-        name.fill(colour.gamma_multiply(0.75))
-    } else {
-        name
-    };
-    let response = ui.add_sized([NAME_WIDTH, STEP_SIZE.y], name);
+    let name = vec2(NAME_WIDTH, STEP_HEIGHT);
+    let response = ui
+        .allocate_ui_with_layout(
+            name,
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(NAME_WIDTH);
+                ui.add(
+                    egui::Label::new(channel.name.as_str())
+                        .truncate()
+                        .selectable(false)
+                        .sense(Sense::click()),
+                )
+            },
+        )
+        .inner;
     let mix = ui
         .add(
             egui::DragValue::new(&mut channel.mixer_track)
@@ -178,24 +235,13 @@ fn row(
     if response.clicked() {
         app.view.selected = index;
     }
-    if response.double_clicked() {
-        app.view.show_piano = true;
-    }
     response.context_menu(|ui| {
         app.view.selected = index;
-        if ui.button("Piano roll").clicked() {
-            app.view.show_piano = true;
-            ui.close_menu();
-        }
         let sampler = app.project.channels.get(index);
         if sampler.is_some_and(|c| fader_core::audio_edit::audio_path(c).is_some())
             && ui.button("Edit audio (trim, chop)…").clicked()
         {
             app.edit_pattern_audio(app.view.pattern, index);
-            ui.close_menu();
-        }
-        if ui.button("Channel settings").clicked() {
-            app.view.show_channel = true;
             ui.close_menu();
         }
         if ui.button("Clone").clicked() {
@@ -207,7 +253,6 @@ fn row(
             ui.close_menu();
         }
     });
-    steps(app, ui, index, playing_step);
 }
 
 /// Clicking a channel's colour opens the palette to pick another.
@@ -235,39 +280,47 @@ fn colour_picker(app: &mut FaderApp, ui: &mut egui::Ui, index: usize, swatch: &e
     });
 }
 
-fn steps(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, playing_step: Option<u32>) {
+fn steps(
+    app: &mut FaderApp,
+    ui: &mut egui::Ui,
+    across: Rect,
+    channel: usize,
+    time: Timeline,
+    playing_step: Option<u32>,
+) {
     let pattern = app.view.pattern;
-    let count = app.project.patterns.get(pattern).map_or(1, |p| p.bars) * STEPS_PER_BAR;
-    ui.spacing_mut().item_spacing.x = 2.0;
-    for step in 0..count {
-        if step > 0 && step % 4 == 0 {
-            ui.add_space(3.0);
-        }
+    let colour = widgets::channel_colour(&app.project, channel);
+    let top = across.center().y - STEP_HEIGHT / 2.0;
+    for step in time.seen() {
         let hits = app.project.step_hits(pattern, channel, step);
         let on = hits > 0;
-        let (rect, response) = ui.allocate_exact_size(STEP_SIZE, Sense::click());
-        let beat_group = (step / 4 % 2) as usize;
-        draw_step(
-            ui,
-            rect,
-            on,
-            beat_group,
-            widgets::channel_colour(&app.project, channel),
-        );
+        // A pixel left over on each side keeps the steps apart.
+        let from = pos2(time.x(step * TICKS_PER_STEP) + 1.0, top);
+        let rect = Rect::from_min_size(from, vec2(time.step_width - 2.0, STEP_HEIGHT));
+        let id = ui.id().with(("step", channel, step));
+        let response = ui.interact(rect, id, Sense::click());
+        let fill = if on {
+            colour
+        } else {
+            theme::STEP_OFF[(step / 4 % 2) as usize]
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, theme::ROUNDING, fill);
+        if playing_step == Some(step) || response.hovered() {
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                theme::ROUNDING,
+                theme::stroke(1.0, theme::PLAYHEAD),
+            );
+        }
         draw_roll(ui, rect, hits);
         response.context_menu(|ui| roll_menu(app, ui, channel, step));
-        if playing_step == Some(step) {
-            ui.painter()
-                .rect_stroke(rect, STEP_ROUNDING, theme::stroke(1.5, theme::PLAYHEAD));
-        }
         if let Some(on) = paint_stroke(ui, &response, rect, on) {
             app.project.set_step(pattern, channel, step, on);
             app.view.selected = channel;
         }
     }
 }
-
-const STEP_ROUNDING: f32 = 3.0;
 
 /// Marks a rolled step with a notch between each of its hits.
 fn draw_roll(ui: &egui::Ui, rect: egui::Rect, hits: usize) {
@@ -289,7 +342,7 @@ fn roll_menu(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, step: u32) {
     ui.label(egui::RichText::new("Roll this step").strong());
     ui.horizontal(|ui| {
         for choice in Ramp::ALL {
-            ui.selectable_value(&mut ramp, choice, choice.label())
+            crate::widgets::pick_value(ui, &mut ramp, choice, choice.label())
                 .on_hover_text("How the hits' velocity runs across the roll");
         }
     });
@@ -314,24 +367,6 @@ fn roll_menu(app: &mut FaderApp, ui: &mut egui::Ui, channel: usize, step: u32) {
             }
         }
     });
-}
-
-/// A step lit in its channel's colour, fading from a light top, or dark
-/// with the beat's shade when off.
-fn draw_step(ui: &egui::Ui, rect: egui::Rect, on: bool, beat_group: usize, colour: egui::Color32) {
-    let painter = ui.painter();
-    if on {
-        let colour = colour.gamma_multiply([1.0, 0.85][beat_group]);
-        gauges::glow(painter, rect, STEP_ROUNDING, colour, 6.0);
-        let top = gauges::blend(egui::Color32::WHITE, colour, 0.3);
-        let bottom = gauges::blend(colour, theme::PANEL, 0.7);
-        gauges::fade_rect(painter, rect, STEP_ROUNDING, top, bottom);
-    } else {
-        let off = theme::STEP_OFF[beat_group];
-        let top = gauges::blend(egui::Color32::WHITE, off, 0.12);
-        let bottom = gauges::blend(off, theme::PANEL, 0.6);
-        gauges::fade_rect(painter, rect, STEP_ROUNDING, top, bottom);
-    }
 }
 
 /// Painting steps: pressing a step starts a stroke that turns steps on (if
@@ -398,6 +433,24 @@ fn stepped_track(track: usize, steps: i64, last: usize) -> usize {
 #[cfg(test)]
 mod wheel_tests {
     use super::*;
+    use fader_core::Channel;
+
+    #[test]
+    fn a_melody_shows_its_notes_and_a_drum_always_its_steps() {
+        let mut p = Project::new();
+        let drum = p.add_channel(Channel::sampler("Kick", None));
+        let synth = p.add_channel(Channel::synth("Lead"));
+        for channel in [drum, synth] {
+            p.toggle_step(0, channel, 0);
+            assert!(!melody(&p, 0, channel), "plain steps");
+            p.patterns[0].notes_mut(channel)[0].pitch = ROOT_NOTE + 3;
+        }
+        assert!(!melody(&p, 0, drum));
+        assert!(melody(&p, 0, synth));
+        p.patterns[0].notes_mut(synth)[0].pitch = ROOT_NOTE;
+        p.patterns[0].notes_mut(synth)[0].len = TICKS_PER_STEP * 4;
+        assert!(melody(&p, 0, synth), "a held note");
+    }
 
     #[test]
     fn a_wheel_notch_moves_one_channel_and_small_moves_add_up() {

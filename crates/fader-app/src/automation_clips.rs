@@ -4,9 +4,9 @@
 //! the clip itself opens the playlist's menu.
 
 use crate::app::FaderApp;
-use crate::playlist::{Grid, BAR_WIDTH, TRACK_HEIGHT};
+use crate::playlist::Grid;
 use crate::{theme, widgets};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, PointerButton, Pos2, Rect};
 use fader_core::{AutomationClip, Project};
 
 /// Height of the title strip along the top of a clip.
@@ -46,10 +46,14 @@ enum Hit {
 
 pub fn clip_rect(grid: Grid, clip: &AutomationClip) -> Rect {
     let min = pos2(
-        grid.origin.x + clip.bar as f32 * BAR_WIDTH,
-        grid.origin.y + clip.track as f32 * TRACK_HEIGHT,
+        grid.origin.x + clip.bar as f32 * grid.bar_width,
+        grid.origin.y + clip.track as f32 * grid.track_height,
     );
-    Rect::from_min_size(min, vec2(clip.bars as f32 * BAR_WIDTH, TRACK_HEIGHT)).shrink(1.0)
+    Rect::from_min_size(
+        min,
+        vec2(clip.bars as f32 * grid.bar_width, grid.track_height),
+    )
+    .shrink(1.0)
 }
 
 /// The part of a clip the curve is drawn in: bottom is 0, top is 1.
@@ -114,14 +118,14 @@ pub fn draw(ui: &egui::Ui, painter: &egui::Painter, project: &Project, grid: Gri
             .target
             .channel()
             .map_or(theme::ACCENT, |c| widgets::channel_colour(project, c));
-        painter.rect_filled(rect, 3.0, colour.gamma_multiply(0.3));
+        painter.rect_filled(rect, crate::theme::ROUNDING, colour.gamma_multiply(0.3));
         let header = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + HEADER));
-        painter.rect_filled(header, 3.0, colour);
+        painter.rect_filled(header, crate::theme::ROUNDING, colour);
         painter.with_clip_rect(header).text(
             header.left_center() + vec2(4.0, 0.0),
             Align2::LEFT_CENTER,
             project.auto_label(clip.target),
-            FontId::proportional(9.0),
+            crate::theme::font(crate::theme::SMALL),
             TITLE_TEXT,
         );
         let points: Vec<Pos2> = clip
@@ -240,10 +244,13 @@ fn remove_point(project: &mut Project, clip: usize, point: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist::{BAR_WIDTH, TRACK_HEIGHT};
     use fader_core::{AutoTarget, Channel, TICKS_PER_BAR};
 
     const GRID: Grid = Grid {
         origin: pos2(70.0, 20.0),
+        bar_width: BAR_WIDTH,
+        track_height: TRACK_HEIGHT,
     };
 
     fn project() -> Project {

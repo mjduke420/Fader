@@ -4,6 +4,7 @@ use super::FaderApp;
 use crate::config;
 use crate::recorder::Recorder;
 use crate::sample_editor::{EditorAction, Place, SampleEditor};
+use crate::workspace::Workspace;
 use eframe::egui;
 use fader_core::audio_edit::{audio_path, Piece};
 use fader_core::{library, Project};
@@ -174,7 +175,7 @@ impl FaderApp {
             Ok(message) => {
                 self.view.status = message;
                 self.view.pattern = place.pattern;
-                self.view.show_rack = true;
+                self.go(Workspace::Write);
                 self.browser.refresh();
                 self.send(Command::StopPreview);
                 true
@@ -295,7 +296,7 @@ impl FaderApp {
                     for path in paths {
                         self.add_sampler_channel(&path);
                     }
-                    self.view.show_rack = true;
+                    self.go(Workspace::Write);
                 }
                 EditorAction::Break(slices) => {
                     let (total, rate) = editor.length();

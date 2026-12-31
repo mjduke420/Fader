@@ -5,7 +5,7 @@ use crate::app::FaderApp;
 use crate::inputs::{self, InputChoice};
 use crate::recorder::{open_exact, open_input, Input};
 use crate::theme;
-use eframe::egui::{self, vec2, Align2, Color32, FontId, RichText, Sense};
+use eframe::egui::{self, vec2, Align2, Color32, RichText, Sense};
 use std::time::{Duration, Instant};
 
 pub const NOTHING_RECORDED: &str =
@@ -163,7 +163,7 @@ impl Verdict {
                 "Quiet: move closer or turn the microphone up",
                 theme::ACCENT,
             ),
-            Verdict::Good => ("Good level", theme::PLAYHEAD),
+            Verdict::Good => ("Good level", theme::SIGNAL),
             Verdict::TooLoud => (
                 "Too loud: turn the microphone down or move back",
                 theme::RECORD,
@@ -210,7 +210,12 @@ pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     let silent = test.silence.is_silent();
                     let (words, colour) = verdict(test.loudest, silent).words(for_amp);
-                    ui.label(RichText::new(words).size(17.0).strong().color(colour));
+                    ui.label(
+                        RichText::new(words)
+                            .size(crate::theme::LARGE)
+                            .strong()
+                            .color(colour),
+                    );
                     let help = if silent && for_amp {
                         AMP_SILENT_HELP
                     } else if silent {
@@ -267,10 +272,10 @@ fn device_row(
             .show_ui(ui, |ui| {
                 // The default is a microphone, so an amp has to be picked.
                 if !for_amp {
-                    ui.selectable_value(chosen, None, none);
+                    crate::widgets::pick_value(ui, chosen, None, none);
                 }
                 for device in devices {
-                    ui.selectable_value(chosen, Some(device.clone()), &device.name);
+                    crate::widgets::pick_value(ui, chosen, Some(device.clone()), &device.name);
                 }
             });
         ui.button("Rescan")
@@ -285,11 +290,11 @@ fn device_row(
 fn meter(ui: &mut egui::Ui, level: f32, loudest: f32) {
     let (rect, _) = ui.allocate_exact_size(METER, Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, crate::theme::ROUNDING, theme::WELL);
     let x = |db: f32| rect.left() + rect.width() * ((db - FLOOR) / -FLOOR).clamp(0.0, 1.0);
     let zones = [
         (FLOOR, GOOD_FROM, theme::ACCENT),
-        (GOOD_FROM, HOT_FROM, theme::PLAYHEAD),
+        (GOOD_FROM, HOT_FROM, theme::SIGNAL),
         (HOT_FROM, 0.0, theme::RECORD),
     ];
     let now = x(decibels(level));
@@ -311,7 +316,7 @@ fn meter(ui: &mut egui::Ui, level: f32, loudest: f32) {
             rect.right_center() - vec2(8.0, 0.0),
             Align2::RIGHT_CENTER,
             format!("{loudest:.0} dB"),
-            FontId::proportional(13.0),
+            crate::theme::font(crate::theme::BODY),
             theme::TEXT,
         );
     }

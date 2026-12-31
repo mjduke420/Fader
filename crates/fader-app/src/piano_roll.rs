@@ -1,16 +1,19 @@
 //! The piano roll: notes of the selected channel in the current pattern.
 //! Click to add a note, drag to move it, drag its right edge to make it
 //! longer or shorter, right-click to delete, Shift-click to make it a slide
-//! note. The bar along the top zooms, sets how finely notes snap, and picks
-//! what the lane underneath edits (each note's volume or pan). The row under
-//! it sets the song's key, which new notes keep to, and paints whole chords.
+//! note. The tools beside the keys zoom, set how finely notes snap and the
+//! song's key, which new notes keep to, paint whole chords, and pick what the
+//! lane underneath edits (each note's volume or pan). Keys held down on the
+//! MIDI or typing keyboard light up, with their rows across the notes.
 
 use crate::app::FaderApp;
 use crate::eraser::Eraser;
+use crate::keys::Keys;
 use crate::note_lane::{self, Lane};
-use crate::{theme, widgets};
+use crate::write::Timeline;
+use crate::{gauges, theme, widgets};
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, FontId, Layout, PointerButton, Pos2, Rect, Sense,
+    self, pos2, vec2, Align2, PointerButton, Pos2, Rect, RichText, Sense, UiBuilder,
 };
 use fader_core::singing::Scale;
 use fader_core::{ChordKind, Note, SongKey, ROOT_NOTE, STEPS_PER_BAR, TICKS_PER_STEP};
@@ -54,6 +57,11 @@ const SNAPS: [(u32, &str); 6] = [
 /// Grid lines closer together than this are left out.
 const MIN_LINE_GAP: f32 = 6.0;
 const LANE_GAP: f32 = 6.0;
+/// A whole pattern is stretched to the window up to this, until it is
+/// zoomed by hand.
+const MAX_FIT: f32 = 2.2;
+/// How much of the light a held key's row takes.
+const ROW_LIGHT: f32 = 0.22;
 
 pub struct PianoState {
     pub tool: Tool,
@@ -81,8 +89,13 @@ pub struct PianoState {
     chord: Option<ChordKind>,
     /// What the lane under the notes edits.
     pub lane: Lane,
-    /// How far the notes are scrolled sideways, for the lane to follow.
-    scroll_x: f32,
+    /// How far the notes are scrolled sideways, for the rack, the ruler and
+    /// the lane to follow.
+    pub scroll_x: f32,
+    /// Where the rack or the ruler asked to scroll to.
+    scroll_wanted: Option<f32>,
+    /// The pattern is stretched to the window, until zoomed by hand.
+    fit: bool,
 }
 
 impl Default for PianoState {
@@ -104,11 +117,33 @@ impl Default for PianoState {
             chord: None,
             lane: Lane::default(),
             scroll_x: 0.0,
+            scroll_wanted: None,
+            fit: true,
         }
     }
 }
 
 impl PianoState {
+    /// How wide a step is, for a pattern of `steps` in `room` pixels.
+    pub fn step_width(&mut self, steps: u32, room: f32) -> f32 {
+        if self.fit {
+            let fits = room / steps.max(1) as f32 / STEP_WIDTH;
+            self.zoom = fits.clamp(MIN_ZOOM, MAX_FIT);
+        }
+        STEP_WIDTH * self.zoom
+    }
+
+    pub fn scroll_to(&mut self, x: f32) {
+        self.scroll_wanted = Some(x);
+    }
+
+    fn zoom_by(&mut self, factor: f32) {
+        if factor != 1.0 {
+            self.fit = false;
+            self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        }
+    }
+
     /// The snap size in ticks: the smallest move and the shortest note.
     fn unit(&self) -> u32 {
         self.snap.clamp(1, TICKS_PER_STEP * 4)
@@ -190,118 +225,130 @@ fn snap(tick: i64, unit: u32) -> u32 {
     (tick.max(0) / unit * unit) as u32
 }
 
-/// The piano roll as a docked panel, for the selected channel.
-pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
+/// The piano roll of the selected channel, in `area`, with its notes under
+/// the steps they line up with.
+pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui, area: Rect, time: Timeline) {
     if app.project.channels.is_empty() {
-        ui.label("Add a channel to write notes for it.");
         return;
     }
-    let bars = app
-        .project
-        .patterns
-        .get(app.view.pattern)
-        .map_or(1, |p| p.bars);
-    controls(app, ui);
-    let step_width = STEP_WIDTH * app.piano.zoom;
+    let keys = time.left - KEYS_WIDTH;
+    let side = area.with_max_x(keys - 10.0);
+    ui.allocate_new_ui(UiBuilder::new().max_rect(side), |ui| {
+        ui.set_clip_rect(side.expand(2.0));
+        egui::ScrollArea::vertical()
+            .id_salt("piano_tools")
+            .auto_shrink([false, false])
+            .show(ui, |ui| controls(app, ui));
+    });
     let size = vec2(
-        KEYS_WIDTH + (bars * STEPS_PER_BAR) as f32 * step_width,
+        KEYS_WIDTH + time.steps() as f32 * time.step_width,
         (HIGHEST - LOWEST + 1) as f32 * KEY_HEIGHT,
     );
-    // The lane sits at the bottom and the notes fill exactly what is left
-    // above it, so the window keeps whatever size it is given. The lane
-    // follows the notes' sideways scroll from the frame before.
-    let scroll_x = app.piano.scroll_x;
-    let bottom_up = Layout::bottom_up(Align::Min);
-    let roll = ui.with_layout(bottom_up, |ui| {
-        note_lane::show(app, ui, step_width, scroll_x);
-        ui.add_space(LANE_GAP);
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            notes_area(app, ui, size, bars)
+    let right = area.with_min_x(keys);
+    let lane = right.with_min_y(right.bottom() - note_lane::HEIGHT);
+    let notes = right.with_max_y(lane.top() - LANE_GAP);
+    let scroll = ui
+        .allocate_new_ui(UiBuilder::new().max_rect(notes), |ui| {
+            notes_area(app, ui, size, time)
         })
-        .inner
+        .inner;
+    app.piano.scroll_x = scroll;
+    ui.allocate_new_ui(UiBuilder::new().max_rect(lane), |ui| {
+        note_lane::show(app, ui, time.step_width, scroll)
     });
-    app.piano.scroll_x = roll.inner;
 }
 
 /// The keys, grid and notes, in a scrolling area; returns its sideways scroll.
-fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, bars: u32) -> f32 {
+fn notes_area(app: &mut FaderApp, ui: &mut egui::Ui, size: egui::Vec2, time: Timeline) -> f32 {
+    let bars = time.bars;
     let (pattern, channel) = (app.view.pattern, app.view.selected);
-    let step_width = STEP_WIDTH * app.piano.zoom;
+    let step_width = time.step_width;
     let snap_unit = app.piano.unit();
     let total_ticks = bars * STEPS_PER_BAR * TICKS_PER_STEP;
-    let roll = egui::ScrollArea::both()
+    let mut scrolling = egui::ScrollArea::both()
         .id_salt("piano_notes")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-            let grid = Grid {
-                origin: pos2(rect.left() + KEYS_WIDTH, rect.top()),
-                step_width,
-            };
-            if response.hovered() {
-                // Ctrl and the mouse wheel (or a pinch) zooms too.
-                let pinch = ui.input(|i| i.zoom_delta());
-                app.piano.zoom = (app.piano.zoom * pinch).clamp(MIN_ZOOM, MAX_ZOOM);
-            }
-            if !app.piano.scrolled_to_root {
-                let root_row = Rect::from_min_size(
-                    pos2(rect.left(), grid.y(ROOT_NOTE)),
-                    vec2(1.0, KEY_HEIGHT),
-                );
-                ui.scroll_to_rect(root_row, Some(egui::Align::Center));
-                app.piano.scrolled_to_root = true;
-            }
-            let keys_left = ui.clip_rect().left().max(rect.left());
-            let erasing = erase::interact(app, ui, &response, grid, keys_left);
-            match app.piano.tool {
-                _ if erasing => {}
-                Tool::Paint => interact(app, ui, &response, grid, keys_left, total_ticks),
-                Tool::Select => select::interact(app, ui, &response, grid, keys_left),
-            }
+        .auto_shrink([false, false]);
+    if let Some(x) = app.piano.scroll_wanted.take() {
+        scrolling = scrolling.horizontal_scroll_offset(x);
+    }
+    let roll = scrolling.show(ui, |ui| {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let grid = Grid {
+            origin: pos2(rect.left() + KEYS_WIDTH, rect.top()),
+            step_width,
+        };
+        if response.hovered() {
+            // Ctrl and the mouse wheel (or a pinch) zooms too.
+            let pinch = ui.input(|i| i.zoom_delta());
+            app.piano.zoom_by(pinch);
+        }
+        if !app.piano.scrolled_to_root {
+            let root_row =
+                Rect::from_min_size(pos2(rect.left(), grid.y(ROOT_NOTE)), vec2(1.0, KEY_HEIGHT));
+            ui.scroll_to_rect(root_row, Some(egui::Align::Center));
+            app.piano.scrolled_to_root = true;
+        }
+        let keys_left = ui.clip_rect().left().max(rect.left());
+        let erasing = erase::interact(app, ui, &response, grid, keys_left);
+        match app.piano.tool {
+            _ if erasing => {}
+            Tool::Paint => interact(app, ui, &response, grid, keys_left, total_ticks),
+            Tool::Select => select::interact(app, ui, &response, grid, keys_left),
+        }
 
-            let painter = ui.painter_at(rect);
-            let key = app.project.channel_key(channel);
-            paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit, key);
-            let notes = app
-                .project
-                .patterns
-                .get(pattern)
-                .map_or(&[][..], |p| p.notes(channel));
-            for note in notes
-                .iter()
-                .filter(|n| (LOWEST..=HIGHEST).contains(&n.pitch))
-            {
-                let note_rect = grid.note_rect(note);
-                // Louder notes are brighter; slide notes are orange with a ramp.
-                let colour = if note.slide {
-                    theme::ACCENT
-                } else {
-                    theme::NOTE
-                };
-                let loudness = 0.45 + 0.55 * note.vel as f32 / 127.0;
-                painter.rect_filled(note_rect, 2.0, colour.gamma_multiply(loudness));
-                let outline = if app.piano.is_selected(note) {
-                    theme::stroke(2.0, theme::TEXT)
-                } else {
-                    theme::stroke(1.0, theme::GRID_STRONG)
-                };
-                painter.rect_stroke(note_rect, 2.0, outline);
-                if note.slide {
-                    painter.line_segment(
-                        [note_rect.left_bottom(), note_rect.right_top()],
-                        theme::stroke(1.0, theme::GRID_STRONG),
-                    );
-                }
+        let painter = ui.painter_at(rect);
+        let key = app.project.channel_key(channel);
+        paint_grid(&painter, ui.clip_rect(), rect, grid, bars, snap_unit, key);
+        paint_held_rows(&painter, rect, grid, &app.keys, channel);
+        let colour = widgets::channel_colour(&app.project, channel);
+        let notes = app
+            .project
+            .patterns
+            .get(pattern)
+            .map_or(&[][..], |p| p.notes(channel));
+        for note in notes
+            .iter()
+            .filter(|n| (LOWEST..=HIGHEST).contains(&n.pitch))
+        {
+            let note_rect = grid.note_rect(note);
+            // Louder notes are brighter; slide notes are paler with a ramp.
+            let colour = if note.slide {
+                gauges::blend(theme::TEXT, colour, 0.5)
+            } else {
+                colour
+            };
+            let loudness = 0.45 + 0.55 * note.vel as f32 / 127.0;
+            let fill = gauges::blend(colour, theme::WELL, loudness);
+            painter.rect_filled(note_rect, theme::ROUNDING, fill);
+            let outline = if app.piano.is_selected(note) {
+                theme::stroke(2.0, theme::TEXT)
+            } else {
+                theme::stroke(1.0, theme::GRID_STRONG)
+            };
+            painter.rect_stroke(note_rect, 2.0, outline);
+            if note.slide {
+                painter.line_segment(
+                    [note_rect.left_bottom(), note_rect.right_top()],
+                    theme::stroke(1.0, theme::GRID_STRONG),
+                );
             }
-            if app.piano.tool == Tool::Select {
-                select::paint(&painter, &app.piano, grid, rect);
-            }
-            if app.is_playing() && app.view.pattern_mode() {
-                let x = grid.x(app.shared.tick.load(Ordering::Relaxed));
-                painter.vline(x, rect.y_range(), theme::stroke(1.5, theme::PLAYHEAD));
-            }
-            paint_keys(&painter, ui.clip_rect(), keys_left, grid);
-        });
+        }
+        if app.piano.tool == Tool::Select {
+            select::paint(&painter, &app.piano, grid, rect);
+        }
+        if app.is_playing() && app.view.pattern_mode() {
+            let x = grid.x(app.shared.tick.load(Ordering::Relaxed));
+            painter.vline(x, rect.y_range(), theme::stroke(1.5, theme::PLAYHEAD));
+        }
+        paint_keys(
+            &painter,
+            ui.clip_rect(),
+            keys_left,
+            grid,
+            &app.keys,
+            channel,
+        );
+    });
     roll.state.offset.x
 }
 
@@ -312,25 +359,11 @@ fn tool_button(ui: &mut egui::Ui, enabled: bool, label: &str, keys: &str) -> boo
         .clicked()
 }
 
-/// The Paint / Select toggle and, for Select, the editing buttons.
-fn tools(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let state = &mut app.piano;
-    ui.selectable_value(&mut state.tool, Tool::Paint, "Paint")
-        .on_hover_text(
-            "Click to add notes, drag to move or lengthen one. \
-             Hold Ctrl and drag across notes to delete them, or right-click one",
-        );
-    ui.selectable_value(&mut state.tool, Tool::Select, "Select")
-        .on_hover_text(
-            "Drag a box or click notes (Shift adds), drag to move them together. \
-             Hold Ctrl and drag across notes to delete them",
-        );
-    if state.tool != Tool::Select {
-        return;
-    }
+/// The editing buttons for selected notes.
+fn select_tools(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let state = &app.piano;
     let (some, pasteable) = (state.has_selection(), state.can_paste());
     let ctx = ui.ctx().clone();
-    ui.add_space(4.0);
     if tool_button(ui, some, "Copy", "Ctrl+C") {
         copy(app, &ctx);
     }
@@ -361,70 +394,122 @@ fn tools(app: &mut FaderApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The bar along the top: tool, zoom, snap, slide notes and the lane's subject.
-fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
+/// A tool's name on the left of it.
+fn tool_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    const LABEL: f32 = 40.0;
     ui.horizontal(|ui| {
-        tools(app, ui);
-        ui.separator();
+        let height = ui.spacing().interact_size.y;
+        let (rect, _) = ui.allocate_exact_size(vec2(LABEL, height), Sense::hover());
+        ui.painter().text(
+            rect.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            theme::font(theme::BODY),
+            theme::TEXT_DIM,
+        );
+        ui.spacing_mut().item_spacing.x = 3.0;
+        add(ui);
+    });
+}
+
+/// The tools beside the keys.
+fn controls(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let name = app
+        .project
+        .channels
+        .get(app.view.selected)
+        .map_or("", |c| c.name.as_str());
+    ui.add(egui::Label::new(RichText::new(name).size(theme::LARGE)).truncate());
+    ui.add_space(2.0);
+    tool_row(ui, "Tool", |ui| {
         let state = &mut app.piano;
-        ui.label("Zoom");
-        if ui.small_button("-").clicked() {
-            state.zoom = (state.zoom / ZOOM_STEP).max(MIN_ZOOM);
-        }
-        ui.label(format!("{:.0}%", state.zoom * 100.0));
-        if ui.small_button("+").clicked() {
-            state.zoom = (state.zoom * ZOOM_STEP).min(MAX_ZOOM);
-        }
-        ui.separator();
-        ui.label("Snap");
-        for (parts, label) in SNAPS {
-            ui.selectable_value(&mut state.snap, parts, label)
-                .on_hover_text("The smallest move and the shortest note");
-        }
-        ui.separator();
-        ui.toggle_value(&mut state.slide, "Slide").on_hover_text(
+        crate::widgets::pick_value(ui, &mut state.tool, Tool::Paint, "Paint").on_hover_text(
+            "Click to add notes, drag to move or lengthen one. \
+                 Hold Ctrl and drag across notes to delete them, or right-click one",
+        );
+        crate::widgets::pick_value(ui, &mut state.tool, Tool::Select, "Select").on_hover_text(
+            "Drag a box or click notes (Shift adds), drag to move them together. \
+                 Hold Ctrl and drag across notes to delete them",
+        );
+    });
+    if app.piano.tool == Tool::Select {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            select_tools(app, ui);
+        });
+    }
+    tool_row(ui, "Snap", |ui| {
+        let state = &mut app.piano;
+        let label = SNAPS.iter().find(|(parts, _)| *parts == state.snap);
+        egui::ComboBox::from_id_salt("snap")
+            .selected_text(label.map_or("", |(_, label)| label))
+            .width(64.0)
+            .show_ui(ui, |ui| {
+                for (parts, label) in SNAPS {
+                    widgets::pick_value(ui, &mut state.snap, parts, label);
+                }
+            })
+            .response
+            .on_hover_text("The smallest move and the shortest note. T is a triplet");
+        widgets::toggle(ui, &mut state.slide, "Slide").on_hover_text(
             "New notes are slide notes: they glide the note already playing to their pitch. \
              Shift-click a note to switch it.",
         );
-        ui.separator();
+    });
+    harmony_controls(app, ui);
+    let state = &mut app.piano;
+    tool_row(ui, "Zoom", |ui| {
+        if ui
+            .button("−")
+            .on_hover_text("Or Ctrl and the wheel")
+            .clicked()
+        {
+            state.zoom_by(1.0 / ZOOM_STEP);
+        }
+        if ui
+            .button("+")
+            .on_hover_text("Or Ctrl and the wheel")
+            .clicked()
+        {
+            state.zoom_by(ZOOM_STEP);
+        }
+        widgets::toggle(ui, &mut state.fit, "Fit")
+            .on_hover_text("Stretches the pattern to the window, as far as it stays usable");
+    });
+    tool_row(ui, "Lane", |ui| {
         for lane in Lane::ALL {
-            ui.selectable_value(&mut state.lane, lane, lane.label())
+            widgets::pick_value(ui, &mut state.lane, lane, lane.label())
                 .on_hover_text("What the lane under the notes sets for each note");
         }
     });
-    harmony_controls(app, ui);
 }
 
 /// The song's key, keeping notes to it, and what the paint tool paints.
 fn harmony_controls(app: &mut FaderApp, ui: &mut egui::Ui) {
     let mut fit = false;
-    ui.horizontal(|ui| {
-        ui.label("Key");
-        widgets::song_key(ui, &mut app.project);
-        let has_key = app.project.channel_key(app.view.selected).scale != Scale::Chromatic;
-        ui.add_enabled_ui(has_key, |ui| {
-            fit = ui
-                .button("Fit notes")
-                .on_hover_text(
-                    "Moves this channel's notes in this pattern to the nearest in the key, \
-                     or only the selected ones",
-                )
-                .clicked();
-        });
-        ui.separator();
-        ui.label("Chord");
+    tool_row(ui, "Key", |ui| widgets::song_key(ui, &mut app.project));
+    tool_row(ui, "Chord", |ui| {
         let chord = &mut app.piano.chord;
         egui::ComboBox::from_id_salt("chord")
             .selected_text(chord.map_or("Off", ChordKind::label))
-            .width(110.0)
+            .width(86.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(chord, None, "Off");
+                widgets::pick_value(ui, chord, None, "Off");
                 for kind in ChordKind::ALL {
-                    ui.selectable_value(chord, Some(kind), kind.label());
+                    widgets::pick_value(ui, chord, Some(kind), kind.label());
                 }
             })
             .response
             .on_hover_text("Paint a whole chord with each click, up from the note clicked");
+        let has_key = app.project.channel_key(app.view.selected).scale != Scale::Chromatic;
+        fit = ui
+            .add_enabled(has_key, egui::Button::new("Fit notes"))
+            .on_hover_text(
+                "Moves this channel's notes in this pattern to the nearest in the key, \
+                 or only the selected ones",
+            )
+            .on_disabled_hover_text("Pick a scale first")
+            .clicked();
     });
     if fit {
         select::fit_to_key(app);
@@ -631,32 +716,50 @@ fn paint_grid(
     }
 }
 
+/// Lights the rows of the keys held down, across the notes.
+fn paint_held_rows(painter: &egui::Painter, rect: Rect, grid: Grid, keys: &Keys, channel: usize) {
+    for pitch in (LOWEST..=HIGHEST).filter(|&pitch| keys.lit(channel, pitch)) {
+        let row = Rect::from_min_size(
+            pos2(grid.origin.x, grid.y(pitch)),
+            vec2(rect.right() - grid.origin.x, KEY_HEIGHT),
+        );
+        painter.rect_filled(row, 0.0, theme::SIGNAL.gamma_multiply(ROW_LIGHT));
+    }
+}
+
 /// The keyboard down the left edge; it stays in view when scrolled sideways.
-fn paint_keys(painter: &egui::Painter, clip: Rect, left: f32, grid: Grid) {
+/// Keys held down are lit and named.
+fn paint_keys(
+    painter: &egui::Painter,
+    clip: Rect,
+    left: f32,
+    grid: Grid,
+    keys: &Keys,
+    channel: usize,
+) {
     for pitch in LOWEST..=HIGHEST {
         let top = grid.y(pitch);
         if top > clip.bottom() || top + KEY_HEIGHT < clip.top() {
             continue;
         }
         let key = Rect::from_min_size(pos2(left, top), vec2(KEYS_WIDTH, KEY_HEIGHT));
-        let black = widgets::is_black_key(pitch);
-        painter.rect_filled(
-            key,
-            0.0,
-            if black {
-                theme::BLACK_KEY
-            } else {
-                theme::WHITE_KEY
-            },
-        );
+        let lit = keys.lit(channel, pitch);
+        let fill = if lit {
+            theme::SIGNAL
+        } else if widgets::is_black_key(pitch) {
+            theme::BLACK_KEY
+        } else {
+            theme::WHITE_KEY
+        };
+        painter.rect_filled(key, 0.0, fill);
         painter.rect_stroke(key, 0.0, theme::stroke(0.5, theme::GRID_STRONG));
-        if pitch % 12 == 0 {
+        if lit || pitch % 12 == 0 {
             painter.text(
                 key.right_center() - vec2(4.0, 0.0),
                 Align2::RIGHT_CENTER,
                 widgets::note_name(pitch),
-                FontId::proportional(10.0),
-                theme::BLACK_KEY,
+                theme::font(theme::SMALL),
+                theme::TEXT_ON,
             );
         }
     }
@@ -679,6 +782,19 @@ mod tests {
             TICKS_PER_STEP
         );
         assert_eq!(snap(-40, TICKS_PER_STEP), 0);
+    }
+
+    #[test]
+    fn a_pattern_fits_the_window_until_it_is_zoomed_by_hand() {
+        let mut state = PianoState::default();
+        assert_eq!(state.step_width(32, 640.0), 20.0);
+        assert_eq!(state.step_width(16, 5_000.0), STEP_WIDTH * MAX_FIT);
+        assert_eq!(state.step_width(512, 640.0), STEP_WIDTH * MIN_ZOOM);
+        state.step_width(32, 640.0);
+        state.zoom_by(1.0);
+        assert!(state.fit, "no zooming is not zooming");
+        state.zoom_by(2.0);
+        assert_eq!(state.step_width(32, 640.0), 40.0);
     }
 
     #[test]

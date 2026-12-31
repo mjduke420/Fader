@@ -14,6 +14,8 @@ impl FaderApp {
         self.daw_link = None;
         self.lights_sent = None;
         self.pad_held = [false; PAD_COUNT];
+        // Keys held on a keyboard that has gone never come up.
+        self.keys.clear();
         self.midi = MidiHub::connect_all(move |daw, message| {
             let play = |message: [u8; 3]| {
                 if let Ok(mut ring) = ring.lock() {
@@ -183,10 +185,6 @@ impl FaderApp {
         // The controller repeats its layout back; that is not a new choice.
         if self.pad_mode_shown.replace(mode) == Some(mode) {
             return;
-        }
-        match mode {
-            PadMode::Rack | PadMode::Sequencer => self.view.show_rack = true,
-            PadMode::Instrument => self.view.show_channel = true,
         }
         self.view.status = match mode {
             PadMode::Rack => "Pads: channel rack. Each pad plays a channel.",

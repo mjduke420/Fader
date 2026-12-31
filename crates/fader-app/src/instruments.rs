@@ -35,7 +35,7 @@ fn choice<T: Copy + PartialEq>(
         .width(84.0)
         .show_ui(ui, |ui| {
             for &option in all {
-                ui.selectable_value(value, option, label(option));
+                crate::widgets::pick_value(ui, value, option, label(option));
             }
         });
 }
@@ -57,7 +57,7 @@ pub fn arp(ui: &mut egui::Ui, arp: &mut Arp) {
             .width(60.0)
             .show_ui(ui, |ui| {
                 for (ticks, label) in ARP_RATES {
-                    ui.selectable_value(&mut arp.rate, ticks, label);
+                    crate::widgets::pick_value(ui, &mut arp.rate, ticks, label);
                 }
             });
     });
@@ -90,7 +90,7 @@ fn preset_picker<T: Clone + PartialEq>(
             .width(110.0)
             .show_ui(ui, |ui| {
                 for (name, preset) in &presets {
-                    if ui.selectable_label(*name == current, *name).clicked() {
+                    if crate::widgets::pick(ui, *name == current, *name).clicked() {
                         *params = preset.clone();
                     }
                 }
@@ -382,7 +382,7 @@ fn sampler_shape(ui: &mut egui::Ui, p: &mut SamplerParams, channel: usize, wante
             .width(60.0)
             .show_ui(ui, |ui| {
                 for group in 0..=CUT_GROUPS {
-                    ui.selectable_value(&mut p.cut, group, label(group));
+                    crate::widgets::pick_value(ui, &mut p.cut, group, label(group));
                 }
             });
     })

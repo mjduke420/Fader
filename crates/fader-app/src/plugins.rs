@@ -3,8 +3,10 @@
 //! for the mixer track selected in the mixer.
 
 use crate::app::FaderApp;
+use crate::mixer_fx::FxKind;
 use crate::plugin_rack::PluginRack;
 use crate::theme;
+use crate::workspace::Workspace;
 use eframe::egui::{self, RichText};
 use fader_core::{presets, AmpFx, Channel};
 
@@ -93,7 +95,7 @@ fn installed(ui: &mut egui::Ui, rack: &PluginRack, picks: &mut Vec<Pick>) {
 /// Draws the list; returns what was clicked.
 pub fn list(ui: &mut egui::Ui, rack: &PluginRack) -> Vec<Pick> {
     let mut picks = Vec::new();
-    egui::CollapsingHeader::new(RichText::new("Plugins").color(theme::ACCENT))
+    egui::CollapsingHeader::new("Instruments and effects")
         .id_salt("plugins")
         .show(ui, |ui| {
             ui.label(
@@ -272,6 +274,7 @@ fn kick_channel(project: &fader_core::Project) -> Option<usize> {
 
 /// Opens the voice strip, and the microphone with it, unless it is open.
 fn open_voice(app: &mut FaderApp) {
+    app.go(Workspace::Record);
     if app.voice.is_none() {
         app.toggle_voice();
     }
@@ -281,8 +284,7 @@ fn open_voice(app: &mut FaderApp) {
 pub fn apply(app: &mut FaderApp, pick: Pick) {
     let added = |app: &mut FaderApp, channel: Channel| {
         app.view.selected = app.project.add_channel(channel);
-        app.view.show_rack = true;
-        app.view.show_channel = true;
+        app.go(Workspace::Write);
     };
     match pick {
         Pick::Synth => return added(app, Channel::synth("Synth")),
@@ -396,8 +398,19 @@ pub fn apply(app: &mut FaderApp, pick: Pick) {
     } else {
         format!("insert {track}")
     };
-    app.view.show_mixer = true;
-    app.view.status = format!("{name} is on {track_name}. Its controls are in the mixer.");
+    app.view.fx = match pick {
+        Pick::Amp(_) => FxKind::Amp,
+        Pick::Crusher => FxKind::Crush,
+        Pick::Saturator => FxKind::Saturate,
+        Pick::Ott => FxKind::Ott,
+        Pick::Delay => FxKind::Delay,
+        Pick::Reverb => FxKind::Reverb,
+        Pick::LowPass => FxKind::Filter,
+        Pick::Duck => FxKind::Duck,
+        _ => FxKind::Limiter,
+    };
+    app.go(Workspace::Mix);
+    app.view.status = format!("{name} is on {track_name}.");
 }
 
 #[cfg(test)]

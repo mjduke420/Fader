@@ -6,22 +6,20 @@ mod audio_clips;
 mod automation_clips;
 mod browser;
 mod config;
-mod dock;
 mod eq_editor;
 mod eraser;
 mod flkey;
 mod gauges;
-mod guitar;
 mod input;
 mod inputs;
 mod instruments;
 mod katana_panel;
+mod keys;
 mod live;
 mod live_control;
 mod mic_test;
 mod mixer;
 mod mixer_fx;
-mod mixer_routes;
 mod note_lane;
 mod panels;
 mod piano_roll;
@@ -30,6 +28,7 @@ mod plugin_panel;
 mod plugin_rack;
 mod plugins;
 mod rack;
+mod record;
 mod recorder;
 mod sample_editor;
 mod stretcher;
@@ -38,6 +37,8 @@ mod toolbar;
 mod voice;
 mod waveform;
 mod widgets;
+mod workspace;
+mod write;
 
 use std::path::PathBuf;
 
@@ -65,11 +66,14 @@ fn main() -> eframe::Result {
     let midi_log = path_after("--midi-log");
     // `--open <project.fader>` opens a project at start.
     let project = path_after("--open");
-    // `--live` starts in live mode.
+    // `--workspace <name>` starts in one: write, arrange, mix, record, live.
+    let workspace = path_after("--workspace")
+        .and_then(|name| workspace::Workspace::from_name(&name.to_string_lossy()));
+    // `--live` is short for `--workspace live`.
     let live = args.iter().any(|a| a == "--live");
-    // `--voice` opens the voice strip, and with it the microphone.
+    // `--voice` starts in Record with the microphone on.
     let voice = args.iter().any(|a| a == "--voice");
-    // `--guitar` opens the guitar strip, and with it the amp.
+    // `--guitar` starts in Record with the amp on.
     let guitar = args.iter().any(|a| a == "--guitar");
     // `--mic-test` opens the microphone test.
     let mic_test = args.iter().any(|a| a == "--mic-test");
@@ -80,7 +84,8 @@ fn main() -> eframe::Result {
             // Matches fader.desktop, so the dock groups the window with
             // its pinned icon (see tools/install-desktop.sh).
             .with_app_id("fader")
-            .with_inner_size([1500.0, 900.0]),
+            .with_inner_size([1500.0, 900.0])
+            .with_min_inner_size([1340.0, 720.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -91,7 +96,13 @@ fn main() -> eframe::Result {
             if let Some(project) = project {
                 app.open_path(project);
             }
-            app.view.live = live;
+            if live {
+                app.go(workspace::Workspace::Live);
+            } else if voice || guitar {
+                app.go(workspace::Workspace::Record);
+            } else if let Some(workspace) = workspace {
+                app.go(workspace);
+            }
             if voice {
                 app.toggle_voice();
             }

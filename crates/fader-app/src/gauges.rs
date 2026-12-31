@@ -1,138 +1,76 @@
-//! The lit controls: an LED-ladder fader whose segments also show the
-//! level, a ring knob that fills with colour, and colour fades and glows for
-//! pads.
+//! The controls drawn by hand: the one knob used everywhere, the mixer's
+//! fader with its level beside it, level bars and waveforms.
 
 use crate::{theme, widgets};
 use eframe::egui::{
-    self, epaint::Shadow, pos2, vec2, Color32, Mesh, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
+    self, pos2, vec2, Align2, Color32, Pos2, Rect, Response, Sense, Shape, Stroke, Ui,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::ops::RangeInclusive;
 
-/// Segment height and the gap between segments, in points.
-const SEGMENT: f32 = 5.0;
-const SEGMENT_GAP: f32 = 3.0;
-/// The top segments light yellow, the very top red, as on a level meter.
-const HOT_SEGMENTS: usize = 4;
-const PEAK_SEGMENTS: usize = 2;
-const HOT: Color32 = Color32::from_rgb(0xff, 0xd2, 0x3f);
-const PEAK: Color32 = Color32::from_rgb(0xff, 0x5e, 0x3a);
-const DARK: Color32 = Color32::from_rgb(0x1b, 0x1d, 0x22);
-/// How much colour a segment below the fader keeps while no sound reaches it.
-const LIT_SHADE: f32 = 0.3;
-const NOTCH_HEIGHT: f32 = 10.0;
-/// The ring knob sweeps 270 degrees, from bottom left to bottom right.
+/// A knob sweeps 270 degrees, from bottom left to bottom right.
 const KNOB_SWEEP: f32 = TAU * 0.75;
 const KNOB_TRAVEL: f32 = 160.0;
-const CORNER_STEPS: usize = 6;
+const CAP: egui::Vec2 = vec2(26.0, 14.0);
+/// The levels marked beside a fader, in dB.
+const FADER_MARKS: [f32; 6] = [0.0, -3.0, -6.0, -12.0, -20.0, -40.0];
+/// Marks closer together than this lose their number.
+const MARK_GAP: f32 = 13.0;
+/// The bottom of every level bar, in dB.
+const LEVEL_FLOOR: f32 = -60.0;
+const TOO_LOUD: f32 = 0.98;
 
-/// How one segment of a ladder is lit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Segment {
-    Dark,
-    /// Below the fader with no sound reaching it, or sound above the fader.
-    Lit,
-    /// Sound reaching it, below the fader.
-    On,
-    /// Sound in the top segments: yellow, and red at the very top.
-    Hot,
-    Peak,
+/// How a knob is drawn, wherever it is.
+pub struct KnobLook {
+    /// 0 to 1 of its travel, or none when nobody knows where it stands.
+    pub share: Option<f32>,
+    /// Fills from the middle, for a control whose middle is off.
+    pub centred: bool,
+    pub colour: Color32,
+    pub hovered: bool,
 }
 
-/// How each of `count` segments is lit (bottom first) for a fader at
-/// `position` and a level at `level`, both 0 to 1 of the ladder's height.
-/// The level shows through the whole ladder, as a meter, in the channel's
-/// full colour only below the fader.
-pub fn segments(count: usize, position: f32, level: f32) -> Vec<Segment> {
-    let up_to = |share: f32| (share.clamp(0.0, 1.0) * count as f32).round() as usize;
-    let (fader, sound) = (up_to(position), up_to(level));
-    (0..count)
-        .map(|k| match (k < sound, k < fader) {
-            (true, _) if k + PEAK_SEGMENTS >= count => Segment::Peak,
-            (true, _) if k + HOT_SEGMENTS >= count => Segment::Hot,
-            (true, true) => Segment::On,
-            (true, false) | (false, true) => Segment::Lit,
-            (false, false) => Segment::Dark,
-        })
-        .collect()
+/// Where a knob at `share` of its travel points: clockwise from bottom left.
+pub fn knob_angle(share: f32) -> f32 {
+    FRAC_PI_2 + (TAU - KNOB_SWEEP) / 2.0 + share.clamp(0.0, 1.0) * KNOB_SWEEP
 }
 
-/// A fader drawn as a column of LEDs in `colour`: they light up to the
-/// fader and flicker with `level` (linear, on the same scale as `value`).
-/// Drag to move, double-click to put it back at `default`; `unity` gets a
-/// faint mark at the side.
-#[allow(clippy::too_many_arguments)]
-pub fn ladder_fader(
-    ui: &mut Ui,
-    value: &mut f32,
-    range: RangeInclusive<f32>,
-    default: f32,
-    unity: f32,
-    level: f32,
-    colour: Color32,
-    size: egui::Vec2,
-) -> Response {
-    let (area, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    // The notch stays inside the fader at both ends of its travel.
-    let rect = area.shrink2(vec2(0.0, NOTCH_HEIGHT / 2.0));
-    if response.dragged() {
-        *value = widgets::fader_drag(*value, response.drag_delta().y, &range, rect.height());
-        response.mark_changed();
-    }
-    if response.double_clicked() {
-        *value = default;
-        response.mark_changed();
-    }
-    let (lo, hi) = (*range.start(), *range.end());
-    let share = |v: f32| ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let count = (((rect.height() + SEGMENT_GAP) / (SEGMENT + SEGMENT_GAP)) as usize).max(4);
-    let column = rect.shrink2(vec2(rect.width() * 0.18, 0.0));
-    let painter = ui.painter();
-    for (k, lit) in segments(count, share(*value), share(level))
-        .into_iter()
-        .enumerate()
-    {
-        let bottom = rect.bottom() - k as f32 * (SEGMENT + SEGMENT_GAP);
-        let segment = Rect::from_min_max(
-            pos2(column.left(), bottom - SEGMENT),
-            pos2(column.right(), bottom),
-        );
-        let fill = match lit {
-            Segment::Dark => DARK,
-            Segment::Lit => blend(colour, DARK, LIT_SHADE),
-            Segment::On => colour,
-            Segment::Hot => HOT,
-            Segment::Peak => PEAK,
-        };
-        if matches!(lit, Segment::On | Segment::Hot | Segment::Peak) {
-            glow(painter, segment, 2.0, fill, 6.0);
-        }
-        painter.rect_filled(segment, 1.5, fill);
-    }
-    let unity_y = rect.bottom() - share(unity) * rect.height();
-    painter.hline(
-        rect.left()..=rect.left() + 3.0,
-        unity_y,
-        theme::stroke(2.0, theme::TEXT_DIM),
-    );
-    let notch_y = rect.bottom() - share(*value) * rect.height();
-    let notch = Rect::from_center_size(
-        pos2(rect.center().x, notch_y),
-        vec2(rect.width(), NOTCH_HEIGHT),
-    );
-    let white = if response.dragged() || response.hovered() {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(225)
+/// The knob: a ring that fills up, and a line that points.
+pub fn paint_knob(painter: &egui::Painter, centre: Pos2, radius: f32, look: &KnobLook) {
+    let width = (radius * 0.16).clamp(2.0, 6.0);
+    let ring = radius - width / 2.0;
+    let line = |from: f32, to: f32, colour: Color32| {
+        let (from, to) = (knob_angle(from), knob_angle(to));
+        arc(painter, centre, ring, from, to, Stroke::new(width, colour));
     };
-    glow(painter, notch, NOTCH_HEIGHT / 2.0, Color32::WHITE, 8.0);
-    painter.rect_stroke(notch, NOTCH_HEIGHT / 2.0, Stroke::new(2.0_f32, white));
-    response
+    line(0.0, 1.0, theme::EDGE);
+    let face = radius - width - 1.0;
+    let fill = if look.hovered {
+        theme::EDGE
+    } else {
+        theme::RAISED
+    };
+    painter.circle_filled(centre, face, fill);
+    let Some(share) = look.share.map(|s| s.clamp(0.0, 1.0)) else {
+        return;
+    };
+    let (from, to) = if look.centred {
+        (share.min(0.5), share.max(0.5))
+    } else {
+        (0.0, share)
+    };
+    if to - from > 0.005 {
+        line(from, to, look.colour);
+    }
+    let angle = knob_angle(share);
+    let way = vec2(angle.cos(), angle.sin());
+    painter.line_segment(
+        [centre + way * face * 0.3, centre + way * face * 0.92],
+        Stroke::new((radius * 0.1).clamp(1.5, 3.5), theme::TEXT),
+    );
 }
 
-/// A knob drawn as a ring that fills with `colour` from the start of its
-/// travel, or from the middle when `centred` (for a control whose middle is
-/// off). Drag up and down to turn, double-click for `default`.
+/// A knob to turn: drag up and down, double-click for `default`.
 pub fn ring_knob(
     ui: &mut Ui,
     value: &mut f32,
@@ -153,47 +91,13 @@ pub fn ring_knob(
         *value = default;
         response.mark_changed();
     }
-    let share = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let centre = rect.center();
-    let radius = diameter / 2.0 - 3.0;
-    let width = (diameter * 0.12).max(3.0);
-    let painter = ui.painter();
-    // Angles run clockwise from the bottom left, 0 to 1 of the sweep.
-    let start = FRAC_PI_2 + (TAU - KNOB_SWEEP) / 2.0;
-    let at = |t: f32| start + t * KNOB_SWEEP;
-    arc(
-        painter,
-        centre,
-        radius,
-        at(0.0),
-        at(1.0),
-        Stroke::new(width, DARK),
-    );
-    let (from, to) = if centred {
-        (share.min(0.5), share.max(0.5))
-    } else {
-        (0.0, share)
+    let look = KnobLook {
+        share: Some((*value - lo) / (hi - lo)),
+        centred,
+        colour,
+        hovered: response.hovered() || response.dragged(),
     };
-    if to - from > 0.005 {
-        arc(
-            painter,
-            centre,
-            radius,
-            at(from),
-            at(to),
-            Stroke::new(width, colour),
-        );
-    }
-    let face = radius - width;
-    painter.circle_filled(centre, face, Color32::from_rgb(0x17, 0x19, 0x1e));
-    let pointer = vec2(at(share).cos(), at(share).sin());
-    painter.line_segment(
-        [
-            centre + pointer * face * 0.35,
-            centre + pointer * (face - 1.0),
-        ],
-        Stroke::new(2.0_f32, Color32::WHITE),
-    );
+    paint_knob(ui.painter(), rect.center(), diameter / 2.0, &look);
     response
 }
 
@@ -208,86 +112,135 @@ fn arc(painter: &egui::Painter, centre: Pos2, radius: f32, from: f32, to: f32, s
     painter.add(Shape::line(points, stroke));
 }
 
-/// A soft coloured glow behind `rect`.
-pub fn glow(painter: &egui::Painter, rect: Rect, rounding: f32, colour: Color32, blur: f32) {
-    let shadow = Shadow {
-        offset: egui::Vec2::ZERO,
-        blur,
-        spread: 0.0,
-        color: colour.gamma_multiply(0.55),
-    };
-    painter.add(shadow.as_shape(rect, rounding));
+/// How far up a level bar a level reaches, 0 to 1 over 60 dB, so that
+/// quiet sound still shows.
+pub fn level_share(level: f32) -> f32 {
+    ((decibels(level) - LEVEL_FLOOR) / -LEVEL_FLOOR).clamp(0.0, 1.0)
 }
 
-/// A rounded rectangle that fades from `top` to `bottom`.
-pub fn fade_rect(painter: &egui::Painter, rect: Rect, radius: f32, top: Color32, bottom: Color32) {
-    let radius = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
-    let colour_at = |y: f32| {
-        let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        blend(bottom, top, t)
-    };
-    let corners = [
-        (pos2(rect.right() - radius, rect.top() + radius), -FRAC_PI_2),
-        (pos2(rect.right() - radius, rect.bottom() - radius), 0.0),
-        (
-            pos2(rect.left() + radius, rect.bottom() - radius),
-            FRAC_PI_2,
-        ),
-        (
-            pos2(rect.left() + radius, rect.top() + radius),
-            std::f32::consts::PI,
-        ),
-    ];
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.center(), colour_at(rect.center().y));
-    for (centre, start) in corners {
-        for step in 0..=CORNER_STEPS {
-            let angle = start + FRAC_PI_2 * step as f32 / CORNER_STEPS as f32;
-            let point = centre + vec2(angle.cos(), angle.sin()) * radius;
-            mesh.colored_vertex(point, colour_at(point.y));
+pub fn decibels(level: f32) -> f32 {
+    20.0 * level.max(1e-6).log10()
+}
+
+pub fn level_colour(level: f32) -> Color32 {
+    if level >= TOO_LOUD {
+        theme::RECORD
+    } else {
+        theme::SIGNAL
+    }
+}
+
+/// A level bar lying down, filling from the left.
+pub fn level_bar(ui: &mut Ui, level: f32, size: egui::Vec2) -> Rect {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, theme::ROUNDING, theme::WELL);
+    let mut lit = rect;
+    lit.set_width(rect.width() * level_share(level));
+    ui.painter()
+        .rect_filled(lit, theme::ROUNDING, level_colour(level));
+    rect
+}
+
+/// A mixer fader with a dB scale on its left and the level on its right.
+/// Drag to move, double-click to put it back at `default`.
+pub fn fader(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: RangeInclusive<f32>,
+    default: f32,
+    level: f32,
+    size: egui::Vec2,
+) -> Response {
+    let (area, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    // The cap stays inside the fader at both ends of its travel.
+    let rect = area.shrink2(vec2(0.0, CAP.y / 2.0));
+    if response.dragged() {
+        *value = widgets::fader_drag(*value, response.drag_delta().y, &range, rect.height());
+        response.mark_changed();
+    }
+    if response.double_clicked() {
+        *value = default;
+        response.mark_changed();
+    }
+    let (lo, hi) = (*range.start(), *range.end());
+    let y_of = |v: f32| rect.bottom() - ((v - lo) / (hi - lo)).clamp(0.0, 1.0) * rect.height();
+    let painter = ui.painter_at(area);
+    let groove = rect.center().x + 4.0;
+    let mut last = f32::NEG_INFINITY;
+    for db in FADER_MARKS {
+        let y = y_of(10f32.powf(db / 20.0));
+        let mark = theme::stroke(1.0, theme::EDGE);
+        painter.hline(groove - 14.0..=groove - 8.0, y, mark);
+        if y - last < MARK_GAP {
+            continue;
         }
+        last = y;
+        painter.text(
+            pos2(groove - 18.0, y),
+            Align2::RIGHT_CENTER,
+            format!("{db:.0}"),
+            theme::font(theme::SMALL),
+            theme::TEXT_DIM,
+        );
     }
-    let rim = mesh.vertices.len() as u32 - 1;
-    for i in 1..=rim {
-        mesh.add_triangle(0, i, if i == rim { 1 } else { i + 1 });
-    }
-    painter.add(Shape::mesh(mesh));
+    let slot = Rect::from_center_size(pos2(groove, rect.center().y), vec2(4.0, rect.height()));
+    painter.rect_filled(slot, theme::ROUNDING, theme::WELL);
+    let meter = Rect::from_min_max(
+        pos2(groove + 18.0, rect.top()),
+        pos2(groove + 26.0, rect.bottom()),
+    );
+    painter.rect_filled(meter, theme::ROUNDING, theme::WELL);
+    let lit = meter.with_min_y(meter.bottom() - meter.height() * level_share(level));
+    painter.rect_filled(lit, theme::ROUNDING, level_colour(level));
+    let cap = Rect::from_center_size(pos2(groove, y_of(*value)), CAP);
+    let rim = if response.hovered() || response.dragged() {
+        theme::TEXT
+    } else {
+        theme::TEXT_DIM
+    };
+    painter.rect(cap, theme::ROUNDING, theme::RAISED, theme::stroke(1.0, rim));
+    painter.hline(
+        cap.shrink(4.0).x_range(),
+        cap.center().y,
+        theme::stroke(1.5, theme::TEXT),
+    );
+    response
 }
 
-/// A bar that fades from `left` through `middle` to `right`.
-pub fn fade_across(
+/// A waveform across `rect`, a line for each of `peaks`, coloured by
+/// `colour` from how far along it is, 0 to 1.
+pub fn wave(
     painter: &egui::Painter,
     rect: Rect,
-    left: Color32,
-    middle: Color32,
-    right: Color32,
+    peaks: &[f32],
+    loudest: f32,
+    colour: impl Fn(f32) -> Color32,
 ) {
-    let mut mesh = Mesh::default();
-    let xs = [rect.left(), rect.center().x, rect.right()];
-    for (x, colour) in xs.into_iter().zip([left, middle, right]) {
-        mesh.colored_vertex(pos2(x, rect.top()), colour);
-        mesh.colored_vertex(pos2(x, rect.bottom()), colour);
+    let step = rect.width() / peaks.len().max(1) as f32;
+    // Overlapping a little, so no gaps show between columns.
+    let width = step.max(1.0) + 0.5;
+    for (column, &peak) in peaks.iter().enumerate() {
+        let along = (column as f32 + 0.5) / peaks.len() as f32;
+        let x = rect.left() + along * rect.width();
+        let half = ((peak / loudest.max(1e-4)).min(1.0) * rect.height() / 2.0).max(0.5);
+        let line = (rect.center().y - half)..=(rect.center().y + half);
+        painter.vline(x, line, theme::stroke(width, colour(along)));
     }
-    for quad in 0..2u32 {
-        let k = quad * 2;
-        mesh.add_triangle(k, k + 1, k + 2);
-        mesh.add_triangle(k + 1, k + 3, k + 2);
-    }
-    painter.add(Shape::mesh(mesh));
 }
 
-/// Unused controls are grey; in use, they take the colour of what plays
-/// through them, or white when several colours meet.
-pub const UNUSED: Color32 = Color32::from_rgb(0x8a, 0x8f, 0x99);
-pub const MIXED: Color32 = Color32::from_rgb(0xe8, 0xea, 0xf0);
+/// The loudest of `peaks`, to draw a waveform as tall as fits.
+pub fn loudest(peaks: &[f32]) -> f32 {
+    peaks.iter().fold(1e-4f32, |m, &p| m.max(p))
+}
 
-/// The colour of a mixer track, from the channels reaching it.
+/// The colour of a mixer track, from the channels reaching it: grey with
+/// none, white when several colours meet.
 pub fn track_tint(colour: fader_core::project::TrackColour) -> Color32 {
     use fader_core::project::TrackColour;
     match colour {
-        TrackColour::Unused => UNUSED,
+        TrackColour::Unused => theme::LED_OFF,
         TrackColour::One(place) => widgets::palette_colour(place),
-        TrackColour::Mixed => MIXED,
+        TrackColour::Mixed => theme::LED_ON,
     }
 }
 
@@ -301,31 +254,24 @@ pub fn blend(a: Color32, b: Color32, amount: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Segment::*;
 
     #[test]
-    fn segments_light_to_the_fader_and_the_sound_shows_on_top() {
-        let lit = segments(10, 0.5, 0.0);
-        assert_eq!(&lit[..5], &[Lit; 5]);
-        assert_eq!(&lit[5..], &[Dark; 5]);
-        let playing = segments(10, 0.5, 0.3);
-        assert_eq!(&playing[..3], &[On; 3]);
-        assert_eq!(&playing[3..5], &[Lit; 2]);
+    fn a_knob_points_down_left_at_rest_and_up_in_the_middle() {
+        let way = |share: f32| (knob_angle(share).cos(), knob_angle(share).sin());
+        assert!(way(0.0).0 < 0.0 && way(0.0).1 > 0.0);
+        assert!(way(0.5).0.abs() < 1e-3 && way(0.5).1 < 0.0);
+        assert!(way(1.0).0 > 0.0 && way(1.0).1 > 0.0);
+        assert_eq!(knob_angle(2.0), knob_angle(1.0), "it stops at the end");
     }
 
     #[test]
-    fn loud_sound_turns_the_top_yellow_then_red_even_above_the_fader() {
-        let loud = segments(10, 0.5, 1.0);
-        assert_eq!(&loud[..5], &[On; 5]);
-        assert_eq!(loud[5], Lit, "sound above the fader, not yet hot");
-        assert_eq!(&loud[6..8], &[Hot; 2]);
-        assert_eq!(&loud[8..], &[Peak; 2]);
-    }
-
-    #[test]
-    fn out_of_range_inputs_stay_within_the_ladder() {
-        assert_eq!(segments(6, 2.0, -1.0), vec![Lit; 6]);
-        assert_eq!(segments(6, -1.0, 0.0), vec![Dark; 6]);
+    fn a_level_bar_shows_quiet_sound_and_stops_at_both_ends() {
+        assert_eq!(level_share(0.0), 0.0);
+        assert_eq!(level_share(1.0), 1.0);
+        assert_eq!(level_share(4.0), 1.0);
+        assert!((level_share(0.0316) - 0.5).abs() < 0.01, "-30 dB is half");
+        assert_eq!(level_colour(1.0), theme::RECORD);
+        assert_eq!(level_colour(0.5), theme::SIGNAL);
     }
 
     #[test]

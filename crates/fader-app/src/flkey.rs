@@ -43,8 +43,7 @@ fn mode_buttons(app: &mut FaderApp, ui: &mut egui::Ui) {
                 PadMode::Instrument => "Instrument",
                 PadMode::Sequencer => "Sequencer",
             };
-            if ui
-                .selectable_label(current == mode, short)
+            if crate::widgets::pick(ui, current == mode, short)
                 .on_hover_text(mode.label())
                 .clicked()
             {
