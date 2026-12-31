@@ -168,11 +168,11 @@ fn sounds(
         .width(ui.available_width() - 8.0)
         .truncate()
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut view.kind, None, "Every kind");
+            crate::widgets::pick_value(ui, &mut view.kind, None, "Every kind");
             let mut kinds = distinct(sounds.iter().map(kind));
             kinds.sort_unstable();
             for name in kinds {
-                ui.selectable_value(&mut view.kind, Some(name.into()), name);
+                crate::widgets::pick_value(ui, &mut view.kind, Some(name.into()), name);
             }
         });
     let mut list = egui::ScrollArea::vertical()
@@ -194,7 +194,7 @@ fn sounds(
             let size = egui::vec2(ui.available_width(), ROW);
             let row = ui.allocate_ui_with_layout(size, left, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                ui.selectable_label(at == Some(index), text)
+                crate::widgets::pick(ui, at == Some(index), text)
             });
             if row.inner.clicked() {
                 pick = Some(index);
@@ -235,7 +235,7 @@ fn controls(ui: &mut egui::Ui, view: &mut PanelView, running: &mut Running) {
         .truncate()
         .show_ui(ui, |ui| {
             for name in groups {
-                ui.selectable_value(&mut group, name.to_string(), title(name));
+                crate::widgets::pick_value(ui, &mut group, name.to_string(), title(name));
             }
         });
     ui.add(

@@ -141,7 +141,7 @@ impl FaderApp {
     /// line, or cancels a take.
     pub fn toggle_take(&mut self) {
         let Some(input) = self.guitar.as_ref().or(self.voice.as_ref()) else {
-            self.view.status = "Press Voice or Guitar first, to turn the input on.".to_string();
+            self.view.status = "Turn on Voice or Guitar in Record first.".to_string();
             return;
         };
         if self.shared.voice.take.progress() != TakeProgress::Idle {
@@ -175,6 +175,7 @@ impl FaderApp {
         let kind = if take.is_guitar() { "Guitar" } else { "Voice" };
         if !take.finished {
             self.view.status = format!("{kind} recording cancelled.");
+            self.take.clear();
             return;
         }
         self.view.status = match self.save_vocal(take) {
@@ -220,6 +221,11 @@ impl FaderApp {
         };
         let added = added
             .ok_or_else(|| format!("the project is full; the take is in {}", path.display()))?;
+        self.take.made = Some(crate::record::Made {
+            name: name.clone(),
+            pattern: added.pattern,
+            channel: added.channel,
+        });
         if self.view.live {
             self.view.live_browse = added.pattern;
             self.view.live_browse_moved = true;
@@ -236,14 +242,16 @@ fn where_it_went(name: &str, place: VocalPlace, added: &AddedVocal) -> String {
             format!("{name} is a new pattern, on deck {deck}, pad {}.", pad + 1)
         }
         (VocalPlace::Live, None, _) => {
-            format!("{name} is a new pattern. Every pad is taken: press Load to put it on one.")
+            format!("{name} is a new pattern. Every pad is taken: press Load pads in Live to put it on one.")
         }
         (VocalPlace::Song { bar }, _, Some(track)) => format!(
             "{name} is a new pattern, on the playlist at bar {}, track {}.",
             bar + 1,
             track + 1
         ),
-        _ => format!("{name} is a new pattern: put it on the playlist, or on a pad in live mode."),
+        _ => format!(
+            "{name} is a new pattern: put it on the playlist in Arrange, or on a pad in Live."
+        ),
     }
 }
 

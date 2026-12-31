@@ -1,7 +1,9 @@
 //! Keyboard shortcuts, the typing keyboard, MIDI controls and note recording.
 
 use crate::app::{FaderApp, HeldNote, MidiEvent};
+use crate::keys::TYPING;
 use crate::piano_roll;
+use crate::workspace::{Source, Workspace};
 use eframe::egui::{self, Key};
 use fader_core::{Instrument, Note, MAX_BPM, MIN_BPM, TICKS_PER_STEP};
 use fader_engine::{midi_note_is_pad, midi_note_target, Command};
@@ -55,7 +57,7 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
     let events = ctx.input(|i| i.events.clone());
     for event in events {
         // Ctrl+C / X / V arrive as their own events, not as keys.
-        if !typing_text && app.view.show_piano {
+        if !typing_text && app.view.workspace == Workspace::Write {
             match &event {
                 egui::Event::Copy => {
                     piano_roll::copy(app, ctx);
@@ -91,6 +93,7 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
             if let Some(semitone) = typing_semitone(key) {
                 let pitch = TYPING_BASE + semitone;
                 app.send(Command::NoteOff { pitch });
+                app.keys.release(TYPING, pitch);
                 note_ended(app, pitch);
             }
             continue;
@@ -102,6 +105,9 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
             command_shortcut(app, key, modifiers.shift);
         } else if let Some(semitone) = typing_semitone(key) {
             let pitch = TYPING_BASE + semitone;
+            let channel = app.view.selected;
+            let played = app.project.locked_key(channel).nearest(pitch);
+            app.keys.press(TYPING, pitch, channel, played);
             if app.vocoder_plays() {
                 app.send(Command::VocoderKey {
                     pitch,
@@ -109,13 +115,11 @@ pub fn handle_keyboard(app: &mut FaderApp, ctx: &egui::Context) {
                 });
                 continue;
             }
-            let channel = app.view.selected;
             app.send(Command::NoteOn {
                 channel,
                 pitch,
                 vel: TYPING_VELOCITY,
             });
-            let played = app.project.locked_key(channel).nearest(pitch);
             note_started(app, channel, played, pitch, TYPING_VELOCITY);
         } else {
             plain_shortcut(app, key);
@@ -132,24 +136,33 @@ fn command_shortcut(app: &mut FaderApp, key: Key, shift: bool) {
         Key::S => app.save(),
         Key::O => app.open(),
         Key::N => app.new_project(),
-        Key::A if app.view.show_piano => piano_roll::select_all(app),
+        Key::A if app.view.workspace == Workspace::Write => piano_roll::select_all(app),
         _ => {}
     }
 }
 
-/// Plain keys: space plays, L switches pattern/song, F6/F7/F9 show the
-/// channel rack, piano roll and mixer.
+/// Plain keys: space plays, L switches pattern/song, F5 to F11 go to the
+/// workspaces.
 fn plain_shortcut(app: &mut FaderApp, key: Key) {
+    let writing = app.view.workspace == Workspace::Write;
     match key {
         Key::Space => app.toggle_play(),
-        Key::L => {
-            app.view.song_mode = !app.view.song_mode;
-            app.view.live = false;
+        Key::L => app.view.set_source(match app.view.source() {
+            Source::Pattern => Source::Song,
+            Source::Song | Source::Decks => Source::Pattern,
+        }),
+        Key::F5 => app.go(Workspace::Arrange),
+        Key::F6 | Key::F7 => app.go(Workspace::Write),
+        Key::F8 => {
+            app.config.browser = !app.config.browser;
+            app.save_config();
         }
-        Key::F6 => app.view.show_rack = !app.view.show_rack,
-        Key::F7 => app.view.show_piano = !app.view.show_piano,
-        Key::F9 => app.view.show_mixer = !app.view.show_mixer,
-        Key::Delete | Key::Backspace if app.piano.has_selection() => piano_roll::delete(app),
+        Key::F9 => app.go(Workspace::Mix),
+        Key::F10 => app.go(Workspace::Record),
+        Key::F11 => app.go(Workspace::Live),
+        Key::Delete | Key::Backspace if writing && app.piano.has_selection() => {
+            piano_roll::delete(app)
+        }
         _ => {}
     }
 }
@@ -212,7 +225,11 @@ fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
     let [status, key, vel] = message;
     match status & 0xF0 {
         // The engine gave this key to the vocoder.
-        0x90 if vel > 0 && !midi_note_is_pad(status) && app.vocoder_plays() => {}
+        0x90 if vel > 0 && !midi_note_is_pad(status) && app.vocoder_plays() => {
+            let channel = app.view.selected;
+            let pitch = app.project.locked_key(channel).nearest(key);
+            app.keys.press(status & 0x0F, key, channel, pitch);
+        }
         0x90 if vel > 0 => {
             let (channel, mut pitch) = midi_note_target(
                 status & 0x0F,
@@ -225,9 +242,13 @@ fn midi_note(app: &mut FaderApp, message: [u8; 3]) {
                 pitch = app.project.locked_key(channel).nearest(pitch);
             }
             app.played.insert(channel, std::time::Instant::now());
+            app.keys.press(status & 0x0F, key, channel, pitch);
             note_started(app, channel, pitch, key, vel);
         }
-        0x80 | 0x90 => note_ended(app, key),
+        0x80 | 0x90 => {
+            app.keys.release(status & 0x0F, key);
+            note_ended(app, key);
+        }
         _ => {}
     }
 }

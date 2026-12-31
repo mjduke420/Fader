@@ -3,9 +3,9 @@
 //! it for the rest. They sit on beats; hold Alt to place them freely.
 
 use crate::app::FaderApp;
-use crate::playlist::{Grid, BAR_WIDTH, TRACK_HEIGHT};
+use crate::playlist::Grid;
 use crate::{theme, widgets};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, PointerButton, Pos2, Rect};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, PointerButton, Pos2, Rect};
 use fader_core::audio_clip::FOLLOW_BPM_RANGE;
 use fader_core::{AudioClip, Project, PPQ, SAMPLER_MAX_TUNE, TICKS_PER_BAR};
 use std::collections::HashMap;
@@ -51,21 +51,21 @@ impl Outlines {
 }
 
 fn x_of(grid: Grid, tick: u32) -> f32 {
-    grid.origin.x + tick as f32 / TICKS_PER_BAR as f32 * BAR_WIDTH
+    grid.origin.x + tick as f32 / TICKS_PER_BAR as f32 * grid.bar_width
 }
 
 /// The tick under a place on the screen: on a beat unless `free`.
 fn tick_at(grid: Grid, x: f32, free: bool) -> i64 {
-    let tick = f64::from((x - grid.origin.x) / BAR_WIDTH) * f64::from(TICKS_PER_BAR);
+    let tick = f64::from((x - grid.origin.x) / grid.bar_width) * f64::from(TICKS_PER_BAR);
     let snap = if free { 1.0 } else { f64::from(PPQ) };
     ((tick / snap).round() * snap) as i64
 }
 
 pub fn clip_rect(grid: Grid, clip: &AudioClip) -> Rect {
-    let top = grid.origin.y + clip.track as f32 * TRACK_HEIGHT;
+    let top = grid.origin.y + clip.track as f32 * grid.track_height;
     Rect::from_min_max(
         pos2(x_of(grid, clip.start), top),
-        pos2(x_of(grid, clip.end()), top + TRACK_HEIGHT),
+        pos2(x_of(grid, clip.end()), top + grid.track_height),
     )
     .shrink(1.0)
 }
@@ -143,7 +143,7 @@ fn apply_drag(app: &mut FaderApp, grid: Grid, drag: Drag, at: Pos2, free: bool) 
     let tick = |x: f32| tick_at(grid, x, free).max(0) as u32;
     match drag {
         Drag::Move { grab, .. } => {
-            let offset = grab as f32 / TICKS_PER_BAR as f32 * BAR_WIDTH;
+            let offset = grab as f32 / TICKS_PER_BAR as f32 * grid.bar_width;
             clip.start = tick(at.x - offset);
             clip.track = grid.track(at.y);
         }
@@ -174,11 +174,14 @@ pub fn accept_drop(app: &mut FaderApp, ui: &egui::Ui, grid: Grid) {
     let (track, tick) = (grid.track(at.y), tick_at(grid, at.x, free).max(0) as u32);
     let corner = pos2(
         x_of(grid, tick),
-        grid.origin.y + track as f32 * TRACK_HEIGHT,
+        grid.origin.y + track as f32 * grid.track_height,
     );
-    let ghost = Rect::from_min_size(corner, vec2(BAR_WIDTH, TRACK_HEIGHT));
-    ui.painter()
-        .rect_stroke(ghost, 3.0, theme::stroke(2.0, theme::ACCENT));
+    let ghost = Rect::from_min_size(corner, vec2(grid.bar_width, grid.track_height));
+    ui.painter().rect_stroke(
+        ghost,
+        crate::theme::ROUNDING,
+        theme::stroke(2.0, theme::ACCENT),
+    );
     if released {
         if let Some(path) = egui::DragAndDrop::take_payload::<PathBuf>(ui.ctx()) {
             app.place_audio_clip(&path, Some((track, tick)));
@@ -194,9 +197,9 @@ pub fn draw(app: &mut FaderApp, ui: &egui::Ui, painter: &egui::Painter, grid: Gr
             continue;
         }
         let colour = if clip.mute { theme::TEXT_DIM } else { COLOUR };
-        painter.rect_filled(rect, 3.0, colour.gamma_multiply(0.25));
+        painter.rect_filled(rect, crate::theme::ROUNDING, colour.gamma_multiply(0.25));
         let header = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + HEADER));
-        painter.rect_filled(header, 3.0, colour);
+        painter.rect_filled(header, crate::theme::ROUNDING, colour);
         let sample = app.sample(&clip.path);
         let title = match (&sample, clip.follow_bpm > 0.0) {
             (None, _) => format!("{} (file missing)", clip.name),
@@ -209,14 +212,14 @@ pub fn draw(app: &mut FaderApp, ui: &egui::Ui, painter: &egui::Painter, grid: Gr
                 header.left_center() + vec2(4.0, 0.0),
                 Align2::LEFT_CENTER,
                 title,
-                FontId::proportional(9.0),
+                crate::theme::font(crate::theme::SMALL),
                 TITLE_TEXT,
             );
         if let Some(sample) = sample {
             let peaks = app.outlines.get(&clip.path, &sample);
             outline(painter, rect, &clip, app.project.bpm, &peaks, colour);
         }
-        painter.rect_stroke(rect, 3.0, theme::stroke(1.0, colour));
+        painter.rect_stroke(rect, crate::theme::ROUNDING, theme::stroke(1.0, colour));
     }
 }
 
@@ -307,7 +310,7 @@ pub fn menu(app: &mut FaderApp, ui: &mut egui::Ui, index: usize, tick: u32) -> b
             .max_height(260.0)
             .show(ui, |ui| {
                 for (track, name) in tracks.iter().enumerate() {
-                    ui.selectable_value(&mut clip.mixer_track, track, name);
+                    crate::widgets::pick_value(ui, &mut clip.mixer_track, track, name);
                 }
             });
     });
@@ -344,9 +347,12 @@ pub fn menu(app: &mut FaderApp, ui: &mut egui::Ui, index: usize, tick: u32) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::playlist::{BAR_WIDTH, TRACK_HEIGHT};
 
     const GRID: Grid = Grid {
         origin: pos2(70.0, 20.0),
+        bar_width: BAR_WIDTH,
+        track_height: TRACK_HEIGHT,
     };
 
     #[test]

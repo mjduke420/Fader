@@ -4,12 +4,13 @@
 use crate::audio::{self, AudioOut};
 use crate::browser::BrowserState;
 use crate::config::Config;
-use crate::dock::{self, Panel};
+use crate::keys::Keys;
+use crate::mixer_fx::FxKind;
 use crate::piano_roll::PianoState;
 use crate::playlist::PlaylistState;
-use crate::{input, live, mixer, panels, theme, toolbar, voice};
+use crate::workspace::{Source, Workspace};
+use crate::{input, live, mixer, panels, record, theme, toolbar, voice, write};
 use eframe::egui;
-use egui_dock::DockState;
 use fader_control::server::{self as control_server, ControlServer};
 use fader_control::{Response, Transport};
 use fader_core::library;
@@ -69,24 +70,27 @@ pub enum MidiEvent {
 
 /// What the interface is showing; not part of the saved project.
 pub struct View {
+    pub workspace: Workspace,
     pub selected: usize,
     pub pattern: usize,
     pub song_mode: bool,
     /// Live mode: each channel loops a pattern of its own. Comes before
     /// `song_mode` when both are set.
     pub live: bool,
+    /// What plays is to change to suit the workspace once the music stops.
+    pub source_waits: bool,
     pub recording: bool,
-    pub show_browser: bool,
-    pub show_playlist: bool,
-    pub show_rack: bool,
-    pub show_piano: bool,
-    pub show_mixer: bool,
-    pub show_channel: bool,
+    /// How tall the rack was dragged; as tall as its channels otherwise.
+    pub rack_height: Option<f32>,
     pub show_flkey: bool,
     pub show_midi: bool,
     pub mixer_selected: usize,
     /// A mixer channel waiting for a click on the channel to play into.
     pub side_chain_from: Option<usize>,
+    /// Mixer tracks brought out by hand, shown though nothing uses them yet.
+    pub mixer_added: Vec<usize>,
+    /// The effect whose controls are shown.
+    pub fx: FxKind,
     /// Live mode: the pattern highlighted in the pattern list.
     pub live_browse: usize,
     /// The highlight moved, so the pattern list scrolls to show it.
@@ -95,40 +99,36 @@ pub struct View {
     /// down move through the pattern list and a pad takes the highlighted
     /// pattern.
     pub browsing: bool,
-    /// Effect windows that are open: which mixer track, which effect.
-    pub fx_windows: Vec<(usize, crate::mixer_fx::FxKind)>,
     pub status: String,
 }
 
 impl View {
+    pub fn new(status: String) -> Self {
+        Self {
+            workspace: Workspace::default(),
+            selected: 0,
+            pattern: 0,
+            song_mode: false,
+            live: false,
+            source_waits: false,
+            recording: false,
+            rack_height: None,
+            show_flkey: false,
+            show_midi: false,
+            mixer_selected: 0,
+            side_chain_from: None,
+            mixer_added: Vec::new(),
+            fx: FxKind::Limiter,
+            live_browse: 0,
+            live_browse_moved: false,
+            browsing: false,
+            status,
+        }
+    }
+
     /// Pattern mode: the current pattern loops, with every channel in it.
     pub fn pattern_mode(&self) -> bool {
         !self.song_mode && !self.live
-    }
-
-    /// Whether a docked panel is open.
-    pub fn shown(&self, panel: Panel) -> bool {
-        match panel {
-            Panel::Browser => self.show_browser,
-            Panel::Playlist => self.show_playlist,
-            Panel::Rack => self.show_rack,
-            Panel::PianoRoll => self.show_piano,
-            Panel::Mixer => self.show_mixer,
-            Panel::Channel => self.show_channel,
-            Panel::Flkey => self.show_flkey,
-        }
-    }
-
-    pub fn shown_mut(&mut self, panel: Panel) -> &mut bool {
-        match panel {
-            Panel::Browser => &mut self.show_browser,
-            Panel::Playlist => &mut self.show_playlist,
-            Panel::Rack => &mut self.show_rack,
-            Panel::PianoRoll => &mut self.show_piano,
-            Panel::Mixer => &mut self.show_mixer,
-            Panel::Channel => &mut self.show_channel,
-            Panel::Flkey => &mut self.show_flkey,
-        }
     }
 }
 
@@ -156,8 +156,6 @@ pub struct FaderApp {
     pub learn: Option<Target>,
     pub path: Option<PathBuf>,
     pub browser: BrowserState,
-    /// Where the main window's panels are docked.
-    pub dock: DockState<Panel>,
     pub piano: PianoState,
     pub playlist: PlaylistState,
     pub peaks: Vec<f32>,
@@ -173,6 +171,8 @@ pub struct FaderApp {
     /// Live mode: each deck's level, falling back slowly like the meters.
     pub deck_peaks: [f32; fader_core::live_set::DECK_COUNT],
     pub held: HashMap<u8, HeldNote>,
+    /// The keys held down, whether recording or not.
+    pub keys: Keys,
     pub midi_rx: Receiver<MidiEvent>,
     pub pads: Arc<PadState>,
     /// The FLkey's DAW port, when DAW mode is on. Dropping it turns it off.
@@ -217,6 +217,8 @@ pub struct FaderApp {
     /// The amp being played, while the guitar strip is open. Never together
     /// with the voice.
     pub guitar: Option<voice::Microphone>,
+    /// The take being recorded, or the last one, to look at.
+    pub take: record::TakeView,
     /// When the amp's sound was last looked for, after it was switched off.
     amp_looked_for: std::time::Instant,
     /// The amp's own panel, while it is shown.
@@ -305,28 +307,7 @@ impl FaderApp {
             plugins: Default::default(),
             committed: project.clone(),
             project,
-            view: View {
-                selected: 0,
-                pattern: 0,
-                song_mode: false,
-                live: false,
-                recording: false,
-                show_browser: true,
-                show_playlist: true,
-                show_rack: true,
-                show_piano: true,
-                show_mixer: true,
-                show_channel: true,
-                show_flkey: true,
-                show_midi: false,
-                mixer_selected: 0,
-                side_chain_from: None,
-                live_browse: 0,
-                live_browse_moved: false,
-                browsing: false,
-                fx_windows: Vec::new(),
-                status,
-            },
+            view: View::new(status),
             config,
             shared,
             audio_status,
@@ -334,7 +315,6 @@ impl FaderApp {
             learn: None,
             path: None,
             browser: BrowserState::default(),
-            dock: dock::default_layout(),
             piano: PianoState::default(),
             playlist: PlaylistState::default(),
             peaks: vec![0.0; MAX_MIXER_TRACKS],
@@ -344,6 +324,8 @@ impl FaderApp {
             stretcher: crate::stretcher::Stretcher::default(),
             outlines: crate::audio_clips::Outlines::default(),
             held: HashMap::new(),
+            keys: Keys::default(),
+            take: record::TakeView::default(),
             midi_rx,
             pads: Arc::new(PadState::default()),
             daw_link: None,
@@ -368,7 +350,8 @@ impl FaderApp {
             redo: Vec::new(),
             screenshot: screenshot.map(|path| Screenshot { path, frames: 0 }),
         };
-        app.restore_layout();
+        let workspace = app.config.workspace;
+        app.go(workspace);
         app.connect_midi();
         app.plugins.look();
         if let Some(error) = log_error {
@@ -393,8 +376,7 @@ impl FaderApp {
     pub fn toggle_record(&mut self) {
         self.view.recording = !self.view.recording;
         if self.view.recording {
-            self.view.song_mode = false;
-            self.view.live = false;
+            self.view.set_source(Source::Pattern);
             if !self.is_playing() {
                 self.toggle_play();
             }
@@ -439,6 +421,7 @@ impl FaderApp {
     pub fn stop(&mut self) {
         self.send(Command::Stop);
         self.held.clear();
+        self.view.settle_source();
     }
 
     pub fn toggle_play(&mut self) {
@@ -489,7 +472,9 @@ impl FaderApp {
     }
 
     pub fn add_sampler_channel(&mut self, path: &Path) {
-        self.view.selected = self.project.add_channel(sampler_for(stem(path), path));
+        let name = stem(path);
+        self.view.status = format!("{name} is a new channel in Write.");
+        self.view.selected = self.project.add_channel(sampler_for(name, path));
     }
 
     /// Puts a recording on the playlist: at a track and tick, or on the first
@@ -516,10 +501,10 @@ impl FaderApp {
             clip.follow_bpm = made_at;
             clip.trim_end(u32::MAX, bpm, seconds);
         }
-        self.view.show_playlist = true;
+        self.go(Workspace::Arrange);
         self.view.status = match placed {
             Some(_) => format!(
-                "{name} is on the playlist and plays in SONG mode. Right-click it to make it follow the tempo, split it or slice it."
+                "{name} is on the playlist. Right-click it to make it follow the tempo, split it or slice it."
             ),
             None => "The playlist has no room for more recordings.".into(),
         };
@@ -554,8 +539,7 @@ impl FaderApp {
         };
         self.view.pattern = pattern;
         self.view.selected = channel;
-        self.view.show_rack = true;
-        self.view.show_piano = true;
+        self.go(Workspace::Write);
         let count = starts.len().min(fader_core::audio_clip::MAX_SLICES);
         self.view.status = format!(
             "{name}: {count} slices on the keys from C5 up, in a new pattern. Move the notes in the piano roll to rearrange it."
@@ -606,22 +590,6 @@ impl FaderApp {
         self.save_config();
     }
 
-    /// Puts the panels back where they were docked last time. A layout that
-    /// cannot be read, or has lost a panel, is replaced by the default.
-    fn restore_layout(&mut self) {
-        let saved = self
-            .config
-            .dock
-            .clone()
-            .and_then(|layout| dock::from_text(&layout));
-        if let Some(layout) = saved {
-            for panel in Panel::ALL {
-                *self.view.shown_mut(panel) = dock::contains(&layout, panel);
-            }
-            self.dock = layout;
-        }
-    }
-
     pub fn save_config(&mut self) {
         if let Err(e) = self.config.save() {
             self.view.status = e;
@@ -638,9 +606,7 @@ impl FaderApp {
     pub fn new_from_template(&mut self, template: &Template) {
         let project = template.project(&self.config.library_dirs);
         self.replace_project(project, None);
-        self.view.song_mode = true;
-        self.view.live = false;
-        self.view.show_playlist = true;
+        self.go(Workspace::Arrange);
         self.view.status = format!("New {} song. Press Play to hear it.", template.name);
     }
 
@@ -650,7 +616,7 @@ impl FaderApp {
         let added = template.add_kit(&mut self.project, &self.config.library_dirs);
         self.view.status = if added {
             self.view.selected = first;
-            self.view.show_rack = true;
+            self.go(Workspace::Write);
             format!("Added the {} drums to the channel rack.", template.name)
         } else {
             "The channel rack has no room for a drum kit.".to_string()
@@ -666,6 +632,9 @@ impl FaderApp {
         self.redo.clear();
         self.view.selected = 0;
         self.view.pattern = 0;
+        self.view.mixer_selected = 0;
+        self.view.mixer_added.clear();
+        self.take.clear();
     }
 
     pub fn open(&mut self) {
@@ -862,8 +831,8 @@ impl FaderApp {
                     }
                     match outcome.transport {
                         Some(Transport::Play { song }) => {
-                            self.view.song_mode = song;
-                            self.view.live = false;
+                            self.view
+                                .set_source(if song { Source::Song } else { Source::Pattern });
                             self.play();
                         }
                         Some(Transport::Stop) => self.stop(),
@@ -1009,16 +978,20 @@ impl eframe::App for FaderApp {
         input::handle_midi(self);
         input::handle_keyboard(self, ctx);
         toolbar::show(self, ctx);
-        voice::show(self, ctx);
+        record::listen(self);
         self.find_lost_amp();
-        crate::guitar::show(self, ctx);
-        crate::katana_panel::show(self, ctx);
-        if self.view.live {
-            live::show(self, ctx);
-        } else {
-            dock::show(self, ctx);
-            mixer::windows(self, ctx);
+        crate::katana_panel::listen(self);
+        match self.view.workspace {
+            Workspace::Write => write::show(self, ctx),
+            Workspace::Arrange => {
+                write::side(self, ctx);
+                crate::playlist::show(self, ctx);
+            }
+            Workspace::Mix => mixer::show(self, ctx),
+            Workspace::Record => record::show(self, ctx),
+            Workspace::Live => live::show(self, ctx),
         }
+        panels::flkey_pads(self, ctx);
         panels::midi_settings(self, ctx);
         self.show_editor(ctx);
         crate::mic_test::show(self, ctx);
@@ -1036,10 +1009,7 @@ impl eframe::App for FaderApp {
         // Lets go of the amp properly.
         self.amp_panel = None;
         self.plugins.close(&mut self.commands, &mut self.garbage);
-        match dock::to_text(&self.dock) {
-            Ok(layout) => self.config.dock = Some(layout),
-            Err(e) => eprintln!("could not save the panel layout: {e}"),
-        }
+        self.config.workspace = self.view.workspace;
         if let Err(e) = self.config.save() {
             eprintln!("{e}");
         }

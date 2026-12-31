@@ -195,7 +195,7 @@ impl SampleEditor {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 4.0, theme::WELL);
+        painter.rect_filled(rect, crate::theme::ROUNDING, theme::WELL);
         for (i, slice) in self.slices.iter().enumerate() {
             let tint = if i % 2 == 0 {
                 Color32::from_rgba_unmultiplied(0x7d, 0xe0, 0x6a, 18)
@@ -227,7 +227,7 @@ impl SampleEditor {
             let x = rect.left() + column as f32 + 0.5;
             painter.line_segment(
                 [pos2(x, middle - high * half), pos2(x, middle - low * half)],
-                Stroke::new(1.0_f32, theme::NOTE),
+                Stroke::new(1.0_f32, theme::SIGNAL),
             );
         }
         response.on_hover_text("Drag to select · click a slice to hear it");

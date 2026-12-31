@@ -1,41 +1,34 @@
-//! Live mode: two decks, as on a DJ controller. Each deck is a mixer insert
-//! with eight pads holding patterns; a pad plays its pattern on the deck's
-//! channels from the next launch line, and a crossfader blends the decks. On
-//! the FLkey the left half of the pads is deck A and the right half deck B, knobs 1 to
-//! 4 and 5 to 8 are each deck's filter, delay, reverb and volume, and the
-//! modulation strip is the crossfader.
+//! The Live workspace: two decks, as on a DJ controller. Each deck is a
+//! mixer insert with eight pads holding patterns; a pad plays its pattern on
+//! the deck's channels from the next launch line, and a crossfader blends
+//! the decks. The decks lie one over the other on the same bars, so that
+//! they can be compared, with their pads side by side under them as on the
+//! FLkey: the left half of its pads is deck A and the right half deck B,
+//! knobs 1 to 4 and 5 to 8 are each deck's filter, delay, reverb and volume,
+//! and the modulation strip is the crossfader.
 
 use crate::app::{edit_audio_menu, FaderApp};
 use crate::live_control::{self, deck_knob, deck_state, pattern_place, set_deck_knob, DeckKnob};
+use crate::workspace::Workspace;
 use crate::{gauges, theme, widgets};
-use eframe::egui::{self, vec2, Align2, Color32, FontId, Rect, RichText, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense, UiBuilder};
 use fader_core::live_set::{LaunchGrid, DECK_COUNT, DECK_PADS};
+use fader_core::{PPQ, TICKS_PER_BAR};
 use fader_engine::Command;
 use std::sync::atomic::Ordering;
 
-const DECK_COLOURS: [Color32; DECK_COUNT] = [
-    Color32::from_rgb(0x3f, 0xb8, 0xff),
-    Color32::from_rgb(0xff, 0x5e, 0x8a),
-];
 const DECK_NAMES: [&str; DECK_COUNT] = ["A", "B"];
 const PADS_PER_ROW: usize = 4;
-const PAD_HEIGHT: f32 = 84.0;
-const PAD_GAP: f32 = 10.0;
-const PAD_ROUNDING: f32 = 12.0;
-const MIDDLE_WIDTH: f32 = 240.0;
+const PAD_GAP: f32 = 6.0;
+const PAD_HEIGHT: std::ops::RangeInclusive<f32> = 56.0..=130.0;
 /// How often a pattern waiting for the launch line flashes.
 const BLINKS_PER_SECOND: f64 = 3.0;
-/// How much of its colour an assigned pad that is not playing keeps.
-const IDLE_SHADE: f32 = 0.12;
-/// How much colour the top of a waiting pad has, fading down to IDLE_SHADE.
-const IDLE_TOP: f32 = 0.42;
-const KNOB_DIAMETER: f32 = 46.0;
-/// Size of each deck's volume ladder in the middle.
-const DECK_FADER: egui::Vec2 = vec2(64.0, 230.0);
-/// Height of a row in the pattern list.
-const LIST_ROW: f32 = 36.0;
-/// Height of a deck's waveform.
-const WAVE_HEIGHT: f32 = 110.0;
+const HEADER_HEIGHT: f32 = 34.0;
+const FADER_HEIGHT: f32 = 44.0;
+const KNOBS_HEIGHT: f32 = 92.0;
+const KNOB_DIAMETER: f32 = 44.0;
+const BETWEEN_DECKS: f32 = 24.0;
+const LIST_ROW: f32 = 34.0;
 
 enum Action {
     Press {
@@ -62,35 +55,57 @@ enum Action {
 }
 
 pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
-    if !app.view.live {
-        return;
-    }
     live_control::fill_empty_decks(app);
     let mut actions = Vec::new();
-    egui::CentralPanel::default().show(ctx, |ui| {
+    if app.view.browsing {
+        let frame = egui::Frame::none().fill(theme::SURFACE).inner_margin(10.0);
+        egui::SidePanel::left("live_patterns")
+            .default_width(300.0)
+            .width_range(220.0..=520.0)
+            .frame(frame)
+            .show(ctx, |ui| pattern_list(app, ui));
+    }
+    let frame = egui::Frame::none().fill(theme::PANEL).inner_margin(12.0);
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
         top_bar(app, ui, &mut actions);
         ui.add_space(6.0);
-        let gap = ui.spacing().item_spacing.x;
-        let width = ((ui.available_width() - MIDDLE_WIDTH - 2.0 * gap) / 2.0).max(240.0);
-        let height = ui.available_height();
-        let column = egui::Layout::top_down(egui::Align::Min);
-        ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(width, height), column, |ui| {
-                deck(app, ui, 0, &mut actions)
+        let area = ui.available_rect_before_wrap();
+        let pad = (area.height() * 0.13).clamp(*PAD_HEIGHT.start(), *PAD_HEIGHT.end());
+        let pads_height = 2.0 * pad + PAD_GAP + 10.0 + KNOBS_HEIGHT;
+        let decks = area.with_max_y(area.bottom() - pads_height - 12.0);
+        let deck_height = (decks.height() - FADER_HEIGHT) / 2.0;
+        let bars = longest(app);
+        for deck in 0..DECK_COUNT {
+            let top = decks.top() + deck as f32 * (deck_height + FADER_HEIGHT);
+            let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), deck_height));
+            let header = rect.with_max_y(top + HEADER_HEIGHT);
+            ui.allocate_new_ui(UiBuilder::new().max_rect(header), |ui| {
+                deck_header(app, ui, deck, &mut actions)
             });
-            ui.allocate_ui_with_layout(vec2(MIDDLE_WIDTH, height), column, |ui| middle(app, ui));
-            ui.allocate_ui_with_layout(vec2(width, height), column, |ui| {
-                deck(app, ui, 1, &mut actions)
+            waveform(app, ui, rect.with_min_y(header.bottom()), deck, bars);
+        }
+        let between = Rect::from_min_size(
+            pos2(area.left(), decks.top() + deck_height),
+            vec2(area.width(), FADER_HEIGHT),
+        );
+        crossfader(app, ui, between);
+        let half = (area.width() - BETWEEN_DECKS) / 2.0;
+        for deck in 0..DECK_COUNT {
+            let left = area.left() + deck as f32 * (half + BETWEEN_DECKS);
+            let top = area.bottom() - pads_height;
+            let rect = Rect::from_min_size(pos2(left, top), vec2(half, pads_height));
+            ui.allocate_new_ui(UiBuilder::new().max_rect(rect), |ui| {
+                pads(app, ui, deck, pad, &mut actions);
+                ui.add_space(10.0);
+                knobs(app, ui, deck);
             });
-        });
-        ui.add_space(10.0);
-        pattern_list(app, ui);
+        }
     });
     for action in actions {
         apply(app, action);
     }
     if app.is_playing() {
-        // Keeps the progress bars moving and waiting pads flashing.
+        // Keeps the playheads moving and waiting pads flashing.
         ctx.request_repaint();
     }
 }
@@ -103,8 +118,7 @@ fn apply(app: &mut FaderApp, action: Action) {
         }
         Action::Edit(pattern) => {
             app.view.pattern = pattern;
-            app.view.live = false;
-            app.view.show_piano = true;
+            app.go(Workspace::Write);
         }
         Action::EditAudio { pattern, channel } => app.edit_pattern_audio(pattern, channel),
         Action::ToggleOnce { deck, pad } => live_control::toggle_one_shot(app, deck, pad),
@@ -115,144 +129,188 @@ fn apply(app: &mut FaderApp, action: Action) {
 
 fn top_bar(app: &mut FaderApp, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("LIVE").strong().color(theme::ACCENT));
-        ui.separator();
         ui.label(RichText::new("Launch on").color(theme::TEXT_DIM));
+        ui.spacing_mut().item_spacing.x = 2.0;
         for grid in LaunchGrid::ALL {
             let chosen = app.project.live.grid == grid;
-            if ui.selectable_label(chosen, grid.label()).clicked() {
+            if widgets::pick(ui, chosen, grid.label())
+                .on_hover_text("A pad you press waits for the next one of these")
+                .clicked()
+            {
                 app.project.live.grid = grid;
             }
         }
-        ui.separator();
-        if ui.button("■ Stop all").clicked() {
-            actions.push(Action::StopAll);
-        }
-        let hint =
-            "Click a pad to launch it, again to stop it · right-click for its pattern and one-shot";
-        ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
-    });
-}
-
-fn deck(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action>) {
-    let colour = DECK_COLOURS[deck];
-    egui::Frame::group(ui.style())
-        .fill(theme::PANEL)
-        .stroke(theme::stroke(1.0, colour.gamma_multiply(0.5)))
-        .rounding(10.0)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            deck_header(app, ui, deck, actions);
-            ui.add_space(8.0);
-            waveform(app, ui, deck);
-            ui.add_space(10.0);
-            pads(app, ui, deck, actions);
-            ui.add_space(12.0);
-            knobs(app, ui, deck);
-        });
-}
-
-fn deck_header(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action>) {
-    let (playing, queued) = deck_state(app, deck);
-    ui.horizontal(|ui| {
-        let tag = RichText::new(format!(" {} ", DECK_NAMES[deck]))
-            .size(20.0)
-            .strong()
-            .color(Color32::BLACK)
-            .background_color(DECK_COLOURS[deck]);
-        ui.label(tag);
-        let name = playing
-            .and_then(|p| app.project.patterns.get(p))
-            .map_or("Stopped", |p| p.name.as_str());
-        // The cued pattern sits on the same line, so cueing one does not
-        // make the header taller and shift the deck down.
-        ui.label(RichText::new(name).size(17.0).strong());
-        if let Some(next) = queued.and_then(|p| app.project.patterns.get(p)) {
-            let text = format!("next: {}", next.name);
-            ui.label(RichText::new(text).size(13.0).color(theme::ACCENT));
-        }
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("■").on_hover_text("Stop this deck").clicked() {
-                actions.push(Action::StopDeck(deck));
+            if ui.button("Stop both decks").clicked() {
+                actions.push(Action::StopAll);
+            }
+            if widgets::pick(ui, app.view.browsing, "Load pads")
+                .on_hover_text("Choose a pattern, then press the pad to put it on. Record on the FLkey does the same")
+                .clicked()
+            {
+                live_control::toggle_loading(app);
             }
         });
     });
 }
 
-/// The deck's pattern as a waveform, with a line at each bar and the
-/// playhead. While stopped it shows, dimmed, what would play.
-fn waveform(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize) {
+/// What a deck shows: what it plays, what waits, or while stopped the
+/// pattern on its first pad, as a loaded track.
+fn on_show(app: &FaderApp, deck: usize) -> Option<usize> {
     let (playing, queued) = deck_state(app, deck);
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), WAVE_HEIGHT), Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, theme::WELL);
-    let note = |ui: &egui::Ui, text: &str| {
-        ui.painter().text(
+    let first = || {
+        app.project.live.decks[deck]
+            .pads
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+    };
+    playing.or(queued).or_else(first)
+}
+
+/// The bars both waveforms are drawn over: those of the longer pattern.
+fn longest(app: &FaderApp) -> u32 {
+    (0..DECK_COUNT)
+        .filter_map(|deck| app.project.patterns.get(on_show(app, deck)?))
+        .map(|pattern| pattern.bars)
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// How many ticks into its pattern a playing deck is.
+fn into_pattern(app: &FaderApp, deck: usize, pattern: usize) -> u32 {
+    let tick = app.shared.tick.load(Ordering::Relaxed);
+    let length = app.project.pattern_ticks(pattern).max(1);
+    tick.saturating_sub(app.shared.live.started(deck)) % length
+}
+
+/// Whole beats until the next launch line.
+fn beats_to_launch(tick: u32, grid: u32) -> u32 {
+    let grid = grid.max(1);
+    (grid - tick % grid).div_ceil(PPQ)
+}
+
+/// The deck's letter, what it plays, how far in, and what comes next.
+fn deck_header(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action>) {
+    let (playing, queued) = deck_state(app, deck);
+    let name = |pattern: usize| {
+        app.project
+            .patterns
+            .get(pattern)
+            .map_or("?", |p| p.name.as_str())
+    };
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let title = |text: &str| RichText::new(text).size(theme::TITLE);
+        ui.label(title(DECK_NAMES[deck]).color(theme::TEXT_DIM));
+        match playing {
+            Some(pattern) => {
+                ui.label(title(name(pattern)));
+                let into = into_pattern(app, deck, pattern);
+                let bars = app.project.patterns.get(pattern).map_or(1, |p| p.bars);
+                let place = format!(
+                    "bar {}.{} of {bars}",
+                    into / TICKS_PER_BAR + 1,
+                    into % TICKS_PER_BAR / PPQ + 1
+                );
+                // As wide as it gets, so that what comes next stays put.
+                let (rect, _) = ui.allocate_exact_size(vec2(84.0, 20.0), Sense::hover());
+                ui.painter().text(
+                    rect.left_center(),
+                    Align2::LEFT_CENTER,
+                    place,
+                    theme::font(theme::LARGE),
+                    theme::TEXT_DIM,
+                );
+            }
+            None => {
+                ui.label(title("Stopped").color(theme::TEXT_DIM));
+            }
+        }
+        if let Some(next) = queued {
+            let tick = app.shared.tick.load(Ordering::Relaxed);
+            let beats = beats_to_launch(tick, app.project.live.grid.ticks());
+            ui.label(title(&format!("Next: {}", name(next))));
+            if app.is_playing() {
+                let beat = if beats == 1 { "beat" } else { "beats" };
+                let text = RichText::new(format!("in {beats} {beat}"));
+                ui.label(text.size(theme::LARGE).color(theme::TEXT_DIM));
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let stop = format!("Stop {}", DECK_NAMES[deck]);
+            if ui
+                .add_enabled(playing.is_some(), egui::Button::new(stop))
+                .on_hover_text("Stops this deck at the next launch line")
+                .clicked()
+            {
+                actions.push(Action::StopDeck(deck));
+            }
+            gauges::level_bar(ui, app.deck_peaks[deck], vec2(120.0, 6.0));
+        });
+    });
+}
+
+/// The deck's pattern as a waveform over `bars` bars, with the playhead.
+/// While stopped it shows, dimmed, what would play.
+fn waveform(app: &mut FaderApp, ui: &mut egui::Ui, rect: Rect, deck: usize, bars: u32) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, theme::ROUNDING, theme::WELL);
+    let note = |text: &str| {
+        painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             text,
-            FontId::proportional(12.0),
+            theme::font(theme::BODY),
             theme::TEXT_DIM,
         );
     };
-    // A stopped deck shows the pattern on its first pad, as a loaded track.
-    let first_pad = app.project.live.decks[deck]
-        .pads
-        .iter()
-        .flatten()
-        .next()
-        .copied();
-    let Some(pattern) = playing.or(queued).or(first_pad) else {
-        note(ui, "Right-click a pad to put a pattern on it");
+    let Some(pattern) = on_show(app, deck) else {
+        note("Right-click a pad to put a pattern on it");
         return;
     };
     let Some(peaks) = app.waveform(pattern) else {
-        note(ui, "Drawing waveform…");
+        note("Drawing waveform…");
         return;
     };
-    let Some(info) = app.project.patterns.get(pattern) else {
-        return;
+    let playing = deck_state(app, deck).0;
+    let ticks = app.project.pattern_ticks(pattern).max(1);
+    let done = playing.map(|_| into_pattern(app, deck, pattern) as f32 / ticks as f32);
+    let bar_width = rect.width() / bars as f32;
+    let length = ticks as f32 / TICKS_PER_BAR as f32;
+    let own = rect.with_max_x(rect.left() + length * bar_width);
+    let colour = |along: f32| match done {
+        Some(done) if along < done => theme::TEXT,
+        Some(_) => gauges::blend(theme::TEXT, theme::WELL, 0.5),
+        None => gauges::blend(theme::TEXT, theme::WELL, 0.25),
     };
-    // The playhead, as a share of the pattern; none while only queued.
-    let done = playing.map(|_| {
-        let length = info.ticks().max(1);
-        let tick = app.shared.tick.load(Ordering::Relaxed);
-        let into = tick.saturating_sub(app.shared.live.started(deck));
-        (into % length) as f32 / length as f32
-    });
-    let colour = DECK_COLOURS[deck];
-    let painter = ui.painter_at(rect);
-    let loudest = peaks.iter().fold(0.0f32, |m, &p| m.max(p)).max(1e-4);
-    let inner = rect.shrink2(vec2(4.0, 6.0));
-    let step = inner.width() / peaks.len() as f32;
-    for (column, &peak) in peaks.iter().enumerate() {
-        let x = inner.left() + (column as f32 + 0.5) * step;
-        let half = ((peak / loudest) * inner.height() / 2.0).max(0.5);
-        let shade = match done {
-            Some(done) if (column as f32) < done * peaks.len() as f32 => 1.0,
-            Some(_) => 0.55,
-            None => 0.3,
-        };
-        painter.vline(
-            x,
-            (inner.center().y - half)..=(inner.center().y + half),
-            theme::stroke(step.max(1.0), colour.gamma_multiply(shade)),
+    let inner = own.shrink2(vec2(0.0, 6.0));
+    gauges::wave(&painter, inner, &peaks, gauges::loudest(&peaks), colour);
+    for bar in 0..bars {
+        let x = rect.left() + bar as f32 * bar_width;
+        painter.vline(x, rect.y_range(), theme::stroke(1.0, theme::EDGE));
+        painter.text(
+            pos2(x + 5.0, rect.top() + 3.0),
+            Align2::LEFT_TOP,
+            (bar + 1).to_string(),
+            theme::font(theme::SMALL),
+            theme::TEXT_DIM,
         );
     }
-    for bar in 1..info.bars {
-        let x = inner.left() + inner.width() * bar as f32 / info.bars as f32;
-        painter.vline(x, rect.y_range(), theme::stroke(1.0, theme::PANEL));
-    }
     if let Some(done) = done {
-        let x = inner.left() + inner.width() * done;
-        painter.vline(x, rect.y_range(), theme::stroke(2.0, Color32::WHITE));
+        let x = own.left() + own.width() * done;
+        painter.vline(x, rect.y_range(), theme::stroke(3.0, theme::SIGNAL));
     }
 }
 
-fn pads(app: &FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action>) {
+fn pads(app: &FaderApp, ui: &mut egui::Ui, deck: usize, height: f32, actions: &mut Vec<Action>) {
     let blink = (ui.input(|i| i.time) * BLINKS_PER_SECOND) as i64 % 2 == 0;
     let (playing, queued) = deck_state(app, deck);
     let width = (ui.available_width() - PAD_GAP * (PADS_PER_ROW - 1) as f32) / PADS_PER_ROW as f32;
+    ui.spacing_mut().item_spacing.y = PAD_GAP;
     for row in 0..DECK_PADS / PADS_PER_ROW {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = PAD_GAP;
@@ -265,14 +323,13 @@ fn pads(app: &FaderApp, ui: &mut egui::Ui, deck: usize, actions: &mut Vec<Action
                     queued: pattern.is_some() && pattern == queued && blink,
                     one_shot: app.project.live.decks[deck].one_shot[pad],
                 };
-                let response = pad_button(app, ui, vec2(width, PAD_HEIGHT), pad, &look);
+                let response = pad_button(app, ui, vec2(width, height), pad, &look);
                 if response.clicked() {
                     actions.push(Action::Press { deck, pad });
                 }
                 response.context_menu(|ui| pad_menu(app, ui, deck, pad, pattern, actions));
             }
         });
-        ui.add_space(PAD_GAP - ui.spacing().item_spacing.y);
     }
 }
 
@@ -291,71 +348,59 @@ fn pad_button(
     look: &PadLook,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let painter = ui.painter();
+    let painter = ui.painter_at(rect);
     let Some(pattern) = look.pattern else {
-        painter.rect_stroke(rect, PAD_ROUNDING, theme::stroke(1.0, theme::EDGE));
+        painter.rect_filled(rect, theme::ROUNDING, theme::WELL);
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "+",
-            FontId::proportional(18.0),
+            theme::font(theme::LARGE),
             theme::TEXT_DIM,
         );
         return response.on_hover_text("Right-click to put a pattern on this pad");
     };
-    let colour = widgets::palette_colour(pattern_place(app, pattern));
-    if look.playing {
-        // Lit: bright at the top, glowing in its own colour.
-        gauges::glow(painter, rect, PAD_ROUNDING, colour, 22.0);
-        let top = gauges::blend(Color32::WHITE, colour, 0.35);
-        gauges::fade_rect(painter, rect, PAD_ROUNDING, top, colour);
+    let (fill, text) = if look.playing {
+        (theme::SIGNAL, theme::TEXT_ON)
+    } else if response.hovered() {
+        (theme::EDGE, theme::TEXT)
     } else {
-        // Waiting: the colour fades from the top down into the panel.
-        let top = gauges::blend(colour, theme::PANEL, IDLE_TOP);
-        let bottom = gauges::blend(colour, theme::PANEL, IDLE_SHADE);
-        gauges::fade_rect(painter, rect, PAD_ROUNDING, top, bottom);
-        painter.rect_stroke(
-            rect,
-            PAD_ROUNDING,
-            theme::stroke(1.0, gauges::blend(colour, theme::PANEL, 0.45)),
-        );
-    }
-    if look.queued {
-        painter.rect_stroke(rect.shrink(1.0), PAD_ROUNDING, theme::stroke(3.0, colour));
-    }
-    if response.hovered() {
-        painter.rect_stroke(rect, PAD_ROUNDING, theme::stroke(1.0, theme::TEXT));
-    }
-    let text = if look.playing {
-        Color32::BLACK
-    } else {
-        theme::TEXT
+        (theme::RAISED, theme::TEXT)
     };
+    painter.rect_filled(rect, theme::ROUNDING, fill);
+    if look.queued {
+        let edge = theme::stroke(3.0, theme::TEXT);
+        painter.rect_stroke(rect.shrink(1.5), theme::ROUNDING, edge);
+    }
     let name = app
         .project
         .patterns
         .get(pattern)
         .map_or("?", |p| p.name.as_str());
     painter.text(
-        rect.left_bottom() + vec2(10.0, -10.0),
+        rect.left_bottom() + vec2(12.0, -9.0),
         Align2::LEFT_BOTTOM,
         name,
-        FontId::proportional(13.0),
+        theme::font(theme::TITLE),
         text,
     );
+    let small = theme::font(theme::SMALL);
     painter.text(
-        rect.left_top() + vec2(10.0, 8.0),
+        rect.left_top() + vec2(12.0, 8.0),
         Align2::LEFT_TOP,
         (pad + 1).to_string(),
-        FontId::proportional(10.0),
-        text.gamma_multiply(0.6),
+        small.clone(),
+        text,
     );
+    let mark = Rect::from_min_size(rect.right_top() + vec2(-24.0, 11.0), vec2(12.0, 6.0));
+    let colour = widgets::palette_colour(pattern_place(app, pattern));
+    painter.rect_filled(mark, 0.0, colour);
     if look.one_shot {
         painter.text(
-            rect.right_top() + vec2(-10.0, 8.0),
-            Align2::RIGHT_TOP,
-            "ONCE",
-            FontId::proportional(12.0),
+            mark.left_center() - vec2(6.0, 0.0),
+            Align2::RIGHT_CENTER,
+            "once",
+            small,
             text,
         );
         return response.on_hover_text("Plays once, then back to the loop");
@@ -377,10 +422,7 @@ fn pad_menu(
             .small(),
     );
     for (index, pattern) in app.project.patterns.iter().enumerate() {
-        if ui
-            .selectable_label(current == Some(index), &pattern.name)
-            .clicked()
-        {
+        if widgets::pick(ui, current == Some(index), pattern.name.as_str()).clicked() {
             actions.push(Action::Assign {
                 deck,
                 pad,
@@ -403,7 +445,7 @@ fn pad_menu(
         if let Some(channel) = edit_audio_menu(&app.project, ui, pattern) {
             actions.push(Action::EditAudio { pattern, channel });
         }
-        if ui.button("Edit in piano roll").clicked() {
+        if ui.button("Edit in Write").clicked() {
             actions.push(Action::Edit(pattern));
             ui.close_menu();
         }
@@ -420,33 +462,35 @@ fn pad_menu(
 
 fn knobs(app: &mut FaderApp, ui: &mut egui::Ui, deck: usize) {
     let first_knob = deck * DeckKnob::ALL.len() + 1;
+    ui.spacing_mut().item_spacing.y = 2.0;
     ui.columns(DeckKnob::ALL.len(), |columns| {
         for (index, (knob, ui)) in DeckKnob::ALL.into_iter().zip(columns).enumerate() {
             ui.vertical_centered(|ui| {
-                let label = format!("K{}", first_knob + index);
-                ui.label(RichText::new(label).color(theme::TEXT_DIM).small());
                 let mut value = deck_knob(app, deck, knob);
                 let (default, centred) = match knob {
                     DeckKnob::Filter => (0.5, true),
                     DeckKnob::Volume => (1.0, false),
                     DeckKnob::Delay | DeckKnob::Reverb => (0.0, false),
                 };
+                let tip = format!(
+                    "Knob {} on the FLkey. Drag up and down, double-click to reset",
+                    first_knob + index
+                );
                 let turned = gauges::ring_knob(
                     ui,
                     &mut value,
                     0.0..=1.0,
                     default,
                     centred,
-                    DECK_COLOURS[deck],
+                    theme::TEXT,
                     KNOB_DIAMETER,
                 )
-                .on_hover_text("Drag up and down · double-click to reset");
+                .on_hover_text(tip);
                 if turned.changed() {
                     set_deck_knob(app, deck, knob, value);
                 }
-                ui.label(RichText::new(knob.label()).strong());
-                let reading = knob_reading(knob, value);
-                ui.label(RichText::new(reading).color(theme::TEXT_DIM).small());
+                ui.label(knob.label());
+                ui.label(RichText::new(knob_reading(knob, value)).color(theme::TEXT_DIM));
             });
         }
     });
@@ -459,45 +503,24 @@ fn knob_reading(knob: DeckKnob, value: f32) -> String {
         DeckKnob::Filter if value < 0.5 => format!("LP {:.0}%", (0.5 - value) * 200.0),
         DeckKnob::Filter => format!("HP {:.0}%", (value - 0.5) * 200.0),
         DeckKnob::Delay | DeckKnob::Reverb => format!("{:.0}%", value * 100.0),
-        DeckKnob::Volume if value <= 0.001 => "-inf dB".to_string(),
+        DeckKnob::Volume if value <= 0.001 => "off".to_string(),
         DeckKnob::Volume => format!("{:.1} dB", 20.0 * value.log10()),
     }
 }
 
-/// Every pattern, for putting on pads. Press Record on the FLkey (or Load
-/// here), choose with the channel rack buttons or a click, then press a pad
-/// to put the highlighted pattern on it.
+/// Every pattern, to put on pads: choose one with the channel rack buttons
+/// or a click, then press the pad to put it on.
 fn pattern_list(app: &mut FaderApp, ui: &mut egui::Ui) {
     let count = app.project.patterns.len();
     app.view.live_browse = app.view.live_browse.min(count.saturating_sub(1));
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("PATTERNS").strong().color(theme::TEXT_DIM));
-        let loading = app.view.browsing;
-        let label = RichText::new(if loading { "Loading…" } else { "Load" }).strong();
-        if ui
-            .selectable_label(loading, label)
-            .on_hover_text("Or press Record on the FLkey")
-            .clicked()
-        {
-            live_control::toggle_loading(app);
-        }
-        let (hint, colour) = if loading {
-            (
-                "Choose a pattern (channel rack buttons or click), then press a pad to load it",
-                theme::ACCENT,
-            )
-        } else {
-            (
-                "Channel rack buttons choose a pattern · press Record, then a pad, to load it",
-                theme::TEXT_DIM,
-            )
-        };
-        ui.label(RichText::new(hint).color(colour).small());
-    });
+    ui.label(RichText::new("Load pads").size(theme::LARGE));
+    ui.label(RichText::new("Choose a pattern, then press a pad.").color(theme::TEXT_DIM));
+    ui.add_space(6.0);
     egui::ScrollArea::vertical()
         .id_salt("live_patterns")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for pattern in 0..count {
                 let row = pattern_row(app, ui, pattern);
                 if row.clicked() {
@@ -520,46 +543,42 @@ fn pattern_row(app: &mut FaderApp, ui: &mut egui::Ui, pattern: usize) -> egui::R
         response.scroll_to_me(None);
         app.view.live_browse_moved = false;
     }
-    let fill = if highlighted {
-        theme::ACCENT.gamma_multiply(if app.view.browsing { 0.35 } else { 0.18 })
-    } else if response.hovered() {
-        theme::ROW_LIGHT
-    } else {
-        theme::PANEL
-    };
-    ui.painter()
-        .rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, fill);
+    let painter = ui.painter_at(rect);
+    if highlighted || response.hovered() {
+        painter.rect_filled(rect, theme::ROUNDING, theme::RAISED);
+    }
+    if highlighted {
+        painter.rect_filled(rect.with_max_x(rect.left() + 2.0), 0.0, theme::ACCENT);
+    }
+    let mark = Rect::from_center_size(rect.left_center() + vec2(14.0, 0.0), vec2(8.0, 8.0));
     let colour = widgets::palette_colour(pattern_place(app, pattern));
-    let chip = Rect::from_min_size(rect.left_top() + vec2(8.0, 8.0), vec2(6.0, LIST_ROW - 16.0));
-    ui.painter().rect_filled(chip, 2.0, colour);
+    painter.rect_filled(mark, 0.0, colour);
     let (name, bars) = app
         .project
         .patterns
         .get(pattern)
         .map_or((String::new(), 0), |p| (p.name.clone(), p.bars));
-    let text = |x: f32, text: String, colour: Color32| {
-        ui.painter().text(
-            egui::pos2(rect.left() + x, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(13.0),
-            colour,
-        );
+    let text = |at, align, text: String, colour: Color32| {
+        painter.text(at, align, text, theme::font(theme::BODY), colour)
     };
-    text(22.0, format!("{}", pattern + 1), theme::TEXT_DIM);
-    text(48.0, name, theme::TEXT);
-    let plural = if bars == 1 { "" } else { "s" };
-    text(260.0, format!("{bars} bar{plural}"), theme::TEXT_DIM);
-    text(340.0, pads_holding(app, pattern), theme::ACCENT);
-    let wave = Rect::from_min_max(
-        egui::pos2(rect.left() + 440.0, rect.top() + 6.0),
-        egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+    text(
+        rect.left_center() + vec2(26.0, 0.0),
+        Align2::LEFT_CENTER,
+        name,
+        theme::TEXT,
     );
-    if wave.width() > 40.0 {
-        if let Some(peaks) = app.waveform(pattern) {
-            mini_wave(ui, wave, &peaks, colour);
-        }
-    }
+    let held = pads_holding(app, pattern);
+    let right = if held.is_empty() {
+        widgets::bars(bars)
+    } else {
+        format!("{held}   {}", widgets::bars(bars))
+    };
+    text(
+        rect.right_center() - vec2(6.0, 0.0),
+        Align2::RIGHT_CENTER,
+        right,
+        theme::TEXT_DIM,
+    );
     response
 }
 
@@ -576,80 +595,13 @@ fn pads_holding(app: &FaderApp, pattern: usize) -> String {
     found.join(" ")
 }
 
-fn mini_wave(ui: &egui::Ui, rect: Rect, peaks: &[f32], colour: Color32) {
-    let painter = ui.painter_at(rect);
-    let loudest = peaks.iter().fold(0.0f32, |m, &p| m.max(p)).max(1e-4);
-    let step = rect.width() / peaks.len().max(1) as f32;
-    for (column, &peak) in peaks.iter().enumerate() {
-        let x = rect.left() + (column as f32 + 0.5) * step;
-        let half = ((peak / loudest) * rect.height() / 2.0).max(0.5);
-        painter.vline(
-            x,
-            (rect.center().y - half)..=(rect.center().y + half),
-            theme::stroke(step.max(1.0), colour.gamma_multiply(0.6)),
-        );
-    }
-}
-
-/// The two decks' volumes as LED ladders lit by their levels, and the
-/// crossfader between them.
-fn middle(app: &mut FaderApp, ui: &mut egui::Ui) {
-    egui::Frame::group(ui.style())
-        .fill(theme::PANEL)
-        .rounding(10.0)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new("MIXER").color(theme::TEXT_DIM).small());
-                ui.add_space(14.0);
-                // Each deck gets an equal half of the mixer, its fader centred
-                // in it, so A and B sit evenly about the middle.
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    let half = ui.available_width() / DECK_COUNT as f32;
-                    let column = egui::Layout::top_down(egui::Align::Center);
-                    for deck in 0..DECK_COUNT {
-                        ui.allocate_ui_with_layout(vec2(half, DECK_FADER.y), column, |ui| {
-                            ui.set_width(half);
-                            let mut volume = app.project.live.decks[deck].volume;
-                            let level = app.deck_peaks[deck];
-                            // Grey while the deck is stopped; the colour of
-                            // its pattern while it plays, as on its pads.
-                            let colour = deck_state(app, deck).0.map_or(gauges::UNUSED, |p| {
-                                widgets::palette_colour(pattern_place(app, p))
-                            });
-                            let moved = gauges::ladder_fader(
-                                ui,
-                                &mut volume,
-                                0.0..=1.0,
-                                1.0,
-                                1.0,
-                                level,
-                                colour,
-                                DECK_FADER,
-                            )
-                            .on_hover_text("Deck volume · also knob K4 / K8");
-                            if moved.changed() {
-                                set_deck_knob(app, deck, DeckKnob::Volume, volume);
-                            }
-                            ui.label(
-                                RichText::new(DECK_NAMES[deck])
-                                    .strong()
-                                    .color(DECK_COLOURS[deck]),
-                            );
-                        });
-                    }
-                });
-                ui.add_space(16.0);
-                crossfader(app, ui);
-            });
-        });
-}
-
-fn crossfader(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click_and_drag());
+fn crossfader(app: &mut FaderApp, ui: &mut egui::Ui, area: Rect) {
+    let width = (area.width() * 0.5).clamp(260.0, 640.0);
+    let rect = Rect::from_center_size(area.center(), vec2(width, 28.0));
+    let id = ui.id().with("crossfader");
+    let response = ui
+        .interact(rect, id, Sense::click_and_drag())
+        .on_hover_text("Crossfader: the FLkey's mod strip moves it too. Double-click to centre");
     if let Some(pointer) = response.interact_pointer_pos() {
         app.project.live.crossfade = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
     }
@@ -657,24 +609,48 @@ fn crossfader(app: &mut FaderApp, ui: &mut egui::Ui) {
         app.project.live.crossfade = 0.5;
     }
     let painter = ui.painter();
-    let groove = Rect::from_center_size(rect.center(), vec2(width, 10.0));
-    let dark = Color32::from_rgb(0x2a, 0x2d, 0x35);
-    gauges::fade_across(painter, groove, DECK_COLOURS[0], dark, DECK_COLOURS[1]);
+    let groove = Rect::from_center_size(rect.center(), vec2(width, 6.0));
+    painter.rect_filled(groove, theme::ROUNDING, theme::WELL);
+    painter.vline(
+        rect.center().x,
+        groove.y_range().expand(5.0),
+        theme::stroke(1.0, theme::EDGE),
+    );
     let x = rect.left() + rect.width() * app.project.live.crossfade;
-    let handle = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(16.0, 28.0));
-    gauges::glow(painter, handle, 4.0, Color32::BLACK, 10.0);
-    painter.rect_filled(handle, 4.0, Color32::WHITE);
+    let handle = Rect::from_center_size(pos2(x, rect.center().y), vec2(20.0, 26.0));
+    painter.rect_filled(handle, theme::ROUNDING, theme::TEXT);
     painter.vline(
         x,
-        (handle.top() + 6.0)..=(handle.bottom() - 6.0),
+        handle.shrink(5.0).y_range(),
         theme::stroke(2.0, theme::PANEL),
     );
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("A").color(DECK_COLOURS[0]).strong());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(RichText::new("B").color(DECK_COLOURS[1]).strong());
-        });
-    });
-    let hint = "Crossfader · FLkey mod strip · double-click to centre";
-    ui.label(RichText::new(hint).color(theme::TEXT_DIM).small());
+    for (name, at, align) in [
+        (
+            "A",
+            rect.left_center() - vec2(14.0, 0.0),
+            Align2::RIGHT_CENTER,
+        ),
+        (
+            "B",
+            rect.right_center() + vec2(14.0, 0.0),
+            Align2::LEFT_CENTER,
+        ),
+    ] {
+        let font = theme::font(theme::LARGE);
+        painter.text(at, align, name, font, theme::TEXT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_for_a_launch_counts_down_in_whole_beats() {
+        assert_eq!(beats_to_launch(0, TICKS_PER_BAR), 4);
+        assert_eq!(beats_to_launch(1, TICKS_PER_BAR), 4);
+        assert_eq!(beats_to_launch(PPQ, TICKS_PER_BAR), 3);
+        assert_eq!(beats_to_launch(TICKS_PER_BAR - 1, TICKS_PER_BAR), 1);
+        assert_eq!(beats_to_launch(PPQ * 5, PPQ), 1);
+    }
 }

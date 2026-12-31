@@ -1,6 +1,5 @@
-//! A mixer track's effects, one line each: a switch, the effect's name and a
-//! short summary. Clicking the name opens the effect's controls in a window
-//! of its own, which stays with the track it was opened for.
+//! A mixer track's effects: a list with a switch and a short summary each,
+//! and the controls of one of them.
 
 use crate::app::FaderApp;
 use crate::{eq_editor, theme, widgets};
@@ -16,11 +15,8 @@ use fader_core::{
     CRUSH_MAX_RATE, CRUSH_MIN_BITS, CRUSH_MIN_RATE,
 };
 
-const EQ_WINDOW_SIZE: [f32; 2] = [680.0, 400.0];
-const EQ_WINDOW_MIN: [f32; 2] = [360.0, 240.0];
 /// Height of the band buttons and settings under the EQ graph.
 const EQ_ROWS_HEIGHT: f32 = 56.0;
-const FX_WINDOW_WIDTH: f32 = 280.0;
 /// A band moved less than this many dB counts as flat in the summary.
 const FLAT_DB: f32 = 0.05;
 
@@ -129,16 +125,8 @@ impl FxKind {
     }
 }
 
-/// Opens an effect's window for a track, or closes it if it is open.
-pub fn toggle_window(open: &mut Vec<(usize, FxKind)>, track: usize, kind: FxKind) {
-    if let Some(at) = open.iter().position(|&w| w == (track, kind)) {
-        open.remove(at);
-    } else {
-        open.push((track, kind));
-    }
-}
-
-/// The selected track's effects as a list, one line each.
+/// The selected track's effects as a list, one line each, in the order the
+/// sound goes through them. The EQ is drawn above, so here it only switches.
 pub fn list(app: &mut FaderApp, ui: &mut egui::Ui) {
     let track = app.view.mixer_selected;
     let mut clicked = None;
@@ -146,25 +134,32 @@ pub fn list(app: &mut FaderApp, ui: &mut egui::Ui) {
         return;
     };
     for kind in FxKind::ALL {
-        let is_open = app.view.fx_windows.contains(&(track, kind));
+        let chosen = app.view.fx == kind;
         ui.horizontal(|ui| {
-            ui.checkbox(kind.switch(&mut settings.fx), "");
-            let name = RichText::new(kind.title()).strong();
-            if ui
-                .selectable_label(is_open, name)
-                .on_hover_text("Open its controls")
-                .clicked()
-            {
-                clicked = Some(kind);
+            ui.checkbox(kind.switch(&mut settings.fx), "")
+                .on_hover_text("On or off");
+            let on = *kind.switch(&mut settings.fx);
+            let colour = if on { theme::TEXT } else { theme::TEXT_DIM };
+            if kind == FxKind::Eq {
+                ui.add_space(ui.spacing().button_padding.x);
+                ui.label(RichText::new(kind.title()).color(colour));
+            } else {
+                let name = RichText::new(kind.title()).color(colour);
+                let name =
+                    widgets::pick(ui, chosen, if chosen { kind.title().into() } else { name });
+                if name.on_hover_text("Show its controls").clicked() {
+                    clicked = Some(kind);
+                }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let summary = kind.summary(&settings.fx);
-                ui.label(RichText::new(summary).color(theme::TEXT_DIM).small());
-            });
+            if on {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(kind.summary(&settings.fx));
+                });
+            }
         });
     }
     if let Some(kind) = clicked {
-        toggle_window(&mut app.view.fx_windows, track, kind);
+        app.view.fx = kind;
     }
 }
 
@@ -187,48 +182,26 @@ impl Automate {
     }
 }
 
-/// Every open effect window, each for the track it was opened on.
-pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
-    let open = std::mem::take(&mut app.view.fx_windows);
+/// One effect of the selected track, with its controls.
+pub fn editor(app: &mut FaderApp, ui: &mut egui::Ui, kind: FxKind) {
+    let track = app.view.mixer_selected;
     let channels: Vec<String> = app
         .project
         .channels
         .iter()
         .map(|c| c.name.clone())
         .collect();
-    let mut still_open = Vec::with_capacity(open.len());
-    let mut wanted = None;
-    for (track, kind) in open {
-        let Some(settings) = app.project.mixer.get_mut(track) else {
-            continue;
-        };
-        let mut keep = true;
-        let mut automate = Automate {
-            track,
-            wanted: None,
-        };
-        let title = format!("{} · {}", kind.title(), settings.name);
-        let mut window = egui::Window::new(title)
-            .id(egui::Id::new(("fx_window", track, kind)))
-            .open(&mut keep)
-            .resizable(kind == FxKind::Eq);
-        window = if kind == FxKind::Eq {
-            window.default_size(EQ_WINDOW_SIZE).min_size(EQ_WINDOW_MIN)
-        } else {
-            window.default_width(FX_WINDOW_WIDTH)
-        };
-        window.show(ctx, |ui| {
-            ui.push_id(("fx", track, kind), |ui| {
-                controls(ui, kind, &mut settings.fx, &channels, &mut automate)
-            });
-        });
-        wanted = wanted.or(automate.wanted);
-        if keep {
-            still_open.push((track, kind));
-        }
-    }
-    app.view.fx_windows = still_open;
-    if let Some(target) = wanted {
+    let Some(settings) = app.project.mixer.get_mut(track) else {
+        return;
+    };
+    let mut automate = Automate {
+        track,
+        wanted: None,
+    };
+    ui.push_id(("fx", track, kind), |ui| {
+        controls(ui, kind, &mut settings.fx, &channels, &mut automate)
+    });
+    if let Some(target) = automate.wanted {
         app.automate(target);
     }
 }
@@ -240,7 +213,10 @@ fn controls(
     channels: &[String],
     auto: &mut Automate,
 ) {
-    let switch = ui.checkbox(kind.switch(fx), "On");
+    let title = RichText::new(kind.title()).size(theme::LARGE);
+    let switch = ui
+        .checkbox(kind.switch(fx), title)
+        .on_hover_text("On or off. Right-click any control to automate it");
     auto.menu(&switch, kind.on_param());
     let on = *kind.switch(fx);
     ui.add_enabled_ui(on, |ui| match kind {
@@ -253,7 +229,7 @@ fn controls(
         FxKind::Filter => {
             ui.horizontal(|ui| {
                 for kind in FilterKind::ALL {
-                    ui.selectable_value(&mut fx.filter.kind, kind, kind.label());
+                    crate::widgets::pick_value(ui, &mut fx.filter.kind, kind, kind.label());
                 }
             });
             let cutoff = widgets::slider(ui, &mut fx.filter.cutoff, 40.0..=18_000.0)
@@ -284,7 +260,7 @@ fn controls(
             let saturate = &mut fx.saturate;
             ui.horizontal(|ui| {
                 for kind in SaturatorKind::ALL {
-                    ui.selectable_value(&mut saturate.kind, kind, kind.label());
+                    crate::widgets::pick_value(ui, &mut saturate.kind, kind, kind.label());
                 }
             });
             let drive = widgets::slider(ui, &mut saturate.drive_db, 0.0..=SATURATE_MAX_DRIVE_DB)
@@ -346,11 +322,6 @@ fn controls(
         FxKind::Duck => duck_controls(ui, &mut fx.duck, channels, auto),
         FxKind::Limiter => limiter_controls(ui, &mut fx.limiter, auto),
     });
-    ui.label(
-        RichText::new("Right-click a control to automate it.")
-            .color(theme::TEXT_DIM)
-            .small(),
-    );
 }
 
 /// The ducker: what triggers it, how deep, and how it comes back up.
@@ -368,9 +339,9 @@ fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String], auto
             .selected_text(name(duck.source))
             .width(160.0)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut duck.source, None, name(None));
+                crate::widgets::pick_value(ui, &mut duck.source, None, name(None));
                 for c in 0..channels.len() {
-                    ui.selectable_value(&mut duck.source, Some(c), name(Some(c)));
+                    crate::widgets::pick_value(ui, &mut duck.source, Some(c), name(Some(c)));
                 }
             });
     })
@@ -397,7 +368,7 @@ fn duck_controls(ui: &mut egui::Ui, duck: &mut DuckFx, channels: &[String], auto
 fn curve_preview(ui: &mut egui::Ui, duck: &DuckFx) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, crate::theme::ROUNDING, theme::WELL);
     let points: Vec<egui::Pos2> = (0..=64)
         .map(|i| {
             let t = i as f32 / 64.0;
@@ -438,7 +409,7 @@ fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx, auto: &mut Automate) {
         .width(110.0)
         .show_ui(ui, |ui| {
             for (name, preset) in AmpFx::presets() {
-                if ui.selectable_label(false, name).clicked() {
+                if crate::widgets::pick(ui, false, name).clicked() {
                     *amp = preset;
                 }
             }
@@ -479,16 +450,6 @@ fn amp_controls(ui: &mut egui::Ui, amp: &mut AmpFx, auto: &mut Automate) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn clicking_an_effect_opens_its_window_and_clicking_again_closes_it() {
-        let mut open = Vec::new();
-        toggle_window(&mut open, 2, FxKind::Delay);
-        toggle_window(&mut open, 3, FxKind::Delay);
-        assert_eq!(open, vec![(2, FxKind::Delay), (3, FxKind::Delay)]);
-        toggle_window(&mut open, 2, FxKind::Delay);
-        assert_eq!(open, vec![(3, FxKind::Delay)]);
-    }
 
     #[test]
     fn each_effect_sums_up_its_main_setting() {

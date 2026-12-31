@@ -4,7 +4,7 @@
 use crate::app::FaderApp;
 use crate::piano_roll::KEYS_WIDTH;
 use crate::theme;
-use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, Rect, Sense};
 use fader_core::{Note, TICKS_PER_STEP};
 
 pub const HEIGHT: f32 = 64.0;
@@ -95,6 +95,7 @@ pub fn show(app: &mut FaderApp, ui: &mut egui::Ui, step_width: f32, scroll_x: f3
     let (top, bottom) = (area.top() + MARGIN, area.bottom() - MARGIN);
     let height_of = |value: f32| bottom - value * (bottom - top);
     let (pattern, channel) = (app.view.pattern, app.view.selected);
+    let colour = crate::widgets::channel_colour(&app.project, channel);
     let Some(notes) = app
         .project
         .patterns
@@ -114,12 +115,12 @@ pub fn show(app: &mut FaderApp, ui: &mut egui::Ui, step_width: f32, scroll_x: f3
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, crate::theme::ROUNDING, theme::WELL);
     painter.text(
         rect.left_center() + vec2(6.0, 0.0),
         Align2::LEFT_CENTER,
         lane.label(),
-        FontId::proportional(10.0),
+        crate::theme::font(crate::theme::SMALL),
         theme::TEXT_DIM,
     );
     let rest = height_of(lane.rest());
@@ -130,7 +131,6 @@ pub fn show(app: &mut FaderApp, ui: &mut egui::Ui, step_width: f32, scroll_x: f3
         if x < area.left() - 4.0 || x > area.right() + 4.0 {
             continue;
         }
-        let colour = theme::NOTE;
         let tip = pos2(x, height_of(lane.value(note)));
         painter.line_segment([pos2(x, rest), tip], theme::stroke(2.0, colour));
         painter.circle_filled(tip, 3.0, colour);

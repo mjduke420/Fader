@@ -1,17 +1,16 @@
 //! Small custom widgets shared by the windows.
 
-use crate::theme;
+use crate::{gauges, theme};
 use eframe::egui::emath::Numeric;
-use eframe::egui::{self, vec2, Color32, Response, Sense, Slider, Ui};
+use eframe::egui::{self, vec2, Button, Color32, Response, Sense, Slider, Ui, WidgetText};
 use fader_core::singing::{Scale, KEY_NAMES};
 use fader_core::{AutoTarget, Project};
 use std::ops::RangeInclusive;
 
-const KNOB_SIZE: f32 = 20.0;
-/// Pixels of vertical drag for a knob's full travel.
-const KNOB_TRAVEL: f32 = 120.0;
+const KNOB_SIZE: f32 = 22.0;
 
-/// A rotary knob: drag up and down to change, double-click to reset.
+/// A small knob for a row of controls: drag up and down to change,
+/// double-click to reset. One that goes below zero fills from its middle.
 pub fn knob(
     ui: &mut Ui,
     value: &mut f32,
@@ -19,47 +18,51 @@ pub fn knob(
     default: f32,
     tip: &str,
 ) -> Response {
-    let (lo, hi) = (*range.start(), *range.end());
-    let (rect, mut response) =
-        ui.allocate_exact_size(vec2(KNOB_SIZE, KNOB_SIZE), Sense::click_and_drag());
-    if response.dragged() {
-        *value = (*value - response.drag_delta().y * (hi - lo) / KNOB_TRAVEL).clamp(lo, hi);
-        response.mark_changed();
-    }
-    if response.double_clicked() {
-        *value = default;
-        response.mark_changed();
-    }
-    let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
-    let angle = (-135.0 + 270.0 * t).to_radians();
-    let centre = rect.center();
-    let radius = KNOB_SIZE / 2.0 - 1.0;
-    let painter = ui.painter();
-    painter.circle_filled(centre, radius, theme::WELL);
-    painter.circle_stroke(centre, radius, theme::stroke(1.0, theme::TEXT_DIM));
-    let tip_point = centre + vec2(angle.sin(), -angle.cos()) * (radius - 1.0);
-    painter.line_segment([centre, tip_point], theme::stroke(2.0, theme::ACCENT));
-    response.on_hover_text(format!("{tip}: {value:.2}"))
+    let centred = *range.start() < 0.0;
+    let colour = theme::TEXT;
+    gauges::ring_knob(ui, value, range, default, centred, colour, KNOB_SIZE)
+        .on_hover_text(format!("{tip}: {value:.2}"))
 }
 
-/// A vertical level meter; `level` is linear, 1.0 is full scale.
-pub fn meter(ui: &mut Ui, level: f32, size: egui::Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, theme::WELL);
-    // Show 60 dB of range so quiet signals still register.
-    let db = 20.0 * level.max(1e-6).log10();
-    let fill = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    if fill > 0.0 {
-        let mut bar = rect.shrink(1.0);
-        bar.set_top(bar.bottom() - bar.height() * fill);
-        let colour = if level >= 0.98 {
-            theme::RECORD
-        } else {
-            theme::LED_ON
-        };
-        painter.rect_filled(bar, 1.0, colour);
+/// One of several choices, amber while it is the chosen one.
+pub fn pick(ui: &mut Ui, chosen: bool, label: impl Into<WidgetText>) -> Response {
+    let label = label.into();
+    if chosen {
+        ui.add(Button::new(label.color(theme::TEXT_ON)).fill(theme::ACCENT))
+    } else {
+        ui.add(Button::new(label))
     }
+}
+
+/// [`pick`] that sets `current` to `value`.
+pub fn pick_value<T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    value: T,
+    label: impl Into<WidgetText>,
+) -> Response {
+    let mut response = pick(ui, *current == value, label);
+    if response.clicked() && *current != value {
+        *current = value;
+        response.mark_changed();
+    }
+    response
+}
+
+/// [`pick`] that switches something on and off.
+pub fn toggle(ui: &mut Ui, on: &mut bool, label: impl Into<WidgetText>) -> Response {
+    let mut response = pick(ui, *on, label);
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+}
+
+/// "1 bar", "8 bars".
+pub fn bars(count: u32) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} bar{plural}")
 }
 
 /// A small round on/off light that toggles when clicked.
@@ -164,26 +167,26 @@ pub fn song_key(ui: &mut egui::Ui, project: &mut Project) {
         .width(44.0)
         .show_ui(ui, |ui| {
             for (root, name) in (0u8..).zip(KEY_NAMES) {
-                ui.selectable_value(&mut key.root, root, name);
+                pick_value(ui, &mut key.root, root, name);
             }
         });
     egui::ComboBox::from_id_salt("song_scale")
         .selected_text(scale_label(key.scale))
-        .width(124.0)
+        .width((ui.available_width() - 52.0).clamp(80.0, 124.0))
+        .truncate()
         .show_ui(ui, |ui| {
             for scale in Scale::ALL {
-                ui.selectable_value(&mut key.scale, scale, scale_label(scale));
+                pick_value(ui, &mut key.scale, scale, scale_label(scale));
             }
         })
         .response
         .on_hover_text("The song's key. Its notes are the light rows in the piano roll");
     let has_key = key.scale != Scale::Chromatic;
     ui.add_enabled_ui(has_key, |ui| {
-        ui.toggle_value(&mut project.key_lock, "Lock")
-            .on_hover_text(
-                "Notes you paint, move or play on the keyboard stay in the key, and so does \
+        toggle(ui, &mut project.key_lock, "Lock").on_hover_text(
+            "Notes you paint, move or play on the keyboard stay in the key, and so does \
              the vocoder. Drums and sliced breaks are left alone",
-            );
+        );
     });
 }
 

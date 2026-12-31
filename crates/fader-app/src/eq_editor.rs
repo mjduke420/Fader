@@ -5,7 +5,7 @@
 
 use crate::mixer_fx::Automate;
 use crate::{theme, widgets};
-use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Pos2, Rect, Sense};
 use fader_core::{
     EqFx, EqShape, FxParam, EQ_BANDS, EQ_MAX_FREQ, EQ_MAX_GAIN, EQ_MAX_Q, EQ_MIN_FREQ, EQ_MIN_Q,
 };
@@ -126,7 +126,7 @@ pub fn show(ui: &mut egui::Ui, eq: &mut EqFx, size: egui::Vec2, auto: &mut Autom
 
 fn paint(ui: &egui::Ui, rect: Rect, eq: &EqFx, chosen: usize) {
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, theme::WELL);
+    painter.rect_filled(rect, crate::theme::ROUNDING, theme::WELL);
     let roomy = rect.width() >= ROOMY;
     if roomy {
         for gain in GAIN_MARKS {
@@ -136,7 +136,7 @@ fn paint(ui: &egui::Ui, rect: Rect, eq: &EqFx, chosen: usize) {
                 pos2(rect.left() + 3.0, y - 1.0),
                 Align2::LEFT_BOTTOM,
                 format!("{gain:+.0} dB"),
-                FontId::proportional(9.0),
+                crate::theme::font(crate::theme::SMALL),
                 theme::TEXT_DIM,
             );
         }
@@ -149,7 +149,7 @@ fn paint(ui: &egui::Ui, rect: Rect, eq: &EqFx, chosen: usize) {
             pos2(x + 2.0, rect.bottom() - 1.0),
             Align2::LEFT_BOTTOM,
             label,
-            FontId::proportional(9.0),
+            crate::theme::font(crate::theme::SMALL),
             theme::TEXT_DIM,
         );
     }
@@ -194,10 +194,14 @@ fn band_row(
         ui.spacing_mut().item_spacing.x = 3.0;
         for band in 0..EQ_BANDS {
             let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-            ui.painter().rect_filled(rect, 3.0, band_colour(band));
+            ui.painter()
+                .rect_filled(rect, crate::theme::ROUNDING, band_colour(band));
             if band == chosen {
-                ui.painter()
-                    .rect_stroke(rect, 3.0, theme::stroke(1.5, Color32::WHITE));
+                ui.painter().rect_stroke(
+                    rect,
+                    crate::theme::ROUNDING,
+                    theme::stroke(1.5, Color32::WHITE),
+                );
             }
             if response
                 .on_hover_text(format!("Band {}", band + 1))
@@ -212,13 +216,12 @@ fn band_row(
             .width(78.0)
             .show_ui(ui, |ui| {
                 for shape in EqShape::ALL {
-                    ui.selectable_value(&mut band.shape, shape, shape.label());
+                    crate::widgets::pick_value(ui, &mut band.shape, shape, shape.label());
                 }
             });
     });
     ui.horizontal(|ui| {
         let band = &mut eq.bands[chosen];
-        ui.visuals_mut().override_text_color = Some(band_colour(chosen));
         let freq_speed = band.freq * 0.01;
         let [freq, gain, width] = FxParam::eq_band(chosen);
         let response = ui.add(

@@ -1,5 +1,6 @@
 //! Settings kept between runs: sample library folders and MIDI bindings.
 
+use crate::workspace::Workspace;
 use fader_midi::MidiMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
@@ -37,23 +38,19 @@ pub struct Config {
     /// Like `voice_timing`, for recorded guitar.
     #[serde(default)]
     pub guitar_timing: f32,
-    /// Where the main window's panels are docked, written as RON (which,
-    /// unlike JSON, keeps the NaN sizes egui_dock uses for unset areas). An
-    /// unreadable layout falls back to the default.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "text_or_nothing"
-    )]
-    pub dock: Option<String>,
+    /// The workspace Fader was closed in.
+    #[serde(default, deserialize_with = "workspace_or_first")]
+    pub workspace: Workspace,
+    /// Whether the sounds are shown under the patterns.
+    #[serde(default = "enabled")]
+    pub browser: bool,
 }
 
-/// Reads a field that should be text, treating anything else (such as a
-/// layout saved in an older format) as missing rather than failing the
-/// whole settings file.
-fn text_or_nothing<'de, D: Deserializer<'de>>(reader: D) -> Result<Option<String>, D::Error> {
+/// Reads the workspace, going to the first if it is one this version does
+/// not know, rather than failing the whole settings file.
+fn workspace_or_first<'de, D: Deserializer<'de>>(reader: D) -> Result<Workspace, D::Error> {
     let value = serde_json::Value::deserialize(reader)?;
-    Ok(value.as_str().map(str::to_owned))
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 fn enabled() -> bool {
@@ -73,7 +70,8 @@ impl Default for Config {
             amp_panel: true,
             guitar_monitor: false,
             guitar_timing: 0.0,
-            dock: None,
+            workspace: Workspace::default(),
+            browser: true,
         }
     }
 }
@@ -146,20 +144,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_layout_in_an_old_format_does_not_lose_the_other_settings() {
+    fn settings_from_before_the_workspaces_are_kept() {
         let text = r#"{"library_dirs":["/samples"],"flkey_daw_mode":false,"dock":{"surfaces":[]}}"#;
         let config: Config = serde_json::from_str(text).expect("config still reads");
         assert_eq!(config.library_dirs, vec![PathBuf::from("/samples")]);
         assert!(!config.flkey_daw_mode);
         assert!(config.voice_monitor, "older settings hear themselves");
         assert!(!config.guitar_monitor, "the amp is heard by itself");
-        assert_eq!(config.dock, None);
+        assert_eq!(config.workspace, Workspace::Write);
+        assert!(config.browser);
     }
 
     #[test]
-    fn a_saved_layout_reads_back() {
-        let text = r#"{"dock":"(surfaces: [])"}"#;
-        let config: Config = serde_json::from_str(text).unwrap();
-        assert_eq!(config.dock.as_deref(), Some("(surfaces: [])"));
+    fn an_unknown_workspace_falls_back_to_the_first() {
+        let read = |text: &str| serde_json::from_str::<Config>(text).unwrap().workspace;
+        assert_eq!(read(r#"{"workspace":"Mix"}"#), Workspace::Mix);
+        assert_eq!(read(r#"{"workspace":"Paint"}"#), Workspace::Write);
     }
 }

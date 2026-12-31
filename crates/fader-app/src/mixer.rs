@@ -1,75 +1,95 @@
-//! The mixer: a master strip, the inserts (eight to start with, up to a
-//! hundred), and the selected track's output and effects. The faders fill
-//! the mixer's height; each effect is one line that opens its controls in a
-//! window (see `mixer_fx`).
+//! The Mix workspace: a tall strip for the master and for every insert the
+//! song uses, and beside them the selected track with its EQ drawn large
+//! and the rest of its effects under it. Inserts nothing plays into fold
+//! into one narrow column that adds the next one.
 
 use crate::app::FaderApp;
-use crate::{gauges, mixer_fx, mixer_routes, theme, widgets};
-use eframe::egui::{self, vec2, Button, RichText};
+use crate::mixer_fx::{self, FxKind};
+use crate::{gauges, theme, widgets};
+use eframe::egui::{
+    self, vec2, Align, Button, Layout, Rect, RichText, ScrollArea, Sense, UiBuilder,
+};
 use fader_core::project::TrackColour;
 use fader_core::{AutoTarget, MixTrack, Project, MAX_MIXER_TRACKS};
-use std::collections::HashMap;
 
-const STRIP_WIDTH: f32 = 72.0;
-const FADER_WIDTH: f32 = 48.0;
-/// Height of a strip's name button, its pan and mute row and its side chain
-/// button, with spacing;
-/// the fader gets the rest of the mixer's height.
-const STRIP_CHROME: f32 = 96.0;
-/// The side chain button under each insert.
-const SC_BUTTON: egui::Vec2 = vec2(40.0, 18.0);
-const MIN_FADER_HEIGHT: f32 = 80.0;
-/// Fader positions: unity gain is marked on the travel.
+const STRIP_GAP: f32 = 6.0;
+const STRIP_WIDTH: std::ops::RangeInclusive<f32> = 92.0..=150.0;
+/// A strip's name, reading, pan, mute and routing; its fader gets the rest.
+const STRIP_CHROME: f32 = 134.0;
+const MIN_FADER_HEIGHT: f32 = 90.0;
+const ADD_WIDTH: f32 = 46.0;
+const DETAIL_WIDTH: std::ops::RangeInclusive<f32> = 600.0..=1_300.0;
+const DETAIL_GAP: f32 = 14.0;
+const CHAIN_WIDTH: f32 = 290.0;
 const VOLUME_MAX: f32 = 1.25;
-const UNITY: f32 = 1.0;
-/// Room the Add button takes at the end of the row of inserts.
-const ADD_WIDTH: f32 = 56.0;
-const EFFECTS_WIDTH: f32 = 240.0;
-/// Width a separator takes between the mixer's three parts.
-const SEPARATOR_WIDTH: f32 = 14.0;
 
-/// How many insert strips fit in `room` beside the Add button.
-fn inserts_that_fit(room: f32, spacing: f32) -> usize {
-    ((room - ADD_WIDTH) / (STRIP_WIDTH + spacing)).max(0.0) as usize
+/// The tracks worth a strip: the master, those something plays into, and
+/// any that was changed, picked or added by hand.
+fn tracks_in_use(project: &Project, picked: usize, added: &[usize]) -> Vec<usize> {
+    let colours = project.track_colours();
+    let used = |track: usize, mix: &MixTrack| {
+        track == 0
+            || track == picked
+            || added.contains(&track)
+            || colours
+                .get(track)
+                .is_some_and(|c| *c != TrackColour::Unused)
+            || project.audio.iter().any(|clip| clip.mixer_track == track)
+            || project.voice.mixer_track == track
+            || project.guitar.mixer_track == track
+            || project.mixer.iter().skip(1).any(|t| t.output == track)
+            || !mix.name.starts_with("Insert ")
+            || *mix != MixTrack::new(mix.name.clone())
+    };
+    project
+        .mixer
+        .iter()
+        .enumerate()
+        .filter(|(track, mix)| used(*track, mix))
+        .map(|(track, _)| track)
+        .collect()
 }
 
-/// Adds inserts until the mixer has at least `wanted` (and no more than the
-/// limit), so the row of strips fills the panel. Never removes any.
-fn fill_inserts(app: &mut FaderApp, wanted: usize) {
-    while app.project.mixer.len() - 1 < wanted && app.project.add_mixer_track().is_some() {}
-}
-
-/// The mixer as a docked panel: master on the left, the selected track's
-/// effects against the right edge, and insert strips filling the space
-/// between (scrolling sideways past what fits).
-pub fn panel(app: &mut FaderApp, ui: &mut egui::Ui) {
-    side_chain_banner(app, ui);
-    let spacing = ui.spacing().item_spacing.x;
-    // Leave room for the inserts' sideways scroll bar.
-    let scroll_bar = ui.spacing().scroll.bar_width + ui.spacing().item_spacing.y;
-    let routes = mixer_routes::routes(&app.project);
-    let map_height = mixer_routes::height(routes.len());
-    let fader_height =
-        (ui.available_height() - STRIP_CHROME - scroll_bar - map_height).max(MIN_FADER_HEIGHT);
-    let room =
-        ui.available_width() - STRIP_WIDTH - EFFECTS_WIDTH - 2.0 * SEPARATOR_WIDTH - 4.0 * spacing;
-    let room = room.max(ADD_WIDTH);
-    fill_inserts(app, inserts_that_fit(room, spacing));
-    let colours = app.project.track_colours();
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| strip(app, ui, 0, fader_height, tint(&colours, 0)));
-        ui.separator();
-        egui::ScrollArea::horizontal()
-            .id_salt("mixer_inserts")
-            .max_width(room)
-            .min_scrolled_width(room)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.vertical(|ui| inserts_and_routes(app, ui, &colours, fader_height, map_height))
-            });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-            ui.vertical(|ui| effects(app, ui));
-            ui.separator();
+pub fn show(app: &mut FaderApp, ctx: &egui::Context) {
+    let frame = egui::Frame::none().fill(theme::PANEL).inner_margin(10.0);
+    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+        side_chain_banner(app, ui);
+        let tracks = tracks_in_use(&app.project, app.view.mixer_selected, &app.view.mixer_added);
+        let area = ui.available_rect_before_wrap();
+        // The strips take what they need, the selected track the rest; on a
+        // wide window the strips grow too.
+        let count = tracks.len() as f32;
+        let needed = |width: f32| count * (width + STRIP_GAP) + ADD_WIDTH;
+        let detail = (area.width() - needed(*STRIP_WIDTH.start()) - DETAIL_GAP)
+            .clamp(*DETAIL_WIDTH.start(), *DETAIL_WIDTH.end())
+            .min(area.width() * 0.75);
+        let room = area.width() - detail - DETAIL_GAP;
+        let width = ((room - ADD_WIDTH) / count - STRIP_GAP)
+            .clamp(*STRIP_WIDTH.start(), *STRIP_WIDTH.end());
+        let strips = area.with_max_x(area.left() + room.min(needed(width)));
+        let detail = Rect::from_min_size(
+            strips.right_top() + vec2(DETAIL_GAP, 0.0),
+            vec2(
+                (area.right() - strips.right() - DETAIL_GAP).min(*DETAIL_WIDTH.end()),
+                area.height(),
+            ),
+        );
+        ui.allocate_new_ui(UiBuilder::new().max_rect(strips), |ui| {
+            ScrollArea::horizontal()
+                .id_salt("strips")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = STRIP_GAP;
+                        for &track in &tracks {
+                            strip(app, ui, track, vec2(width, strips.height()));
+                        }
+                        add_strip(app, ui, &tracks, strips.height());
+                    });
+                });
+        });
+        ui.allocate_new_ui(UiBuilder::new().max_rect(detail), |ui| {
+            track_detail(app, ui)
         });
     });
 }
@@ -85,8 +105,8 @@ fn side_chain_banner(app: &mut FaderApp, ui: &mut egui::Ui) {
         return;
     }
     let name = app.project.mixer.get(from).map_or("", |t| t.name.as_str());
-    let text = format!("Click the channel to play {name} into · Esc to cancel");
-    ui.label(RichText::new(text).strong().color(theme::ACCENT));
+    let text = format!("Click the track to play {name} into. Esc to cancel.");
+    ui.label(RichText::new(text).size(theme::LARGE).color(theme::ACCENT));
 }
 
 /// Plays one mixer channel into another, so the two are heard together
@@ -113,213 +133,261 @@ fn side_chain(project: &mut Project, from: usize, to: usize) -> Result<String, S
     Ok(format!("{from_name} now plays into {to_name}"))
 }
 
-/// Windows the mixer opens over the docked panels: one per open effect.
-pub fn windows(app: &mut FaderApp, ctx: &egui::Context) {
-    mixer_fx::windows(app, ctx);
-}
-
-fn add_track(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let inserts = app.project.mixer.len() - 1;
-    let room = app.project.mixer.len() < MAX_MIXER_TRACKS;
-    let hint = format!("{inserts} of {} inserts", MAX_MIXER_TRACKS - 1);
-    let add = ui
-        .add_enabled(room, Button::new("+ Add"))
-        .on_hover_text(hint)
-        .on_disabled_hover_text("The mixer is full");
-    if add.clicked() {
-        if let Some(track) = app.project.add_mixer_track() {
-            app.view.mixer_selected = track;
+/// A track was clicked: it is selected, or takes the one being routed.
+fn choose(app: &mut FaderApp, track: usize) {
+    match app.view.side_chain_from.take() {
+        Some(from) => {
+            app.view.status = side_chain(&mut app.project, from, track).unwrap_or_else(|e| e);
         }
+        None => app.view.mixer_selected = track,
     }
 }
 
-/// Where a track's sound goes: the master or another insert.
-fn output_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
-    let track = app.view.mixer_selected;
-    if track == 0 {
-        ui.label(RichText::new("The master plays to the speakers.").color(theme::TEXT_DIM));
-        return;
+fn strip(app: &mut FaderApp, ui: &mut egui::Ui, track: usize, size: egui::Vec2) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    // Under everything on it, so that a click beside a control selects it.
+    if response.clicked() {
+        choose(app, track);
     }
-    let Some(current) = app.project.mixer.get(track).map(|t| t.output) else {
-        return;
-    };
-    let name = |index: usize| app.project.mixer[index].name.clone();
-    let mut chosen = current;
-    ui.horizontal(|ui| {
-        ui.label("Output");
-        egui::ComboBox::from_id_salt("mixer_output")
-            .selected_text(name(current))
-            .width(130.0)
-            .show_ui(ui, |ui| {
-                for target in 0..app.project.mixer.len() {
-                    if app.project.can_route(track, target) {
-                        ui.selectable_value(&mut chosen, target, name(target));
-                    }
-                }
-            });
-    })
-    .response
-    .on_hover_text("Play this track into another one to share its effects");
-    if chosen != current {
-        app.project.route_track(track, chosen);
-    }
-}
-
-/// A mixer channel's colour: grey until a rack channel plays into it.
-fn tint(colours: &[TrackColour], track: usize) -> egui::Color32 {
-    gauges::track_tint(colours.get(track).copied().unwrap_or(TrackColour::Unused))
-}
-
-fn strip(
-    app: &mut FaderApp,
-    ui: &mut egui::Ui,
-    track: usize,
-    fader_height: f32,
-    colour: egui::Color32,
-) {
-    ui.set_width(STRIP_WIDTH);
-    let peak = app.peaks.get(track).copied().unwrap_or(0.0);
-    let output = app.project.mixer.get(track).map_or(0, |t| t.output);
-    let plays_into = app
-        .project
-        .mixer
-        .get(output)
-        .map(|t| format!("Plays into {}", t.name))
-        .unwrap_or_default();
     let selected = app.view.mixer_selected == track;
-    let mut automate = None;
-    let Some(track_name) = app.project.mixer.get(track).map(|t| t.name.clone()) else {
-        return;
-    };
-    let name = Button::new(RichText::new(track_name).small())
-        .selected(selected)
-        .truncate();
-    let name = ui.add_sized([STRIP_WIDTH, 18.0], name);
-    let name = if track == 0 {
-        name
-    } else {
-        name.on_hover_text(plays_into)
-    };
-    if name.clicked() {
-        match app.view.side_chain_from.take() {
-            Some(from) => {
-                app.view.status = side_chain(&mut app.project, from, track).unwrap_or_else(|e| e);
-            }
-            None => app.view.mixer_selected = track,
-        }
+    let colours = app.project.track_colours();
+    let colour = gauges::track_tint(colours.get(track).copied().unwrap_or(TrackColour::Unused));
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, theme::ROUNDING, theme::SURFACE);
+    painter.rect_filled(rect.with_max_y(rect.top() + 3.0), 0.0, colour);
+    if selected {
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            theme::ROUNDING,
+            theme::stroke(2.0, theme::ACCENT),
+        );
     }
+    let layout = Layout::top_down(Align::Center);
+    let inside = UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 9.0)));
+    ui.allocate_new_ui(inside.layout(layout), |ui| {
+        controls(app, ui, track, size.y);
+    });
+}
+
+fn controls(app: &mut FaderApp, ui: &mut egui::Ui, track: usize, height: f32) {
+    let peak = app.peaks.get(track).copied().unwrap_or(0.0);
     let Some(settings) = app.project.mixer.get_mut(track) else {
         return;
     };
-    ui.vertical_centered(|ui| {
-        let default = MixTrack::new("").volume;
-        let volume = gauges::ladder_fader(
-            ui,
-            &mut settings.volume,
-            0.0..=VOLUME_MAX,
-            default,
-            UNITY,
-            peak,
-            colour,
-            vec2(FADER_WIDTH, fader_height),
-        )
-        .on_hover_text(format!(
-            "Volume: {:.2} · double-click to reset",
-            settings.volume
-        ));
-        widgets::automate_menu(&volume, AutoTarget::MixerVolume(track), &mut automate);
-    });
+    let mut automate = None;
+    let output = settings.output;
+    ui.add(
+        egui::Label::new(RichText::new(&settings.name).size(theme::BODY))
+            .truncate()
+            .selectable(false),
+    );
+    let fader = vec2(
+        ui.available_width(),
+        (height - STRIP_CHROME).max(MIN_FADER_HEIGHT),
+    );
+    let volume = gauges::fader(
+        ui,
+        &mut settings.volume,
+        0.0..=VOLUME_MAX,
+        MixTrack::new("").volume,
+        peak,
+        fader,
+    )
+    .on_hover_text("Volume: drag, double-click to reset, right-click to automate");
+    widgets::automate_menu(&volume, AutoTarget::MixerVolume(track), &mut automate);
+    ui.label(RichText::new(db_reading(settings.volume)).color(theme::TEXT_DIM));
     ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - 56.0) / 2.0).max(0.0));
         let pan = widgets::knob(ui, &mut settings.pan, -1.0..=1.0, 0.0, "Pan");
         widgets::automate_menu(&pan, AutoTarget::MixerPan(track), &mut automate);
-        let mut on = !settings.mute;
-        let led = widgets::led(ui, &mut on, "Mute");
-        widgets::automate_menu(&led, AutoTarget::MixerOn(track), &mut automate);
-        settings.mute = !on;
+        let mute = widgets::pick(ui, settings.mute, "M").on_hover_text("Mute");
+        widgets::automate_menu(&mute, AutoTarget::MixerOn(track), &mut automate);
+        settings.mute ^= mute.clicked();
     });
     if track != 0 {
-        side_chain_button(app, ui, track, output);
-    } else {
-        ui.add_space(SC_BUTTON.y + ui.spacing().item_spacing.y);
+        route_button(app, ui, track, output);
     }
     if let Some(target) = automate {
         app.automate(target);
     }
 }
 
-/// The insert strips side by side, with the routing map under them.
-fn inserts_and_routes(
-    app: &mut FaderApp,
-    ui: &mut egui::Ui,
-    colours: &[TrackColour],
-    fader_height: f32,
-    map_height: f32,
-) {
-    let routes = mixer_routes::routes(&app.project);
-    let mut centres = HashMap::new();
-    ui.horizontal_top(|ui| {
-        for track in 1..app.project.mixer.len() {
-            let colour = tint(colours, track);
-            let placed = ui.vertical(|ui| strip(app, ui, track, fader_height, colour));
-            centres.insert(track, placed.response.rect.center().x);
-        }
-        add_track(app, ui);
-    });
-    if map_height > 0.0 {
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.min_rect().width(), map_height),
-            egui::Sense::hover(),
-        );
-        let colour_of = |track: usize| tint(colours, track);
-        mixer_routes::draw(ui.painter(), rect, &routes, &centres, colour_of);
+/// A fader's volume in dB.
+fn db_reading(volume: f32) -> String {
+    if volume < 0.001 {
+        "off".to_string()
+    } else {
+        format!("{:+.1} dB", gauges::decibels(volume))
     }
 }
 
-/// The SC button: click it, then the channel to play this one into (the
-/// Master to undo). Click it again to give up.
-fn side_chain_button(app: &mut FaderApp, ui: &mut egui::Ui, track: usize, output: usize) {
+/// Where the track plays to. Click it, then the track to play it into (the
+/// master to undo). Click it again to give up.
+fn route_button(app: &mut FaderApp, ui: &mut egui::Ui, track: usize, output: usize) {
     let picking = app.view.side_chain_from == Some(track);
-    let routed = output != 0;
-    let text = RichText::new("SC").small().strong();
-    let text = if routed {
-        text.color(theme::ACCENT)
+    let into = match app.project.mixer.get(output) {
+        Some(to) if output != 0 => format!("to {}", to.name),
+        _ => "to Master".to_string(),
+    };
+    let text = RichText::new(into).small();
+    let button = Button::new(if picking {
+        text.color(theme::TEXT_ON)
     } else {
         text
-    };
-    let hint = if routed {
-        let into = app
-            .project
-            .mixer
-            .get(output)
-            .map_or("", |t| t.name.as_str());
-        format!("Side chained into {into} · click, then a channel (Master to undo)")
+    });
+    let button = if picking {
+        button.fill(theme::ACCENT)
     } else {
-        "Side chain: click, then click the channel to play this one into".to_string()
+        button
     };
-    let button = Button::new(text).selected(picking).min_size(SC_BUTTON);
-    if ui.add(button).on_hover_text(hint).clicked() {
+    let hint = "Where this track plays to. Click, then click the track to play it into (side chain); the master puts it back";
+    if ui.add(button.truncate()).on_hover_text(hint).clicked() {
         app.view.side_chain_from = if picking { None } else { Some(track) };
     }
 }
 
-/// The selected track: its name, where it plays to and its effects.
-fn effects(app: &mut FaderApp, ui: &mut egui::Ui) {
-    ui.set_width(EFFECTS_WIDTH);
-    let track = app.view.mixer_selected;
-    if let Some(settings) = app.project.mixer.get_mut(track) {
-        ui.add(egui::TextEdit::singleline(&mut settings.name).desired_width(EFFECTS_WIDTH));
+/// The inserts not in use, as one narrow column that brings out the next.
+fn add_strip(app: &mut FaderApp, ui: &mut egui::Ui, shown: &[usize], height: f32) {
+    let (rect, response) = ui.allocate_exact_size(vec2(ADD_WIDTH, height), Sense::click());
+    let free = MAX_MIXER_TRACKS - shown.len();
+    let fill = if response.hovered() {
+        theme::RAISED
+    } else {
+        theme::SURFACE
+    };
+    ui.painter().rect_filled(rect, theme::ROUNDING, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "+",
+        theme::font(theme::TITLE),
+        theme::TEXT_DIM,
+    );
+    let hint = format!("Add a mixer track ({free} free)");
+    if response.on_hover_text(hint).clicked() {
+        let unused = (1..app.project.mixer.len()).find(|track| !shown.contains(track));
+        match unused.or_else(|| app.project.add_mixer_track()) {
+            Some(track) => {
+                app.view.mixer_added.push(track);
+                app.view.mixer_selected = track;
+            }
+            None => app.view.status = "The mixer is full.".to_string(),
+        }
     }
-    output_picker(app, ui);
-    ui.label(RichText::new("EFFECTS").color(theme::TEXT_DIM).small());
-    mixer_fx::list(app, ui);
+}
+
+/// The selected track: its name and routing, its EQ, and its other effects.
+fn track_detail(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let track = app.view.mixer_selected;
+    ui.horizontal(|ui| {
+        if let Some(settings) = app.project.mixer.get_mut(track) {
+            let name = egui::TextEdit::singleline(&mut settings.name)
+                .font(theme::font(theme::LARGE))
+                .desired_width(180.0);
+            ui.add(name).on_hover_text("The track's name");
+        }
+        output_picker(app, ui);
+        ui.label(RichText::new(routing(&app.project, track)).color(theme::TEXT_DIM));
+    });
+    ui.add_space(6.0);
+    let height = (ui.available_height() * 0.5).clamp(220.0, 560.0);
+    ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
+        mixer_fx::editor(app, ui, FxKind::Eq);
+    });
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.horizontal_top(|ui| {
+        let column = Layout::top_down(Align::Min);
+        let height = ui.available_height();
+        ui.allocate_ui_with_layout(vec2(CHAIN_WIDTH, height), column, |ui| {
+            ui.set_width(CHAIN_WIDTH);
+            ScrollArea::vertical()
+                .id_salt("effects")
+                .auto_shrink([false, false])
+                .show(ui, |ui| mixer_fx::list(app, ui));
+        });
+        ui.add_space(18.0);
+        let width = ui.available_width().min(460.0);
+        ui.allocate_ui_with_layout(vec2(width, height), column, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().slider_width = (width - 190.0).max(100.0);
+            ScrollArea::vertical()
+                .id_salt("effect")
+                .auto_shrink([false, false])
+                .show(ui, |ui| mixer_fx::editor(app, ui, app.view.fx));
+        });
+    });
+}
+
+/// Where a track's sound goes: the master or another insert.
+fn output_picker(app: &mut FaderApp, ui: &mut egui::Ui) {
+    let track = app.view.mixer_selected;
+    let Some(current) = app.project.mixer.get(track).map(|t| t.output) else {
+        return;
+    };
+    if track == 0 {
+        return;
+    }
+    let name = |index: usize| {
+        app.project
+            .mixer
+            .get(index)
+            .map_or("Master", |t| t.name.as_str())
+    };
+    let mut chosen = current;
+    ui.label(RichText::new("plays into").color(theme::TEXT_DIM));
+    egui::ComboBox::from_id_salt("mixer_output")
+        .selected_text(name(current))
+        .width(120.0)
+        .show_ui(ui, |ui| {
+            for target in 0..app.project.mixer.len() {
+                if app.project.can_route(track, target) {
+                    widgets::pick_value(ui, &mut chosen, target, name(target));
+                }
+            }
+        })
+        .response
+        .on_hover_text("Play this track into another one to share its effects");
+    if chosen != current {
+        app.project.route_track(track, chosen);
+    }
+}
+
+/// What else the track is tied to, in words.
+fn routing(project: &Project, track: usize) -> String {
+    let mut said = Vec::new();
+    let into: Vec<&str> = project
+        .mixer
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(from, t)| track != 0 && t.output == track && *from != track)
+        .map(|(_, t)| t.name.as_str())
+        .collect();
+    if !into.is_empty() {
+        let verb = if into.len() == 1 { "plays" } else { "play" };
+        said.push(format!("{} {verb} into it", into.join(" and ")));
+    }
+    if let Some(duck) = project.mixer.get(track).map(|t| &t.fx.duck) {
+        if duck.on {
+            let source = duck.source.and_then(|c| project.channels.get(c));
+            said.push(match source {
+                Some(channel) => format!("dips when {} plays", channel.name),
+                None => "dips on every beat".to_string(),
+            });
+        }
+    }
+    said.join(", ")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fader_core::Channel;
 
-    fn project() -> fader_core::Project {
-        let mut p = fader_core::Project::new();
+    fn project() -> Project {
+        let mut p = Project::new();
         p.mixer[1].name = "Drums".into();
         p.mixer[2].name = "Bus".into();
         p
@@ -331,6 +399,8 @@ mod tests {
         let said = side_chain(&mut p, 1, 2).unwrap();
         assert_eq!(p.mixer[1].output, 2);
         assert_eq!(said, "Drums now plays into Bus");
+        assert_eq!(routing(&p, 2), "Drums plays into it");
+        assert_eq!(routing(&p, 1), "");
     }
 
     #[test]
@@ -347,11 +417,23 @@ mod tests {
     }
 
     #[test]
-    fn the_inserts_fill_the_room_left_between_master_and_effects() {
-        let spacing = 8.0;
-        let strip = STRIP_WIDTH + spacing;
-        assert_eq!(inserts_that_fit(ADD_WIDTH + strip * 12.0, spacing), 12);
-        assert_eq!(inserts_that_fit(ADD_WIDTH + strip * 12.5, spacing), 12);
-        assert_eq!(inserts_that_fit(10.0, spacing), 0);
+    fn only_tracks_in_use_get_a_strip() {
+        let mut p = Project::new();
+        assert_eq!(tracks_in_use(&p, 0, &[]), [0]);
+        p.add_channel(Channel::synth("Lead"));
+        p.channels[0].mixer_track = 3;
+        p.mixer[5].fx.delay.on = true;
+        p.mixer[6].name = "Bus".into();
+        assert_eq!(tracks_in_use(&p, 0, &[]), [0, 3, 5, 6]);
+        assert_eq!(tracks_in_use(&p, 1, &[2]), [0, 1, 2, 3, 5, 6]);
+        p.mixer[3].output = 7;
+        assert!(tracks_in_use(&p, 0, &[]).contains(&7), "played into");
+    }
+
+    #[test]
+    fn volumes_read_in_decibels() {
+        assert_eq!(db_reading(1.0), "+0.0 dB");
+        assert_eq!(db_reading(0.5), "-6.0 dB");
+        assert_eq!(db_reading(0.0), "off");
     }
 }
